@@ -611,6 +611,54 @@ class Journal:
                 detail_json TEXT NOT NULL DEFAULT '{}',
                 utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
             );
+            CREATE TABLE IF NOT EXISTS overhead_evaluations (
+                benchmark_id TEXT PRIMARY KEY,
+                issue INTEGER CHECK(issue IS NULL OR issue > 0),
+                state TEXT NOT NULL CHECK(state IN ('PLANNED','RUNNING','COMPLETED','BLOCKED','ABORTED')),
+                mode TEXT NOT NULL,
+                baseline_revision TEXT NOT NULL,
+                plan_sha256 TEXT NOT NULL,
+                cohort_sha256 TEXT NOT NULL,
+                oracle_sha256 TEXT NOT NULL,
+                holdout_reservation_sha256 TEXT NOT NULL,
+                policy_sha256 TEXT NOT NULL,
+                repetitions INTEGER NOT NULL CHECK(repetitions >= 1),
+                recommended_wip_limit INTEGER NOT NULL DEFAULT 1,
+                sequential_only INTEGER NOT NULL DEFAULT 1 CHECK(sequential_only IN (0, 1)),
+                summary_json TEXT NOT NULL DEFAULT '{}',
+                ceiling_json TEXT NOT NULL DEFAULT '{}',
+                evidence_dir TEXT NOT NULL DEFAULT '',
+                report_sha256 TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            );
+            CREATE INDEX IF NOT EXISTS idx_overhead_evaluations_issue
+              ON overhead_evaluations(issue, created_at);
+            CREATE TABLE IF NOT EXISTS overhead_trials (
+                trial_id TEXT PRIMARY KEY,
+                benchmark_id TEXT NOT NULL REFERENCES overhead_evaluations(benchmark_id),
+                task_id TEXT NOT NULL,
+                variant TEXT NOT NULL,
+                repetition INTEGER NOT NULL CHECK(repetition >= 1),
+                run_id TEXT NOT NULL DEFAULT '',
+                mode TEXT NOT NULL,
+                workload_sha256 TEXT NOT NULL,
+                oracle_sha256 TEXT NOT NULL,
+                source_sha TEXT NOT NULL,
+                base_sha TEXT NOT NULL,
+                candidate_sha256 TEXT NOT NULL,
+                diff_sha256 TEXT NOT NULL,
+                receipts_sha256 TEXT NOT NULL,
+                terminal_state TEXT NOT NULL,
+                independent_verdict TEXT NOT NULL,
+                hard_gate_passed INTEGER NOT NULL CHECK(hard_gate_passed IN (0, 1)),
+                metrics_json TEXT NOT NULL,
+                trial_sha256 TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                UNIQUE(benchmark_id, task_id, variant, repetition)
+            );
+            CREATE INDEX IF NOT EXISTS idx_overhead_trials_benchmark
+              ON overhead_trials(benchmark_id, task_id, variant, repetition);
         """)
         existing_ctrl_cols = {
             r["name"] for r in self.db.execute("PRAGMA table_info(control_runs)").fetchall()
@@ -2117,3 +2165,216 @@ class Journal:
             if self.db.in_transaction:
                 self.db.execute("ROLLBACK")
             raise
+
+    @staticmethod
+    def _decode_overhead_eval(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["sequential_only"] = bool(d["sequential_only"])
+        d["summary"] = json.loads(d.pop("summary_json") or "{}")
+        d["ceiling"] = json.loads(d.pop("ceiling_json") or "{}")
+        return d
+
+    @staticmethod
+    def _decode_overhead_trial(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["hard_gate_passed"] = bool(d["hard_gate_passed"])
+        d["metrics"] = json.loads(d.pop("metrics_json") or "{}")
+        return d
+
+    def create_overhead_evaluation(
+        self,
+        *,
+        benchmark_id: str,
+        issue: int | None = None,
+        mode: str,
+        baseline_revision: str,
+        plan_sha256: str,
+        cohort_sha256: str,
+        oracle_sha256: str,
+        holdout_reservation_sha256: str,
+        policy_sha256: str,
+        repetitions: int,
+        evidence_dir: str = "",
+    ) -> dict[str, Any]:
+        if issue is not None and issue < 1:
+            raise StateConflict("Overhead evaluation issue must be positive")
+        try:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute(
+                """INSERT INTO overhead_evaluations(
+                       benchmark_id, issue, state, mode, baseline_revision,
+                       plan_sha256, cohort_sha256, oracle_sha256,
+                       holdout_reservation_sha256, policy_sha256,
+                       repetitions, evidence_dir
+                   ) VALUES (?, ?, 'RUNNING', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    benchmark_id,
+                    issue,
+                    mode,
+                    baseline_revision,
+                    plan_sha256,
+                    cohort_sha256,
+                    oracle_sha256,
+                    holdout_reservation_sha256,
+                    policy_sha256,
+                    int(repetitions),
+                    evidence_dir,
+                ),
+            )
+            self.db.execute("COMMIT")
+            return self.get_overhead_evaluation(benchmark_id)
+        except sqlite3.IntegrityError as exc:
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise StateConflict(f"Overhead evaluation already exists or invalid fields: {exc}") from exc
+        except BaseException:
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
+
+    def record_overhead_trial(
+        self,
+        *,
+        trial_id: str,
+        benchmark_id: str,
+        task_id: str,
+        variant: str,
+        repetition: int,
+        run_id: str,
+        mode: str,
+        workload_sha256: str,
+        oracle_sha256: str,
+        source_sha: str,
+        base_sha: str,
+        candidate_sha256: str,
+        diff_sha256: str,
+        receipts_sha256: str,
+        terminal_state: str,
+        independent_verdict: str,
+        hard_gate_passed: bool,
+        metrics: dict[str, Any],
+        trial_sha256: str,
+    ) -> dict[str, Any]:
+        safe_metrics = _redact_json_value(metrics, max_chars=MAX_EXCERPT_CHARS)
+        try:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute(
+                """INSERT INTO overhead_trials(
+                       trial_id, benchmark_id, task_id, variant, repetition, run_id, mode,
+                       workload_sha256, oracle_sha256, source_sha, base_sha,
+                       candidate_sha256, diff_sha256, receipts_sha256,
+                       terminal_state, independent_verdict, hard_gate_passed,
+                       metrics_json, trial_sha256
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    trial_id,
+                    benchmark_id,
+                    task_id,
+                    variant,
+                    int(repetition),
+                    run_id,
+                    mode,
+                    workload_sha256,
+                    oracle_sha256,
+                    source_sha,
+                    base_sha,
+                    candidate_sha256,
+                    diff_sha256,
+                    receipts_sha256,
+                    terminal_state,
+                    independent_verdict,
+                    1 if hard_gate_passed else 0,
+                    json.dumps(safe_metrics, sort_keys=True),
+                    trial_sha256,
+                ),
+            )
+            self.db.execute("COMMIT")
+            row = self.db.execute("SELECT * FROM overhead_trials WHERE trial_id=?", (trial_id,)).fetchone()
+            return self._decode_overhead_trial(row)
+        except sqlite3.IntegrityError as exc:
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise StateConflict(f"Overhead trial integrity conflict: {exc}") from exc
+        except BaseException:
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
+
+    def complete_overhead_evaluation(
+        self,
+        benchmark_id: str,
+        *,
+        expected_state: str = "RUNNING",
+        next_state: str = "COMPLETED",
+        recommended_wip_limit: int = 1,
+        sequential_only: bool = True,
+        summary: dict[str, Any],
+        ceiling: dict[str, Any],
+        report_sha256: str,
+    ) -> dict[str, Any]:
+        if next_state not in ("COMPLETED", "BLOCKED", "ABORTED"):
+            raise StateConflict(f"Invalid terminal overhead evaluation state: {next_state!r}")
+        safe_summary = _redact_json_value(summary, max_chars=MAX_EXCERPT_CHARS)
+        safe_ceiling = _redact_json_value(ceiling, max_chars=MAX_EXCERPT_CHARS)
+        try:
+            self.db.execute("BEGIN IMMEDIATE")
+            row = self.db.execute(
+                "SELECT state FROM overhead_evaluations WHERE benchmark_id=?",
+                (benchmark_id,),
+            ).fetchone()
+            if row is None:
+                raise StateConflict(f"Unknown overhead benchmark ID: {benchmark_id}")
+            if row["state"] != expected_state:
+                raise StateConflict(
+                    f"CAS failed on overhead evaluation: expected {expected_state}, actual {row['state']}"
+                )
+            upd = self.db.execute(
+                """UPDATE overhead_evaluations
+                   SET state=?, recommended_wip_limit=?, sequential_only=?,
+                       summary_json=?, ceiling_json=?, report_sha256=?,
+                       updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                   WHERE benchmark_id=? AND state=?""",
+                (
+                    next_state,
+                    int(recommended_wip_limit),
+                    1 if sequential_only else 0,
+                    json.dumps(safe_summary, sort_keys=True),
+                    json.dumps(safe_ceiling, sort_keys=True),
+                    report_sha256,
+                    benchmark_id,
+                    expected_state,
+                ),
+            )
+            if upd.rowcount != 1:
+                raise StateConflict("CAS failed while completing overhead evaluation")
+            self.db.execute("COMMIT")
+            return self.get_overhead_evaluation(benchmark_id)
+        except BaseException:
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
+
+    def get_overhead_evaluation(self, benchmark_id: str) -> dict[str, Any]:
+        row = self.db.execute(
+            "SELECT * FROM overhead_evaluations WHERE benchmark_id=?",
+            (benchmark_id,),
+        ).fetchone()
+        if row is None:
+            raise StateConflict(f"Unknown overhead benchmark ID: {benchmark_id}")
+        return self._decode_overhead_eval(row)
+
+    def list_overhead_evaluations(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        bounded = min(max(1, int(limit)), MAX_QUERY_LIMIT)
+        rows = self.db.execute(
+            "SELECT * FROM overhead_evaluations ORDER BY created_at DESC, rowid DESC LIMIT ?",
+            (bounded,),
+        ).fetchall()
+        return [self._decode_overhead_eval(r) for r in rows]
+
+    def list_overhead_trials(self, benchmark_id: str) -> list[dict[str, Any]]:
+        self.get_overhead_evaluation(benchmark_id)
+        rows = self.db.execute(
+            "SELECT * FROM overhead_trials WHERE benchmark_id=? ORDER BY task_id, variant, repetition",
+            (benchmark_id,),
+        ).fetchall()
+        return [self._decode_overhead_trial(r) for r in rows]

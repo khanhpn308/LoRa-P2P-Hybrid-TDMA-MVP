@@ -676,6 +676,15 @@ def verify_advanced_pack(repo: pathlib.Path) -> dict[str, Any]:
                 failures.append(f"EXPERIMENT_LOG.md missing required marker: {required_exp_marker}")
         failures.extend(validate_markdown_links(repo_root, exp_log_path))
 
+    overhead_path = repo_root / "docs" / "harness" / "OVERHEAD_EVALUATION.md"
+    _reject_symlink(overhead_path, overhead_path.name)
+    if overhead_path.is_file():
+        ovh_text = overhead_path.read_text(encoding="utf-8")
+        for required_ovh_marker in ("H2-ORC-07", "H2-FBK-08", "WIP=1", "NOT_VERIFIED"):
+            if required_ovh_marker not in ovh_text:
+                failures.append(f"OVERHEAD_EVALUATION.md missing required marker: {required_ovh_marker}")
+        failures.extend(validate_markdown_links(repo_root, overhead_path))
+
     return {
         "status": "PASS" if not failures else "FAIL",
         "exit_code": 0 if not failures else 1,

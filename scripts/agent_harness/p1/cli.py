@@ -33,6 +33,12 @@ from improvement import (
     run_controlled_experiment_demo,
     verify_experiment_evidence,
 )
+from overhead import (
+    OverheadError,
+    demonstrate_bounded_queue,
+    run_controlled_overhead_demo,
+    verify_overhead_evidence,
+)
 
 REPO = "khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP"
 
@@ -175,6 +181,14 @@ def main() -> int:
     exp_p.add_argument("--run-id", default=None)
     exp_p.add_argument("--decision", default=None)
     exp_p.add_argument("--limit", type=int, default=50)
+    ovh_p = sub.add_parser("overhead", help="P08-E orchestration overhead evaluation and concurrency ceiling")
+    ovh_p.add_argument("--action", choices=("benchmark", "status", "list", "verify", "queue-demo"), required=True)
+    ovh_p.add_argument("--state", type=Path, default=None)
+    ovh_p.add_argument("--source", type=Path, default=Path.cwd())
+    ovh_p.add_argument("--evidence-dir", type=Path, default=None)
+    ovh_p.add_argument("--benchmark-id", default="P08E-COHORT-MATCHED-V1")
+    ovh_p.add_argument("--repetitions", type=int, default=3)
+    ovh_p.add_argument("--limit", type=int, default=50)
     args = parser.parse_args()
     if getattr(args, "issue", None) is not None and args.issue < 1:
         parser.error("Issue must be positive")
@@ -449,6 +463,44 @@ def main() -> int:
                 res = attribute_failure_from_journal(state, issue=args.issue, run_id=args.run_id)
                 print(json.dumps(redact_data(res), indent=2, sort_keys=True))
                 return 0
+        if args.command == "overhead":
+            if args.action == "benchmark":
+                if args.evidence_dir is None:
+                    raise OverheadError("overhead --action benchmark requires --evidence-dir")
+                res = run_controlled_overhead_demo(
+                    repo=source,
+                    journal_path=state,
+                    evidence_dir=args.evidence_dir,
+                    repetitions=args.repetitions,
+                    benchmark_id=args.benchmark_id,
+                )
+                print(json.dumps(redact_data(res), indent=2, sort_keys=True))
+                return 0
+            if args.action == "status":
+                with Journal(state) as journal:
+                    ev = journal.get_overhead_evaluation(args.benchmark_id)
+                    trials = journal.list_overhead_trials(args.benchmark_id)
+                print(json.dumps(redact_data({"evaluation": ev, "trials": trials}), indent=2, sort_keys=True))
+                return 0
+            if args.action == "list":
+                with Journal(state) as journal:
+                    rows = journal.list_overhead_evaluations(limit=args.limit)
+                print(json.dumps(redact_data({"count": len(rows), "evaluations": rows}), indent=2, sort_keys=True))
+                return 0
+            if args.action == "verify":
+                res = verify_overhead_evidence(
+                    journal_path=state,
+                    benchmark_id=args.benchmark_id,
+                    evidence_dir=args.evidence_dir,
+                )
+                print(json.dumps(res, indent=2, sort_keys=True))
+                return 0
+            if args.action == "queue-demo":
+                if args.evidence_dir is None:
+                    raise OverheadError("overhead --action queue-demo requires --evidence-dir")
+                res = demonstrate_bounded_queue(journal_path=state, evidence_dir=args.evidence_dir)
+                print(json.dumps(redact_data(res), indent=2, sort_keys=True))
+                return 0
         with Journal(state) as journal:
             if args.command == "recover":
                 changed = journal.detect_interruption(args.run_id)
@@ -506,7 +558,7 @@ def main() -> int:
                     out_payload[obs_key] = obs_status[obs_key]
             print(json.dumps(redact_data(out_payload), indent=2))
             return 0
-    except (OSError, PreflightError, WorktreeError, StateConflict, FeatureStateError, ObservabilityError, ControlPlaneError, ImprovementError, subprocess.SubprocessError) as exc:
+    except (OSError, PreflightError, WorktreeError, StateConflict, FeatureStateError, ObservabilityError, ControlPlaneError, ImprovementError, OverheadError, subprocess.SubprocessError) as exc:
         print(json.dumps({"state": "BLOCKED", "reason": str(exc)[:240]}))
         return 2
 
