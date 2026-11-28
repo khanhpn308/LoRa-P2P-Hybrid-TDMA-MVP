@@ -127,3 +127,16 @@ Verified against [`admit_run(..., max_active_global=1)`](../../scripts/agent_har
 1. **Baseline Blockers Outside P08-E Scope:** Resolve `#424` (`SECRET-SCAN` FP) and `backend-go/internal/presence/rf_tracker.go` `gofmt` drift before any grade upgrade above `C` (`QUALITY_SCORE.md`).
 2. **Unverified Dimensions:** Live multi-model LLM trials (`REPRESENTATIVE_TASK`), token/cost provider metering, human peer-review & merge-conflict person-time, human rubric calibration (`OD-09`), clean-worktree offline builds (`#427`), and HIL/RF/live PG+MQTT E2E remain `NOT_VERIFIED`.
 3. **Owner Decision for P09:** [PATTERN_ASSESSMENT.md](PATTERN_ASSESSMENT.md) (`#448`) completes the P09 pattern and maturity evaluation (`H2-ORC-06/08`, graph portion `H2-FBK-09`, `OD-08/09`) and proposes separate conditional deferrals for advanced graph/fan-out and Level 5 Fleet (`PENDING_OWNER_APPROVAL`), retaining **`WIP=1`** as default until `#424`/`gofmt` are resolved and live human review capacity + positive net `REPRESENTATIVE_TASK` throughput over tax are empirically demonstrated.
+
+
+---
+
+## 6. P10 Independent Matched Rerun & Variability Audit (`7440b9b`, Issue `#450`)
+
+- **P10 Rerun Receipt (`7440b9b2fc5c6822c5fab12d98d113a4cf0391b8`, 2026-11-29):** `overhead.py benchmark --repetitions 3` -> `status: VERIFIED`, `trial_count: 18`, `report_sha256: a449fd5374fbf8f3179302d52654818c2fc3bacc7aa63159b538813ab29d0eea`, `recommended_wip_limit: 1`.
+- **Variability vs. P08-E (`077233fc`):**
+  - Invariant counts matched identically: `VCR` `0.333333` (`3/9`) -> `0.666667` (`6/9`), `rounds` `9` -> `21`, `retries` `0` -> `12`, `context_bytes` `1122` -> `4068 B` (`+262.57%`), `escaped_defects=0`, `mandatory_safety_regressions=0`.
+  - Sub-second host scheduling altered fixture wall-clock times (`seq: 13.649837s`, `orch: 22.352844s`, `+63.76%` wall; `verified_throughput_per_min`: `13.186971 -> 16.105333`, `+22.13%`), reversing the `-7.69%` fixture throughput sign from P08-E. This confirms sub-second fixture wall-clock throughput cannot be cited as production speedup.
+  - `T-FW-01/02`, `T-GO-01`, `T-WEB-01` remain `UNAVAILABLE`; `P10-HOLDOUT-01/02` remain **`PRESERVED_UNTOUCHED`**; live LLM `tokens_used`, `cost_usd`, and `human_review_person_min` remain **`NOT_VERIFIED`**.
+  - `overhead.py queue-demo` re-verified `WIP=1` (`parallel_admission_rejected: true`, `wip2_policy_rejected: true`).
+  - See [FINAL_ACCEPTANCE_REPORT.md §4](FINAL_ACCEPTANCE_REPORT.md#4-p10-benchmark-replay-variability--calibration-assessment-ac-4--ac-5) for full P10 disposition.
