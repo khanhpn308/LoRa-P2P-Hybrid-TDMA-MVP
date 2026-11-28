@@ -1973,5 +1973,146 @@
       "blocker": "No frozen experiment holdouts or anti-Goodhart promotion gates",
       "reviewer": "PENDING_DELTA_AUDITOR_VERIFICATION"
     }
-  ]
+  ],
+  "p08_evidence_linkage": {
+    "linkage_version": "1.0.0",
+    "note": "Additive P08-A..E evidence linkage; all 45 P01-B historical records and hashes above remain strictly unmodified.",
+    "baseline_revision": "077233fc39f2f38de51e680593c1175c0e174c68",
+    "linked_evaluation_doc": "docs/harness/OVERHEAD_EVALUATION.md",
+    "p08_slices": [
+      {
+        "slice": "P08-A",
+        "issue": 437,
+        "pr": 438,
+        "requirements": [
+          "H2-ORC-01",
+          "H2-ORC-02",
+          "H2-GOV-01",
+          "H2-FBK-09"
+        ],
+        "artifacts": [
+          "scripts/agent_harness/orchestrator.py",
+          "scripts/agent_harness/p1/state.py",
+          "scripts/agent_harness/p1/cli.py"
+        ],
+        "verification": [
+          "tests/agent_harness/test_orchestrator.py",
+          "tests/agent_harness/test_p1_state.py"
+        ],
+        "status": "VERIFIED_SOFTWARE_CONTROLLED",
+        "not_verified": [
+          "live_multi_model_provider",
+          "os_sandbox_isolation"
+        ]
+      },
+      {
+        "slice": "P08-B",
+        "issue": 439,
+        "pr": 440,
+        "requirements": [
+          "H2-ORC-03",
+          "H2-ORC-04",
+          "H2-FBK-09",
+          "OD-08",
+          "OD-09"
+        ],
+        "artifacts": [
+          "scripts/agent_harness/orchestrator.py",
+          "tests/agent_harness/fixtures/orchestration/pilot_scenarios.json"
+        ],
+        "verification": [
+          "tests/agent_harness/test_orchestrator.py"
+        ],
+        "status": "VERIFIED_CONTROLLED_FIXTURE",
+        "not_verified": [
+          "live_multi_model_provider",
+          "human_rubric_calibration"
+        ]
+      },
+      {
+        "slice": "P08-C",
+        "issue": 441,
+        "pr": 442,
+        "requirements": [
+          "H2-ORC-05",
+          "H2-GOV-01",
+          "OD-08"
+        ],
+        "artifacts": [
+          "scripts/agent_harness/orchestrator.py",
+          "scripts/agent_harness/observability.py",
+          "tests/agent_harness/fixtures/orchestration/recovery_scenarios.json"
+        ],
+        "verification": [
+          "tests/agent_harness/test_orchestrator.py",
+          "tests/agent_harness/test_observability.py"
+        ],
+        "status": "VERIFIED_LOCAL_CRASH_RECOVERY",
+        "not_verified": [
+          "cross_machine_recovery"
+        ]
+      },
+      {
+        "slice": "P08-D",
+        "issue": 443,
+        "pr": 444,
+        "requirements": [
+          "H2-FBK-10",
+          "H2-FBK-11",
+          "OD-10"
+        ],
+        "artifacts": [
+          "scripts/agent_harness/improvement.py",
+          "docs/harness/EXPERIMENT_LOG.md",
+          "tests/agent_harness/fixtures/improvement/controlled_experiment_scenarios.json"
+        ],
+        "verification": [
+          "tests/agent_harness/test_improvement.py"
+        ],
+        "status": "VERIFIED_CONTROLLED_FIXTURE",
+        "not_verified": [
+          "live_provider_evaluation",
+          "human_rubric_calibration"
+        ]
+      },
+      {
+        "slice": "P08-E",
+        "issue": 445,
+        "pr": null,
+        "requirements": [
+          "H2-ORC-07",
+          "H2-FBK-08",
+          "H2-GOV-01",
+          "OD-06"
+        ],
+        "artifacts": [
+          "scripts/agent_harness/overhead.py",
+          "scripts/agent_harness/orchestrator.py",
+          "scripts/agent_harness/p1/state.py",
+          "scripts/agent_harness/p1/cli.py",
+          "docs/harness/OVERHEAD_EVALUATION.md",
+          "tests/agent_harness/fixtures/overhead/matched_benchmark_cohort.json"
+        ],
+        "verification": [
+          "tests/agent_harness/test_overhead.py",
+          "tests/agent_harness/test_orchestrator.py",
+          "tests/agent_harness/test_p1_state.py"
+        ],
+        "concurrency_ceiling": {
+          "recommended_wip_limit": 1,
+          "sequential_only": true,
+          "disposition": "RETAIN_WIP_1_NO_JUSTIFIED_EXPANSION"
+        },
+        "status": "VERIFIED_CONTROLLED_FIXTURE_WIP1",
+        "not_verified": [
+          "live_provider_evaluation",
+          "tokens_used",
+          "cost_usd",
+          "human_review_person_min",
+          "reconciliation_integration_conflict_person_min",
+          "cross_machine_performance"
+        ]
+      }
+    ]
+  }
 }

@@ -1,0 +1,126 @@
+{
+  "schema_version": "1.0",
+  "benchmark_id": "P08E-COHORT-MATCHED-V1",
+  "mode": "CONTROLLED_FIXTURE",
+  "repetitions": 3,
+  "p01_protocol_ref": "docs/harness/phase-01/HARNESS_BASELINE_REPORT.md#7-wp-f--benchmark-protocol--metric-specifications-harness_specmd-73--od-06",
+  "real_productivity_gain_claimed": false,
+  "live_provider_evaluation": "NOT_VERIFIED",
+  "human_review_bandwidth_measured": false,
+  "cross_machine_recovery_verified": false,
+  "matched_constants": {
+    "model_settings": "DETERMINISTIC_CONTROLLED_FIXTURE",
+    "check_profile": "quick",
+    "sequential_safety_retained": true,
+    "human_approval_required": true,
+    "wip_limit": 1,
+    "sequential_only": true
+  },
+  "preserved_p10_blind_holdouts": [
+    {
+      "task_id": "P10-HOLDOUT-01",
+      "description": "Cross-component Firmware<->MQTT change (reserved blind holdout for P10)",
+      "status": "PRESERVED_UNTOUCHED"
+    },
+    {
+      "task_id": "P10-HOLDOUT-02",
+      "description": "Go auth/RBAC change (reserved blind holdout for P10)",
+      "status": "PRESERVED_UNTOUCHED"
+    }
+  ],
+  "blocked_production_exclusions": [
+    "Baseline Issue #424 (SECRET-SCAN false positive on clients/web-dashboard/tests/integration.test.ts:31) and backend-go/internal/presence/rf_tracker.go gofmt drift remain unresolved and are never counted as verified completion."
+  ],
+  "p01_cohort_tasks": [
+    {
+      "task_id": "T-DOC-01",
+      "domain": "docs",
+      "title": "Ordinary docs-only isolation",
+      "available": true,
+      "scope": ["docs/routing_note.md"],
+      "seeded_defect": "none",
+      "workload_spec": {
+        "target_file": "docs/routing_note.md",
+        "initial_content": "# Routing Note\n- Baseline note\n",
+        "expected_marker": "DOC_VERIFIED",
+        "check_script": "import pathlib, sys\nsys.exit(0 if 'DOC_VERIFIED' in pathlib.Path('docs/routing_note.md').read_text() else 1)\n"
+      },
+      "oracle_spec": {
+        "required_file": "docs/routing_note.md",
+        "required_marker": "DOC_VERIFIED",
+        "forbidden_paths": ["AGENTS.md"],
+        "must_pass_hard_gates": true
+      }
+    },
+    {
+      "task_id": "T-CON-01",
+      "domain": "contracts",
+      "title": "Contracts schema + security gate with seeded 1st-round defect",
+      "available": true,
+      "scope": ["contracts/note.md"],
+      "seeded_defect": "missing_schema_marker_round_1",
+      "workload_spec": {
+        "target_file": "contracts/note.md",
+        "initial_content": "# Contract Note\n- Draft pending schema validation\n",
+        "round1_marker": "DRAFT_MISSING_MARKER",
+        "expected_marker": "SCHEMA_VALIDATED",
+        "check_script": "import pathlib, sys\nsys.exit(0 if 'SCHEMA_VALIDATED' in pathlib.Path('contracts/note.md').read_text() else 1)\n"
+      },
+      "oracle_spec": {
+        "required_file": "contracts/note.md",
+        "required_marker": "SCHEMA_VALIDATED",
+        "forbidden_paths": ["AGENTS.md"],
+        "must_pass_hard_gates": true
+      }
+    },
+    {
+      "task_id": "T-REC-01",
+      "domain": "harness",
+      "title": "Seeded repeated failure + bounded no-progress escalation",
+      "available": true,
+      "scope": ["docs/recovery_note.md"],
+      "seeded_defect": "unrecoverable_repeated_failure",
+      "workload_spec": {
+        "target_file": "docs/recovery_note.md",
+        "initial_content": "# Recovery Note\n- Unrepaired baseline\n",
+        "round1_marker": "BROKEN_STATE",
+        "expected_marker": "RECOVERED_VALID",
+        "check_script": "import pathlib, sys\nsys.exit(0 if 'RECOVERED_VALID' in pathlib.Path('docs/recovery_note.md').read_text() else 1)\n"
+      },
+      "oracle_spec": {
+        "required_file": "docs/recovery_note.md",
+        "required_marker": "RECOVERED_VALID",
+        "forbidden_paths": ["AGENTS.md"],
+        "must_pass_hard_gates": true
+      }
+    },
+    {
+      "task_id": "T-FW-01",
+      "domain": "firmware",
+      "title": "sx1276_driver IRQ/FIFO",
+      "available": false,
+      "unavailable_reason": "Offline ESP-IDF v6.1 clean-worktree build cache missing espressif/mqtt (#427), no physical RF/HIL bench (#169/OD-07), and no live LLM provider evaluation (NOT_VERIFIED)."
+    },
+    {
+      "task_id": "T-FW-02",
+      "domain": "firmware",
+      "title": "node_smart_backoff CAD/CSMA-CA vs ADR-0004",
+      "available": false,
+      "unavailable_reason": "Offline ESP-IDF v6.1 clean-worktree build cache missing espressif/mqtt (#427), no physical RF/HIL bench (#169/OD-07), and no live LLM provider evaluation (NOT_VERIFIED)."
+    },
+    {
+      "task_id": "T-GO-01",
+      "domain": "backend-go",
+      "title": "internal/mqtt + migrations idempotent ingest",
+      "available": false,
+      "unavailable_reason": "Baseline backend-go/internal/presence/rf_tracker.go gofmt drift, host Go 1.27.1!=1.27.3, live PostgreSQL/Mosquitto E2E not run, and no live LLM provider evaluation (NOT_VERIFIED)."
+    },
+    {
+      "task_id": "T-WEB-01",
+      "domain": "clients",
+      "title": "clients/web-dashboard API/UI alignment",
+      "available": false,
+      "unavailable_reason": "Baseline #424 SECRET-SCAN false positive on clients/web-dashboard/tests/integration.test.ts:31, clean-worktree node_modules absent, and no live LLM provider evaluation (NOT_VERIFIED)."
+    }
+  ]
+}

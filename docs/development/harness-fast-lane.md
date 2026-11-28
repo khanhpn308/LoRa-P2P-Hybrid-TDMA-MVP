@@ -143,4 +143,4 @@ RF / HIL / TIMING: NOT_VERIFIED (trừ khi đo thực tế)
 NEXT ACTION: Review & merge | Fix blocker
 ```
 
-**Readiness:** Bản SOP và agent instruction này có thể dùng để điều phối một Issue thật trong CLI sau khi có mặt ở checkout, nhưng chưa được xác nhận end-to-end bằng execution receipts của Native Fast Lane. Không được gọi SOP documentation là một MCP orchestration daemon hay scheduler đã triển khai.
+**Readiness:** Bản SOP và agent instruction này có thể dùng để điều phối một Issue thật trong CLI sau khi có mặt ở checkout, nhưng chưa được xác nhận end-to-end bằng execution receipts của Native Fast Lane. Không được gọi SOP documentation là một MCP orchestration daemon hay scheduler đã triển khai. Theo đánh giá P08-E ([`OVERHEAD_EVALUATION.md`](../harness/OVERHEAD_EVALUATION.md), `scripts/agent_harness/overhead.py`), giới hạn thực thi đồng thời mặc định giữ nguyên **`WIP=1`** (`sequential_only`) cho tới khi P09/Owner có dữ liệu live về human review bandwidth và net throughput.

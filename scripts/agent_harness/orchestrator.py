@@ -787,6 +787,7 @@ def admit_run(
     allow_fixture_mode: bool = False,
     requested_rule_ids: list[str] | tuple[str, ...] = (),
     evidence_dir: pathlib.Path | None = None,
+    max_active_global: int = 1,
 ) -> dict[str, Any]:
     """Admit a single scoped Issue run into the P08-A control plane (fail closed)."""
     authorize_role_action("orchestrator", "admit_run")
@@ -794,6 +795,8 @@ def admit_run(
 
     if type(issue) is not int or issue < 1:
         raise AdmissionError("Issue must be a positive integer")
+    if type(max_active_global) is not int or max_active_global != 1:
+        raise AdmissionError("P08 enforces global WIP=1 by default; parallel admission requires P09 approval")
     if journal_path.is_symlink() or journal_path.parent.is_symlink():
         raise AdmissionError("Journal path must not be a symlink")
 
@@ -925,6 +928,7 @@ def admit_run(
             evidence_dir=ev_dir_str,
             frozen_plan=check_plan,
             sequential_only=bool(frozen_policy["sequential_only"]),
+            max_active_global=max_active_global,
             actor_role="host",
         )
         journal.record_checkpoint(
@@ -3264,11 +3268,19 @@ def run_maker_checker_loop(
     monotonic_fn: Callable[[], float] | None = None,
     requested_timeout: int = 300,
     resume_run_id: str | None = None,
+    max_active_global: int = 1,
 ) -> dict[str, Any]:
     """Execute P08-B/C multi-round Maker -> Host verification -> independent Checker loop with restart resume."""
     import time as _time
 
     clock = monotonic_fn or _time.monotonic
+    loop_started = clock()
+    maker_initial_s = 0.0
+    maker_repair_s = 0.0
+    verify_exec_s = 0.0
+    checker_exec_s = 0.0
+    post_audit_exec_s = 0.0
+    context_bytes_total = 0
     root = repo.resolve(strict=True)
     if evidence_dir.is_symlink() or evidence_dir.resolve().is_relative_to(root):
         raise AdmissionError("Evidence directory must reside outside candidate worktree and not be a symlink")
@@ -3374,6 +3386,7 @@ def run_maker_checker_loop(
             allow_fixture_mode=allow_fixture_mode,
             requested_rule_ids=requested_rule_ids,
             evidence_dir=evidence_dir,
+            max_active_global=max_active_global,
         )
         run_id = admitted["run"]["run_id"]
         scope = tuple(admitted["admission"]["scope"])
@@ -3383,6 +3396,9 @@ def run_maker_checker_loop(
         repair_scope = list(scope)
         last_round_run = admitted["run"]
         selection = admitted["selection"]
+    context_bytes_total += int(admitted["g0"].get("agents_bytes", 0) or 0) + len(
+        str(selection.get("agent_input", "")).encode("utf-8")
+    )
 
     while True:
         round_started = clock()
@@ -3480,7 +3496,20 @@ def run_maker_checker_loop(
                 "repair_scope": list(repair_scope),
                 "timeout_seconds": round_rem,
             }
+            if next_round_num > 1:
+                context_bytes_total += len(
+                    json.dumps(
+                        {"feedback": feedback_summary, "findings": feedback_findings, "repair_scope": repair_scope},
+                        sort_keys=True,
+                    ).encode("utf-8")
+                )
+            _t_maker_start = clock()
             maker_res = maker_fn(root, maker_ctx) or {}
+            _maker_dt = max(0.0, clock() - _t_maker_start)
+            if next_round_num == 1:
+                maker_initial_s += _maker_dt
+            else:
+                maker_repair_s += _maker_dt
             if maker_res.get("tokens_used") is not None:
                 tokens_this_round = int(maker_res["tokens_used"])
             if maker_res.get("cost_used") is not None:
@@ -3675,6 +3704,7 @@ def run_maker_checker_loop(
             )
             break
 
+        _t_verify_start = clock()
         if verify_fn is not None:
             checks_summary = verify_fn(root, admitted, round_ev, frozen_plan_path, ver_rem)
         else:
@@ -3691,6 +3721,7 @@ def run_maker_checker_loop(
                 issue=issue,
                 run_id=run_id,
             )
+        verify_exec_s += max(0.0, clock() - _t_verify_start)
 
         summary_path = round_ev / "checks_summary.json"
         if not summary_path.is_file():
@@ -3834,6 +3865,10 @@ def run_maker_checker_loop(
         integrity_err = ""
         try:
             chk_rem = bound_subprocess_timeout(requested_timeout, rem_wall - max(0.0, clock() - round_started))
+            context_bytes_total += len(diff_proc.stdout.encode("utf-8", errors="replace")) + len(
+                str(selection.get("agent_input", "")).encode("utf-8")
+            )
+            _t_chk_start = clock()
             if checker_fn is not None:
                 checker_ctx = {
                     **admitted,
@@ -3863,6 +3898,7 @@ def run_maker_checker_loop(
                     ],
                     "rubric": build_rubric_report(decision="ACCEPT", hard_gate_passed=True, evidence_refs=ev_refs),
                 }
+            checker_exec_s += max(0.0, clock() - _t_chk_start)
             if not unchanged(snapshot_dir, hashes):
                 integrity_err = "Checker mutated frozen review snapshot"
             after_snap = compute_candidate_snapshot(root, base_sha=admitted["run"]["base_sha"])
@@ -3943,7 +3979,9 @@ def run_maker_checker_loop(
             integrity_error=integrity_err,
         )
         if final_cls["outcome"] == "PASS" and manifest_path_round.is_file():
+            _t_post_start = clock()
             after_qg = evaluate_quality_gates(root, admitted["run"]["base_sha"], "manifest.json", round_ev)
+            post_audit_exec_s += max(0.0, clock() - _t_post_start)
             write_immutable_json(round_ev / "post-audit-gates.json", after_qg)
             round_refs["post_audit_gates"] = f"{round_rel}/post-audit-gates.json"
             if not _post_audit_gates_passed(
@@ -4011,6 +4049,9 @@ def run_maker_checker_loop(
     with Journal(journal_path) as journal:
         events = journal.control_events(run_id)
         rounds = journal.list_control_rounds(run_id)
+    total_wall_s = max(0.0, clock() - loop_started)
+    verification_repair_s = verify_exec_s + post_audit_exec_s + maker_repair_s + checker_exec_s
+    dispatch_wait_coordination_s = max(0.0, total_wall_s - maker_initial_s - verification_repair_s)
     summary = {
         "run_id": run_id,
         "issue": issue,
@@ -4025,6 +4066,17 @@ def run_maker_checker_loop(
         "candidate_sha256": last_round_run["candidate_sha256"],
         "rounds": rounds,
         "events": events,
+        "phase_timings": {
+            "elapsed_wall_s": round(total_wall_s, 6),
+            "dispatch_wait_coordination_s": round(dispatch_wait_coordination_s, 6),
+            "verification_repair_s": round(verification_repair_s, 6),
+            "maker_initial_s": round(maker_initial_s, 6),
+            "maker_repair_s": round(maker_repair_s, 6),
+            "verify_exec_s": round(verify_exec_s, 6),
+            "checker_exec_s": round(checker_exec_s, 6),
+            "post_audit_exec_s": round(post_audit_exec_s, 6),
+            "context_bytes": int(context_bytes_total),
+        },
         "isolation_disclosure": ROLE_ISOLATION_DISCLOSURE,
         "mode": "FIXTURE_CONTROLLED" if allow_fixture_mode else "REAL_EXECUTION",
     }

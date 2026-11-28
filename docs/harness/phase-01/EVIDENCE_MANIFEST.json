@@ -897,5 +897,27 @@
       "test_scope": "LOCAL_CORPUS_LINKS",
       "summary": "248/248 knowledge anchor links in REFERENCE_INDEX.md resolve to exact headings across knowledge/01..06.md."
     }
-  ]
+  ],
+  "p08_evidence_linkage": {
+    "linkage_version": "1.0.0",
+    "note": "Additive P08-A..E evidence receipts; all 29 P01-B historical records and hashes above remain strictly unmodified.",
+    "baseline_revision": "077233fc39f2f38de51e680593c1175c0e174c68",
+    "linked_evaluation_doc": "docs/harness/OVERHEAD_EVALUATION.md",
+    "p08_records": [
+      {
+        "evidence_id": "EV-P08E-001",
+        "issue": 445,
+        "slice": "P08-E",
+        "benchmark_id": "P08E-COHORT-MATCHED-V1",
+        "mode": "CONTROLLED_FIXTURE",
+        "repetitions": 3,
+        "trial_count": 18,
+        "plan_sha256": "c9869d6072216a823178c28863353d4c88b8f3024d4c5ead5cb3828d567c963c",
+        "report_sha256": "6dc482fadd079e95f675d22daade041fc46e0e5b49f27e7143321f9c95c89b56",
+        "recommended_wip_limit": 1,
+        "sequential_only": true,
+        "summary": "Matched sequential (VCR 3/9=0.333, 8.152s, 22.080 slices/min) vs P08 orchestrated (VCR 6/9=0.667, 17.663s, 20.382 slices/min, -7.69% net throughput), 0 escaped defects, 0 safety regressions; WIP=1 retained."
+      }
+    ]
+  }
 }
