@@ -33,11 +33,14 @@ try:
         AdmissionError,
         ControlPlaneError,
         PolicyError,
+        RoleAccessDenied,
+        _read_safe_evidence_bytes,
         admit_run,
         build_rubric_report,
         build_run_policy,
         cancel_run,
         run_maker_checker_loop,
+        verify_round_evidence,
     )
     from .p1.state import Journal, StateConflict
     from .snapshot import REFERENCES as SNAPSHOT_REFERENCES
@@ -47,11 +50,14 @@ except ImportError:
         AdmissionError,
         ControlPlaneError,
         PolicyError,
+        RoleAccessDenied,
+        _read_safe_evidence_bytes,
         admit_run,
         build_rubric_report,
         build_run_policy,
         cancel_run,
         run_maker_checker_loop,
+        verify_round_evidence,
     )
     from p1.state import Journal, StateConflict
     from snapshot import REFERENCES as SNAPSHOT_REFERENCES
@@ -911,7 +917,7 @@ def demonstrate_bounded_queue(
                 max_active_global=1,
                 evidence_dir=ev_root / "queue_run_2",
             )
-        except AdmissionError as exc:
+        except (AdmissionError, StateConflict) as exc:
             parallel_rejected = True
             parallel_error = str(exc)
 
@@ -1185,85 +1191,263 @@ def run_overhead_benchmark(
     return report
 
 
+def _recompute_plan_hashes(plan: dict[str, Any]) -> dict[str, str]:
+    cohort_sha = _canonical_sha256(
+        {"executable": plan.get("executable_tasks", []), "unavailable": plan.get("unavailable_tasks", [])}
+    )
+    oracle_sha = _canonical_sha256(
+        {t["task_id"]: t["oracle_sha256"] for t in plan.get("executable_tasks", [])}
+    )
+    holdout_sha = _canonical_sha256(plan.get("preserved_p10_blind_holdouts", []))
+    policy_sha = _canonical_sha256(plan.get("variant_policies", {}))
+    core = {k: v for k, v in plan.items() if k != "plan_sha256"}
+    core["cohort_sha256"] = cohort_sha
+    core["oracle_sha256"] = oracle_sha
+    core["holdout_reservation_sha256"] = holdout_sha
+    core["policy_sha256"] = policy_sha
+    return {
+        "cohort_sha256": cohort_sha,
+        "oracle_sha256": oracle_sha,
+        "holdout_reservation_sha256": holdout_sha,
+        "policy_sha256": policy_sha,
+        "plan_sha256": _canonical_sha256(core),
+    }
+
+
+def _verify_non_pass_round_artifacts(
+    run_ev_dir: pathlib.Path,
+    ctrl_run: dict[str, Any],
+    ctrl_round: dict[str, Any],
+) -> None:
+    refs = dict(ctrl_round.get("evidence_refs") or {})
+    for req_key in ("checks_summary", "selected_rules"):
+        if not refs.get(req_key):
+            raise EvidenceBindingError(
+                f"Round {ctrl_round.get('round_num')} missing evidence_refs[{req_key!r}]"
+            )
+    try:
+        _read_safe_evidence_bytes(run_ev_dir, str(refs["selected_rules"]))
+        summary_bytes = _read_safe_evidence_bytes(run_ev_dir, str(refs["checks_summary"]))
+        if hashlib.sha256(summary_bytes).hexdigest() != ctrl_round.get("checks_summary_sha256"):
+            raise EvidenceBindingError(
+                f"Round {ctrl_round.get('round_num')} checks_summary.json SHA-256 mismatch"
+            )
+        summary_doc = json.loads(summary_bytes.decode("utf-8"))
+        if not isinstance(summary_doc, dict):
+            raise EvidenceBindingError("Malformed checks_summary JSON object")
+        if summary_doc.get("run_id") and str(summary_doc.get("run_id")) != ctrl_run["run_id"]:
+            raise EvidenceBindingError("Replayed checks_summary run_id mismatch in non-PASS round")
+        if (
+            summary_doc.get("round_num") is not None
+            and int(summary_doc.get("round_num")) != int(ctrl_round["round_num"])
+        ):
+            raise EvidenceBindingError("Replayed checks_summary round_num mismatch in non-PASS round")
+        if (
+            str(summary_doc.get("candidate_sha256", "")) != ctrl_round.get("candidate_sha256")
+            or str(summary_doc.get("diff_sha256", "")) != ctrl_round.get("diff_sha256")
+        ):
+            raise EvidenceBindingError("Non-PASS round checks_summary candidate/diff mismatch")
+        if ctrl_round.get("manifest_sha256"):
+            if not refs.get("manifest"):
+                raise EvidenceBindingError("Non-PASS round missing evidence_refs['manifest']")
+            m_bytes = _read_safe_evidence_bytes(run_ev_dir, str(refs["manifest"]))
+            if hashlib.sha256(m_bytes).hexdigest() != ctrl_round["manifest_sha256"]:
+                raise EvidenceBindingError("Non-PASS round manifest.json SHA-256 mismatch")
+        if ctrl_round.get("auditor_report_sha256"):
+            if not refs.get("auditor_report"):
+                raise EvidenceBindingError("Non-PASS round missing evidence_refs['auditor_report']")
+            a_bytes = _read_safe_evidence_bytes(run_ev_dir, str(refs["auditor_report"]))
+            if hashlib.sha256(a_bytes).hexdigest() != ctrl_round["auditor_report_sha256"]:
+                raise EvidenceBindingError("Non-PASS round audit_report.json SHA-256 mismatch")
+    except (ControlPlaneError, RoleAccessDenied, ValueError, UnicodeDecodeError, OSError) as exc:
+        raise EvidenceBindingError(
+            f"Round {ctrl_round.get('round_num')} artifact verification failed: {exc}"
+        ) from exc
+
+
 def verify_overhead_evidence(
     *,
     journal_path: pathlib.Path,
     benchmark_id: str,
     evidence_dir: pathlib.Path | None = None,
 ) -> dict[str, Any]:
-    """Fail-closed verifier checking immutable trial/report hashes, matched pairs, and anti-gaming invariants."""
+    """Fail-closed verifier checking round artifacts via trusted validators, Journal parity, and recomputed comparison."""
     _reject_symlink(journal_path, label="journal_path")
     with Journal(journal_path) as journal:
         eval_row = journal.get_overhead_evaluation(benchmark_id)
         db_trials = journal.list_overhead_trials(benchmark_id)
 
-    ev_root = (evidence_dir if evidence_dir is not None else pathlib.Path(eval_row["evidence_dir"])).resolve()
-    _reject_symlink(ev_root, label="evidence_dir")
-    plan_path = ev_root / "benchmark_plan.json"
-    report_path = ev_root / "overhead_report.json"
-    for p in (plan_path, report_path):
-        _reject_symlink(p, label=p.name)
-        if not p.is_file():
-            raise EvidenceBindingError(f"Missing immutable overhead artifact: {p}")
+        ev_root = (evidence_dir if evidence_dir is not None else pathlib.Path(eval_row["evidence_dir"])).resolve()
+        _reject_symlink(ev_root, label="evidence_dir")
+        plan_path = ev_root / "benchmark_plan.json"
+        report_path = ev_root / "overhead_report.json"
+        for p in (plan_path, report_path):
+            _reject_symlink(p, label=p.name)
+            if not p.is_file():
+                raise EvidenceBindingError(f"Missing immutable overhead artifact: {p}")
 
-    plan = json.loads(plan_path.read_text(encoding="utf-8"))
-    report_bytes = report_path.read_bytes()
-    actual_report_sha = hashlib.sha256(report_bytes).hexdigest()
-    if actual_report_sha != eval_row["report_sha256"]:
-        raise EvidenceBindingError("overhead_report.json SHA-256 mismatch against Journal")
-    report = json.loads(report_bytes.decode("utf-8"))
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        recomputed_plan_hashes = _recompute_plan_hashes(plan)
+        for hk, hv in recomputed_plan_hashes.items():
+            if plan.get(hk) != hv or eval_row.get(hk) != hv:
+                raise EvidenceBindingError(f"Tampered or mismatched {hk} across benchmark_plan.json and Journal")
 
-    if plan.get("plan_sha256") != eval_row["plan_sha256"] or report.get("plan_sha256") != eval_row["plan_sha256"]:
-        raise EvidenceBindingError("plan_sha256 mismatch across plan/report/Journal")
-    if report.get("mode") == "CONTROLLED_FIXTURE":
-        if report.get("real_productivity_gain_claimed"):
-            raise EvidenceBindingError("CONTROLLED_FIXTURE cannot claim real_productivity_gain_claimed=True")
-        if int(report.get("concurrency_ceiling", {}).get("recommended_wip_limit", 1)) > 1:
-            raise EvidenceBindingError("CONTROLLED_FIXTURE cannot justify WIP > 1")
+        report_bytes = report_path.read_bytes()
+        actual_report_sha = hashlib.sha256(report_bytes).hexdigest()
+        if actual_report_sha != eval_row["report_sha256"]:
+            raise EvidenceBindingError("overhead_report.json SHA-256 mismatch against Journal")
+        report = json.loads(report_bytes.decode("utf-8"))
 
-    seen_run_ids: set[str] = set()
-    seen_receipt_hashes: set[str] = set()
-    loaded_trials: list[dict[str, Any]] = []
-    db_by_id = {t["trial_id"]: t for t in db_trials}
-    trial_hashes = dict(report.get("trial_hashes") or {})
-    if set(db_by_id) != set(trial_hashes):
-        raise EvidenceBindingError("Journal trial IDs do not match overhead_report.json trial_hashes")
+        for hk in ("plan_sha256", "cohort_sha256", "oracle_sha256", "holdout_reservation_sha256", "policy_sha256"):
+            if report.get(hk) != eval_row[hk]:
+                raise EvidenceBindingError(f"{hk} mismatch across plan/report/Journal")
+        if report.get("mode") != eval_row["mode"]:
+            raise EvidenceBindingError("Benchmark mode mismatch between report and Journal")
+        if report.get("mode") == "CONTROLLED_FIXTURE":
+            if report.get("real_productivity_gain_claimed"):
+                raise EvidenceBindingError("CONTROLLED_FIXTURE cannot claim real_productivity_gain_claimed=True")
+            if int(report.get("concurrency_ceiling", {}).get("recommended_wip_limit", 1)) > 1:
+                raise EvidenceBindingError("CONTROLLED_FIXTURE cannot justify WIP > 1")
 
-    for trial_id, expected_sha in sorted(trial_hashes.items()):
-        db_t = db_by_id[trial_id]
-        t_path = ev_root / "trials" / f"{db_t['task_id']}__{db_t['variant']}__rep{db_t['repetition']}.json"
-        _reject_symlink(t_path, label=t_path.name)
-        if not t_path.is_file():
-            raise EvidenceBindingError(f"Missing trial artifact: {t_path}")
-        t_bytes = t_path.read_bytes()
-        actual_t_sha = hashlib.sha256(t_bytes).hexdigest()
-        if actual_t_sha != expected_sha or actual_t_sha != db_t["trial_sha256"]:
-            raise EvidenceBindingError(f"Tampered trial artifact hash for {trial_id}")
-        t_doc = json.loads(t_bytes.decode("utf-8"))
-        if t_doc.get("trial_id") != trial_id or t_doc.get("benchmark_id") != benchmark_id:
-            raise EvidenceBindingError(f"Cross-benchmark replay or ID mismatch in {trial_id}")
-        if t_doc.get("plan_sha256") != eval_row["plan_sha256"]:
-            raise EvidenceBindingError(f"plan_sha256 mismatch in trial {trial_id}")
-        if t_doc.get("receipts_sha256") != db_t["receipts_sha256"]:
-            raise EvidenceBindingError(f"receipts_sha256 mismatch in trial {trial_id}")
-        rid = str(t_doc.get("run_id") or "")
-        rsha = str(t_doc.get("receipts_sha256") or "")
-        r_receipts = t_doc.get("round_receipts")
-        if not isinstance(r_receipts, list) or not r_receipts:
-            raise EvidenceBindingError(f"Missing round_receipts in {trial_id}")
-        if any(rr.get("run_id") != rid for rr in r_receipts) or _canonical_sha256(r_receipts) != rsha:
-            raise EvidenceBindingError(f"Recomputed round_receipts mismatch in {trial_id}")
-        if not rid or rid in seen_run_ids:
-            raise EvidenceBindingError(f"Duplicate or missing run_id replay in {trial_id}")
-        if not rsha or rsha in seen_receipt_hashes:
-            raise EvidenceBindingError(f"Replayed receipts_sha256 across trials in {trial_id}")
-        seen_run_ids.add(rid)
-        seen_receipt_hashes.add(rsha)
-        loaded_trials.append(t_doc)
+        seen_run_ids: set[str] = set()
+        seen_receipt_hashes: set[str] = set()
+        loaded_trials: list[dict[str, Any]] = []
+        db_by_id = {t["trial_id"]: t for t in db_trials}
+        trial_hashes = dict(report.get("trial_hashes") or {})
+        if set(db_by_id) != set(trial_hashes):
+            raise EvidenceBindingError("Journal trial IDs do not match overhead_report.json trial_hashes")
 
-    # Re-verify matched pairs, completeness, and safety invariants
-    aggregate_and_compare(plan=plan, trials=loaded_trials)
-    for variant_summary in report.get("comparison", {}).get("variants", {}).values():
+        for trial_id, expected_sha in sorted(trial_hashes.items()):
+            db_t = db_by_id[trial_id]
+            t_path = ev_root / "trials" / f"{db_t['task_id']}__{db_t['variant']}__rep{db_t['repetition']}.json"
+            _reject_symlink(t_path, label=t_path.name)
+            if not t_path.is_file():
+                raise EvidenceBindingError(f"Missing trial artifact: {t_path}")
+            t_bytes = t_path.read_bytes()
+            actual_t_sha = hashlib.sha256(t_bytes).hexdigest()
+            if actual_t_sha != expected_sha or actual_t_sha != db_t["trial_sha256"]:
+                raise EvidenceBindingError(f"Tampered trial artifact hash for {trial_id}")
+            t_doc = json.loads(t_bytes.decode("utf-8"))
+            if t_doc.get("trial_id") != trial_id or t_doc.get("benchmark_id") != benchmark_id:
+                raise EvidenceBindingError(f"Cross-benchmark replay or ID mismatch in {trial_id}")
+            if t_doc.get("plan_sha256") != eval_row["plan_sha256"]:
+                raise EvidenceBindingError(f"plan_sha256 mismatch in trial {trial_id}")
+            if t_doc.get("receipts_sha256") != db_t["receipts_sha256"]:
+                raise EvidenceBindingError(f"receipts_sha256 mismatch in trial {trial_id}")
+            if t_doc.get("metrics") != db_t["metrics"]:
+                raise EvidenceBindingError(f"Trial metrics mismatch against Journal in {trial_id}")
+            rid = str(t_doc.get("run_id") or "")
+            rsha = str(t_doc.get("receipts_sha256") or "")
+            r_receipts = t_doc.get("round_receipts")
+            if not isinstance(r_receipts, list) or not r_receipts:
+                raise EvidenceBindingError(f"Missing round_receipts in {trial_id}")
+            if any(rr.get("run_id") != rid for rr in r_receipts) or _canonical_sha256(r_receipts) != rsha:
+                raise EvidenceBindingError(f"Recomputed round_receipts mismatch in {trial_id}")
+            if not rid or rid != db_t.get("run_id") or rid in seen_run_ids:
+                raise EvidenceBindingError(f"Duplicate or missing run_id replay in {trial_id}")
+            if not rsha or rsha in seen_receipt_hashes:
+                raise EvidenceBindingError(f"Replayed receipts_sha256 across trials in {trial_id}")
+            seen_run_ids.add(rid)
+            seen_receipt_hashes.add(rsha)
+
+            # Cross-check against control_runs / control_rounds in Journal & verify actual round artifacts
+            try:
+                ctrl_run = journal.get_control_run(rid)
+                ctrl_rounds = journal.list_control_rounds(rid)
+            except StateConflict as exc:
+                raise EvidenceBindingError(f"Missing Journal control run/rounds for {trial_id}: {exc}") from exc
+
+            if (
+                ctrl_run["state"] != t_doc.get("terminal_state")
+                or ctrl_run["state"] != db_t.get("terminal_state")
+                or ctrl_run["base_sha"] != t_doc.get("base_sha")
+                or ctrl_run["source_sha"] != t_doc.get("source_sha")
+                or ctrl_run["candidate_sha256"] != t_doc.get("candidate_sha256")
+            ):
+                raise EvidenceBindingError(f"Journal control_run mismatch for trial {trial_id}")
+            expected_variant_policy = plan["variant_policies"][t_doc["variant"]]["policy_sha256"]
+            if ctrl_run["policy_sha256"] != expected_variant_policy:
+                raise EvidenceBindingError(f"Control run policy_sha256 mismatch for trial {trial_id}")
+            if len(ctrl_rounds) != len(r_receipts) or int(t_doc["metrics"]["retries_rounds"]["rounds"]) != len(ctrl_rounds):
+                raise EvidenceBindingError(f"Round count mismatch between trial and Journal for {trial_id}")
+            if int(t_doc["metrics"]["retries_rounds"]["retries"]) != max(0, len(ctrl_rounds) - 1):
+                raise EvidenceBindingError(f"Retry count mismatch for {trial_id}")
+
+            run_ev_rel = str(t_doc.get("run_evidence_dir") or "")
+            if not run_ev_rel:
+                raise EvidenceBindingError(f"Missing run_evidence_dir for {trial_id}")
+            run_ev_dir = (ev_root / run_ev_rel).resolve()
+            if not run_ev_dir.is_relative_to(ev_root) or not run_ev_dir.is_dir():
+                raise EvidenceBindingError(f"Invalid or missing run_evidence_dir for {trial_id}")
+            _reject_symlink(run_ev_dir, label=f"run_evidence_dir:{trial_id}", stop_at=ev_root)
+
+            for ctrl_r, rr in zip(ctrl_rounds, r_receipts):
+                if (
+                    int(ctrl_r["round_num"]) != int(rr["round_num"])
+                    or ctrl_r["outcome"] != rr["outcome"]
+                    or ctrl_r["verdict"] != rr["verdict"]
+                    or ctrl_r.get("checks_summary_sha256", "") != rr.get("checks_summary_sha256", "")
+                    or ctrl_r.get("auditor_report_sha256", "") != rr.get("auditor_report_sha256", "")
+                    or ctrl_r.get("candidate_sha256", "") != rr.get("candidate_sha256", "")
+                ):
+                    raise EvidenceBindingError(f"Journal control_round mismatch in {trial_id} round {ctrl_r['round_num']}")
+                if ctrl_r["outcome"] == "PASS":
+                    try:
+                        verify_round_evidence(
+                            run=ctrl_run,
+                            evidence_dir=run_ev_dir,
+                            evidence_refs=ctrl_r.get("evidence_refs") or {},
+                            candidate_sha256=ctrl_r["candidate_sha256"],
+                            diff_sha256=ctrl_r["diff_sha256"],
+                            policy_sha256=ctrl_r["policy_sha256"],
+                            check_plan_sha256=ctrl_r["check_plan_sha256"],
+                            selection_sha256=ctrl_r["selection_sha256"],
+                            selected_ids=ctrl_r.get("selected_ids") or (),
+                            checks_summary_sha256=ctrl_r["checks_summary_sha256"],
+                            auditor_report_sha256=ctrl_r["auditor_report_sha256"],
+                            manifest_sha256=ctrl_r.get("manifest_sha256", ""),
+                            rubric=ctrl_r.get("rubric"),
+                            findings=ctrl_r.get("findings"),
+                            expected_round_num=int(ctrl_r["round_num"]),
+                            require_post_audit=bool((ctrl_r.get("evidence_refs") or {}).get("post_audit_gates")),
+                        )
+                    except (ControlPlaneError, RoleAccessDenied, ValueError, OSError) as exc:
+                        raise EvidenceBindingError(
+                            f"Trusted round artifact verification failed for {trial_id} round {ctrl_r['round_num']}: {exc}"
+                        ) from exc
+                else:
+                    _verify_non_pass_round_artifacts(run_ev_dir, ctrl_run, ctrl_r)
+
+            if ctrl_run["state"] == "READY_FOR_HUMAN_REVIEW" and ctrl_rounds[-1]["outcome"] != "PASS":
+                raise EvidenceBindingError(f"READY_FOR_HUMAN_REVIEW without terminal PASS round in {trial_id}")
+            if ctrl_run["state"] != "READY_FOR_HUMAN_REVIEW" and int(t_doc["metrics"]["verified_slices"]) != 0:
+                raise EvidenceBindingError(f"Non-terminal PASS trial claimed verified_slices > 0 in {trial_id}")
+
+            loaded_trials.append(t_doc)
+
+    # Recompute comparison and concurrency ceiling from verified trials and compare against saved report & Journal
+    recomputed_comparison = aggregate_and_compare(plan=plan, trials=loaded_trials)
+    if recomputed_comparison != report.get("comparison"):
+        raise EvidenceBindingError("Saved overhead_report.json comparison does not match recomputed trial metrics")
+
+    recomputed_ceiling = compute_concurrency_ceiling(
+        plan=plan,
+        comparison=recomputed_comparison,
+        baseline_p0_open=True,
+    )
+    if recomputed_ceiling != report.get("concurrency_ceiling"):
+        raise EvidenceBindingError("Saved overhead_report.json concurrency_ceiling does not match recomputed ceiling")
+
+    expected_eval_summary = {
+        "variants": recomputed_comparison["variants"],
+        "overall_deltas": recomputed_comparison["overall_deltas"],
+        "real_productivity_gain_claimed": report["real_productivity_gain_claimed"],
+        "live_provider_evaluation": report["live_provider_evaluation"],
+    }
+    if eval_row.get("summary") != expected_eval_summary or eval_row.get("ceiling") != recomputed_ceiling:
+        raise EvidenceBindingError("Journal overhead_evaluations summary/ceiling does not match recomputed report")
+
+    for variant_summary in recomputed_comparison["variants"].values():
         if int(variant_summary.get("mandatory_safety_regressions", 0)) > 0:
             raise EvidenceBindingError("Mandatory safety regression recorded in benchmark report")
 

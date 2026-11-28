@@ -616,6 +616,54 @@ class JournalTests(unittest.TestCase):
             self.assertEqual(len(state.experiment_events("EXP-STATE-01")), 3)
             self.assertEqual(len(state.list_experiments(issue=443, decision="REJECT")), 1)
 
+    def test_concurrent_create_control_run_enforces_global_wip1_in_same_transaction(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = pathlib.Path(td) / "concurrent.sqlite"
+            with Journal(db_path) as init_journal:
+                self.assertEqual(init_journal.active_control_runs(), [])
+
+            barrier = threading.Barrier(2)
+            results: list[str] = []
+            lock = threading.Lock()
+
+            def _try_create(issue: int, run_id: str) -> None:
+                with Journal(db_path) as j:
+                    barrier.wait(timeout=10)
+                    try:
+                        j.create_control_run(
+                            run_id=run_id,
+                            issue=issue,
+                            source_sha="a" * 40,
+                            base_sha="a" * 40,
+                            candidate_sha256="b" * 64,
+                            branch=f"feature/{issue}-concurrent",
+                            worktree=f"/tmp/wt-{issue}",
+                            agents_sha256="c" * 64,
+                            selection_sha256="d" * 64,
+                            check_plan_sha256="e" * 64,
+                            policy_sha256="f" * 64,
+                            policy={"wip_limit": 1, "sequential_only": True},
+                            admission={"issue": issue, "scope": ["docs/a.md"]},
+                        )
+                        with lock:
+                            results.append("OK")
+                    except StateConflict:
+                        with lock:
+                            results.append("CONFLICT")
+
+            t1 = threading.Thread(target=_try_create, args=(4451, "run-c-1"))
+            t2 = threading.Thread(target=_try_create, args=(4452, "run-c-2"))
+            t1.start()
+            t2.start()
+            t1.join(timeout=15)
+            t2.join(timeout=15)
+
+            self.assertEqual(sorted(results), ["CONFLICT", "OK"])
+            with Journal(db_path) as j:
+                self.assertEqual(len(j.active_control_runs()), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -787,7 +787,7 @@ def admit_run(
     allow_fixture_mode: bool = False,
     requested_rule_ids: list[str] | tuple[str, ...] = (),
     evidence_dir: pathlib.Path | None = None,
-    max_active_global: int | None = None,
+    max_active_global: int = 1,
 ) -> dict[str, Any]:
     """Admit a single scoped Issue run into the P08-A control plane (fail closed)."""
     authorize_role_action("orchestrator", "admit_run")
@@ -795,8 +795,8 @@ def admit_run(
 
     if type(issue) is not int or issue < 1:
         raise AdmissionError("Issue must be a positive integer")
-    if max_active_global is not None and (type(max_active_global) is not int or max_active_global < 1):
-        raise AdmissionError("max_active_global must be a positive integer when specified")
+    if type(max_active_global) is not int or max_active_global != 1:
+        raise AdmissionError("P08 enforces global WIP=1 by default; parallel admission requires P09 approval")
     if journal_path.is_symlink() or journal_path.parent.is_symlink():
         raise AdmissionError("Journal path must not be a symlink")
 
@@ -911,12 +911,6 @@ def admit_run(
     }
 
     with Journal(journal_path) as journal:
-        if max_active_global is not None:
-            active_runs = journal.active_control_runs()
-            if len(active_runs) >= max_active_global:
-                raise AdmissionError(
-                    f"Global WIP/queue limit reached: active={len(active_runs)} >= max_active_global={max_active_global}"
-                )
         created = journal.create_control_run(
             run_id=rid,
             issue=issue,
@@ -934,6 +928,7 @@ def admit_run(
             evidence_dir=ev_dir_str,
             frozen_plan=check_plan,
             sequential_only=bool(frozen_policy["sequential_only"]),
+            max_active_global=max_active_global,
             actor_role="host",
         )
         journal.record_checkpoint(
@@ -3273,7 +3268,7 @@ def run_maker_checker_loop(
     monotonic_fn: Callable[[], float] | None = None,
     requested_timeout: int = 300,
     resume_run_id: str | None = None,
-    max_active_global: int | None = None,
+    max_active_global: int = 1,
 ) -> dict[str, Any]:
     """Execute P08-B/C multi-round Maker -> Host verification -> independent Checker loop with restart resume."""
     import time as _time

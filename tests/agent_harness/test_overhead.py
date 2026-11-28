@@ -1,16 +1,19 @@
+import hashlib
 import json
 import os
 import pathlib
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "scripts" / "agent_harness"))
 
+import orchestrator  # noqa: E402
 import overhead  # noqa: E402
-from p1.state import Journal  # noqa: E402
+from p1.state import Journal, StateConflict  # noqa: E402
 
 
 class TestOverheadEvaluation(unittest.TestCase):
@@ -233,6 +236,153 @@ class TestOverheadEvaluation(unittest.TestCase):
             ev_dir = tmp_p / "q_ev"
             rc = overhead.main(["queue-demo", "--journal", str(j_path), "--evidence-dir", str(ev_dir)])
             self.assertEqual(rc, 0)
+
+    def test_verify_overhead_evidence_rejects_round_artifact_and_report_recompute_tampering(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="p08e-round-tamper-") as tmp:
+            tmp_p = pathlib.Path(tmp)
+            journal_path = tmp_p / "journal.sqlite"
+            ev_dir = tmp_p / "evidence"
+            overhead.run_controlled_overhead_demo(
+                repo=REPO_ROOT,
+                journal_path=journal_path,
+                evidence_dir=ev_dir,
+                repetitions=1,
+                benchmark_id="P08E-ROUND-TAMPER-001",
+            )
+
+            # 1. Tamper actual round-01 checks_summary.json -> trusted verify_round_evidence fails closed
+            cs_path = ev_dir / "runs" / "T-DOC-01__sequential_baseline__rep1" / "round-01" / "checks_summary.json"
+            orig_cs_bytes = cs_path.read_bytes()
+            os.chmod(cs_path, 0o644)
+            cs_doc = json.loads(orig_cs_bytes.decode("utf-8"))
+            cs_doc["status"] = "FAIL"
+            cs_path.write_bytes(json.dumps(cs_doc).encode("utf-8"))
+            with self.assertRaises(overhead.EvidenceBindingError):
+                overhead.verify_overhead_evidence(
+                    journal_path=journal_path,
+                    benchmark_id="P08E-ROUND-TAMPER-001",
+                    evidence_dir=ev_dir,
+                )
+            # Restore checks_summary.json so we can isolate the next negative control
+            cs_path.write_bytes(orig_cs_bytes)
+            os.chmod(cs_path, 0o444)
+            self.assertEqual(
+                overhead.verify_overhead_evidence(
+                    journal_path=journal_path,
+                    benchmark_id="P08E-ROUND-TAMPER-001",
+                    evidence_dir=ev_dir,
+                )["status"],
+                "VERIFIED",
+            )
+
+            # 2. Forge comparison inside overhead_report.json (even with matching report_sha256 in Journal)
+            rep_path = ev_dir / "overhead_report.json"
+            os.chmod(rep_path, 0o644)
+            rep_doc = json.loads(rep_path.read_text(encoding="utf-8"))
+            rep_doc["comparison"]["variants"]["p08_orchestrated"]["verified_slices"] = 99
+            forged_bytes = json.dumps(rep_doc, indent=2, sort_keys=True).encode("utf-8")
+            rep_path.write_bytes(forged_bytes)
+            forged_sha = hashlib.sha256(forged_bytes).hexdigest()
+            with Journal(journal_path) as journal:
+                journal.db.execute(
+                    "UPDATE overhead_evaluations SET report_sha256=? WHERE benchmark_id=?",
+                    (forged_sha, "P08E-ROUND-TAMPER-001"),
+                )
+            with self.assertRaisesRegex(overhead.EvidenceBindingError, "recomputed trial metrics"):
+                overhead.verify_overhead_evidence(
+                    journal_path=journal_path,
+                    benchmark_id="P08E-ROUND-TAMPER-001",
+                    evidence_dir=ev_dir,
+                )
+
+    def test_concurrent_admissions_enforce_default_global_wip1_atomically(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="p08e-concurrent-wip1-") as tmp:
+            tmp_p = pathlib.Path(tmp)
+            j_path = tmp_p / "journal.sqlite"
+            ev_dir = tmp_p / "ev"
+            stub_task = {
+                "task_id": "CONCURRENT-WIP1",
+                "workload_spec": {
+                    "target_file": "docs/routing_note.md",
+                    "initial_content": "# WIP=1 Concurrency Test\n",
+                    "check_script": "import sys\nsys.exit(0)\n",
+                },
+            }
+            repo1, base1 = overhead._init_disposable_task_repo(tmp_p, "c1", stub_task, 44595)
+            repo2, base2 = overhead._init_disposable_task_repo(tmp_p, "c2", stub_task, 44596)
+
+            # 1. Explicit max_active_global=2 is rejected fail-closed
+            with self.assertRaises(orchestrator.AdmissionError):
+                orchestrator.admit_run(
+                    repo=repo1,
+                    issue=44595,
+                    journal_path=j_path,
+                    base_sha=base1,
+                    issue_data={"state": "OPEN", "title": "C1", "body": "## Target Directories (allowed paths)\n- `docs/routing_note.md`\n"},
+                    approval={"status": "FIXTURE_APPROVED", "approved_by": "p08e-wip-test"},
+                    policy=orchestrator.build_run_policy(approved_by="p08e-wip-test"),
+                    check_profile="quick",
+                    maker_provider="fixture",
+                    checker_provider="fixture",
+                    capability_overrides={"fixture_maker": True, "fixture_checker": True},
+                    require_isolated_worktree=False,
+                    require_protected_approval=False,
+                    allow_fixture_mode=True,
+                    max_active_global=2,
+                    evidence_dir=ev_dir / "bad_wip2",
+                )
+
+            # 2. Two concurrent threads calling default admit_run (no max_active_global arg) on different Issues
+            barrier = threading.Barrier(2)
+            outcomes: list[tuple[str, str]] = []
+            lock = threading.Lock()
+
+            def _worker(repo: pathlib.Path, base_sha: str, issue: int, ev_sub: str) -> None:
+                barrier.wait(timeout=10)
+                try:
+                    res = orchestrator.admit_run(
+                        repo=repo,
+                        issue=issue,
+                        journal_path=j_path,
+                        base_sha=base_sha,
+                        issue_data={
+                            "state": "OPEN",
+                            "title": f"Concurrent {issue}",
+                            "body": "## Target Directories (allowed paths)\n- `docs/routing_note.md`\n",
+                        },
+                        approval={"status": "FIXTURE_APPROVED", "approved_by": "p08e-wip-test"},
+                        policy=orchestrator.build_run_policy(approved_by="p08e-wip-test"),
+                        check_profile="quick",
+                        maker_provider="fixture",
+                        checker_provider="fixture",
+                        capability_overrides={"fixture_maker": True, "fixture_checker": True},
+                        require_isolated_worktree=False,
+                        require_protected_approval=False,
+                        allow_fixture_mode=True,
+                        evidence_dir=ev_dir / ev_sub,
+                    )
+                    with lock:
+                        outcomes.append(("ADMITTED", res["run"]["run_id"]))
+                except (StateConflict, orchestrator.AdmissionError) as exc:
+                    with lock:
+                        outcomes.append(("REJECTED", str(exc)))
+
+            t1 = threading.Thread(target=_worker, args=(repo1, base1, 44595, "run1"))
+            t2 = threading.Thread(target=_worker, args=(repo2, base2, 44596, "run2"))
+            t1.start()
+            t2.start()
+            t1.join(timeout=30)
+            t2.join(timeout=30)
+
+            self.assertEqual(len(outcomes), 2)
+            admitted_list = [o for o in outcomes if o[0] == "ADMITTED"]
+            rejected_list = [o for o in outcomes if o[0] == "REJECTED"]
+            self.assertEqual(len(admitted_list), 1, outcomes)
+            self.assertEqual(len(rejected_list), 1, outcomes)
+            with Journal(j_path) as journal:
+                active = journal.active_control_runs()
+                self.assertEqual(len(active), 1)
+                self.assertEqual(active[0]["run_id"], admitted_list[0][1])
 
 
 if __name__ == "__main__":

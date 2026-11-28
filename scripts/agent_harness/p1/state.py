@@ -1328,6 +1328,7 @@ class Journal:
         frozen_plan: dict[str, Any] | None = None,
         next_action: str = "",
         sequential_only: bool = True,
+        max_active_global: int | None = 1,
         actor_role: str = "host",
     ) -> dict[str, Any]:
         safe_policy = _redact_json_value(policy, max_chars=MAX_FINDING_CHARS)
@@ -1348,16 +1349,22 @@ class Journal:
         }
         try:
             self.db.execute("BEGIN IMMEDIATE")
-            if sequential_only:
-                active = self.db.execute(
+            effective_cap = max_active_global if max_active_global is not None else (1 if sequential_only else None)
+            if effective_cap is not None:
+                if type(effective_cap) is not int or effective_cap < 1:
+                    raise StateConflict("max_active_global must be a positive integer")
+                if sequential_only and effective_cap != 1:
+                    raise StateConflict("Sequential WIP=1 requires max_active_global=1")
+                active_rows = self.db.execute(
                     """SELECT run_id, issue, state FROM control_runs
                        WHERE state IN ('ADMITTED','DISPATCHED','MAKER_RUNNING','VERIFYING','CHECKING','REPAIR_REQUIRED')
-                       LIMIT 1"""
-                ).fetchone()
-                if active is not None:
+                       ORDER BY rowid ASC"""
+                ).fetchall()
+                if len(active_rows) >= effective_cap:
+                    first = active_rows[0]
                     raise StateConflict(
-                        f"Sequential WIP=1 violation: control run {active['run_id']} "
-                        f"(Issue #{active['issue']}, state={active['state']}) is active"
+                        f"Sequential WIP={effective_cap} violation: control run {first['run_id']} "
+                        f"(Issue #{first['issue']}, state={first['state']}) is active"
                     )
             self.db.execute(
                 """INSERT INTO control_runs(
