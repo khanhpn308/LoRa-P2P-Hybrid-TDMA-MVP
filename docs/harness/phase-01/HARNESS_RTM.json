@@ -2114,5 +2114,66 @@
         ]
       }
     ]
+  },
+  "p09_evidence_linkage": {
+    "linkage_version": "1.0.0",
+    "note": "Additive P09 pattern assessment linkage; all 45 P01-B historical records/hashes and P08-A..E linkage above remain strictly unmodified.",
+    "issue": 448,
+    "baseline_revision": "29e4cc0c365ca5f60f8428a8399729bd71091c6c",
+    "linked_assessment_doc": "docs/harness/PATTERN_ASSESSMENT.md",
+    "requirements": [
+      "H2-ORC-06",
+      "H2-ORC-08",
+      "H2-FBK-09",
+      "OD-08",
+      "OD-09"
+    ],
+    "core_p08_status": "MANDATORY_PRESERVED_NOT_NA",
+    "maturity_assessment": {
+      "level_3_core_orchestration": "IMPLEMENTED_SOFTWARE_CONTROLLED_PARTIAL_LIVE",
+      "level_4_self_feeding_loop": "NOT_IMPLEMENTED_NOT_VERIFIED",
+      "level_5_fleet_orchestration": "CONDITIONAL_NOT_EXERCISED_NOT_VERIFIED"
+    },
+    "dispositions": {
+      "advanced_graph_fanout": {
+        "requirements": [
+          "H2-ORC-06",
+          "H2-FBK-09",
+          "OD-08"
+        ],
+        "five_criteria_met_count": 2,
+        "proposal": "PROPOSED_CONDITIONAL_DEFERRAL",
+        "approval_status": "PENDING_OWNER_APPROVAL"
+      },
+      "fleet_parallel_shared_memory": {
+        "requirements": [
+          "H2-ORC-08",
+          "OD-09"
+        ],
+        "recommended_wip_limit": 1,
+        "sequential_only": true,
+        "proposal": "PROPOSED_CONDITIONAL_DEFERRAL",
+        "approval_status": "PENDING_OWNER_APPROVAL"
+      }
+    },
+    "p10_verification_inputs": [
+      "docs/harness/phase-01/HARNESS_RTM.json",
+      "docs/harness/phase-01/EVIDENCE_MANIFEST.json",
+      "docs/harness/OVERHEAD_EVALUATION.md",
+      "docs/harness/EXPERIMENT_LOG.md",
+      "docs/harness/PATTERN_ASSESSMENT.md",
+      "docs/QUALITY_SCORE.md",
+      "docs/harness/ADVANCED_PACK.md"
+    ],
+    "remaining_mandatory_gaps": [
+      "issue_424_secret_scan_false_positives",
+      "rf_tracker_gofmt_drift",
+      "p08e_delta_audit_not_verified",
+      "live_representative_task_benchmark_and_token_cost_metering",
+      "human_rubric_calibration_od09",
+      "human_review_and_reconciliation_person_min",
+      "fresh_session_and_full_cycle_p10_audit",
+      "owner_disposition_on_p09_deferrals"
+    ]
   }
 }
