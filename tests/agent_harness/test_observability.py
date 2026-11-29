@@ -15,13 +15,13 @@ from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "scripts" / "agent_harness"))
 
-import check as check_mod
-import feature_state as fs
-import observability as obs
-from p1 import cli as p1_cli
-from p1.process import execute_checked
-from p1.state import Journal, StateConflict
-import pr_review as pr_rev
+from verification import check as check_mod
+from state import feature_state as fs
+from observability import observability as obs
+from core import cli as p1_cli
+from core.process import execute_checked
+from state.journal import Journal, StateConflict
+from verification import pr_review as pr_rev
 
 
 def _git(repo: pathlib.Path, *args: str) -> str:
@@ -53,15 +53,15 @@ class ObservabilityAndHandoffTests(unittest.TestCase):
             ".go-version",
             "scripts/verify_structure.py",
             "scripts/harness_doctor.py",
-            "docs/development/harness-fast-lane.md",
-            "docs/development/harness-quality-gates.md",
-            "docs/development/AI_TASK_START_PROTOCOL.md",
-            "docs/development/agent-harness-firmware.md",
-            "docs/development/agy-supervised-pilot.md",
-            "docs/development/c-clean-code-refactoring-standard.md",
-            "docs/development/ccars-graph-first-adoption.md",
-            "docs/development/firmware/C_CODING_STANDARD_V2.md",
-            "docs/development/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md",
+            "docs/harness/harness-fast-lane.md",
+            "docs/harness/harness-quality-gates.md",
+            "docs/harness/AI_TASK_START_PROTOCOL.md",
+            "docs/harness/archive/agent-harness-firmware.md",
+            "docs/harness/archive/agy-supervised-pilot.md",
+            "docs/standards/firmware/c-clean-code-refactoring-standard.md",
+            "docs/harness/ccars-graph-first-adoption.md",
+            "docs/standards/firmware/C_CODING_STANDARD_V2.md",
+            "docs/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md",
             "docs/adr/0004-pure-cad-csma-ca-mac.md",
         ):
             src = real_repo / rel

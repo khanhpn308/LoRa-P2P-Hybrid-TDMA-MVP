@@ -11,9 +11,9 @@ import unittest
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "scripts" / "agent_harness"))
 
-import orchestrator  # noqa: E402
-import overhead  # noqa: E402
-from p1.state import Journal, StateConflict  # noqa: E402
+from core import orchestrator  # noqa: E402
+from experiments import overhead  # noqa: E402
+from state.journal import Journal, StateConflict  # noqa: E402
 
 
 class TestOverheadEvaluation(unittest.TestCase):

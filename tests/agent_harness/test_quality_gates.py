@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "agent_harness"))
-import quality_gates as gates
+from verification import quality_gates as gates
 
 FIXTURES = Path(__file__).parent / "fixtures" / "quality_gates"
 
@@ -201,8 +201,8 @@ class GitTests(unittest.TestCase):
             self.assertEqual(self.rule(name)["status"], "NOT_RUN")
 
     def test_standards_policy_documents_require_tooling_and_security(self):
-        for name in ("docs/development/firmware/C_CODING_STANDARD_V2.md",
-                     "docs/development/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md"):
+        for name in ("docs/standards/firmware/C_CODING_STANDARD_V2.md",
+                     "docs/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md"):
             self.assertEqual(gates.route([name]), {"all", "tooling", "security"})
 
     def test_harness_control_paths_require_tooling_and_security(self):
@@ -210,14 +210,14 @@ class GitTests(unittest.TestCase):
             "AGENTS.md", "firmware/AGENTS.md", ".github/copilot-instructions.md",
             ".github/instructions/backend.instructions.md", ".agents/agents/harness-coordinator.md",
             ".agents/agents/c-structural-refactor.md",
-            "docs/development/c-clean-code-refactoring-standard.md",
-            "docs/development/ccars-graph-first-adoption.md",
-            ".agents/skills/example/SKILL.md", ".agent-harness/worker.md", ".agent-harness/auditor.md",
-            ".agent-harness/security/provider-decision.md", ".codex/config.toml",
-            "docs/development/harness-fast-lane.md", "docs/development/harness-quality-gates.md",
-            "docs/development/AI_TASK_START_PROTOCOL.md", "docs/development/agent-harness-firmware.md",
-            "docs/development/agy-supervised-pilot.md", "scripts/agent_harness/scope.py",
-            "scripts/agent_harness/p1/pilot.py",
+            "docs/standards/firmware/c-clean-code-refactoring-standard.md",
+            "docs/harness/ccars-graph-first-adoption.md",
+            ".agents/skills/example/SKILL.md", ".agents/agents/worker.md", ".agents/agents/auditor.md",
+            "docs/harness/provider-decision.md", ".codex/config.toml",
+            "docs/harness/harness-fast-lane.md", "docs/harness/harness-quality-gates.md",
+            "docs/harness/AI_TASK_START_PROTOCOL.md", "docs/harness/archive/agent-harness-firmware.md",
+            "docs/harness/archive/agy-supervised-pilot.md", "scripts/agent_harness/core/scope.py",
+            "scripts/agent_harness/experiments/pilot.py",
         )
         for name in controls:
             with self.subTest(path=name):
@@ -267,11 +267,11 @@ class GitTests(unittest.TestCase):
 
     def test_control_only_cli_blocks_without_required_receipts(self):
         controls = ("AGENTS.md", ".agents/agents/harness-coordinator.md",
-                    ".agent-harness/auditor.md", ".github/copilot-instructions.md",
-                    "docs/development/harness-fast-lane.md", "docs/development/harness-quality-gates.md",
+                    ".agents/agents/auditor.md", ".github/copilot-instructions.md",
+                    "docs/harness/harness-fast-lane.md", "docs/harness/harness-quality-gates.md",
                     ".agents/agents/c-structural-refactor.md",
-                    "docs/development/c-clean-code-refactoring-standard.md",
-                    "docs/development/ccars-graph-first-adoption.md")
+                    "docs/standards/firmware/c-clean-code-refactoring-standard.md",
+                    "docs/harness/ccars-graph-first-adoption.md")
         for name in controls:
             self.write(name, "Baseline policy\n")
         self.git("add", ".")
@@ -532,7 +532,7 @@ class StandardsCheckV2Tests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         gates.git(self.root, "init", "-q")
-        std_rel = "docs/development/firmware/C_CODING_STANDARD_V2.md"
+        std_rel = "docs/standards/firmware/C_CODING_STANDARD_V2.md"
         actual_std = Path(__file__).resolve().parents[2] / std_rel
         self.write(std_rel, actual_std.read_text(encoding="utf-8"))
         self.write("firmware/test.c", "int val = 42;\n")
@@ -547,7 +547,7 @@ class StandardsCheckV2Tests(unittest.TestCase):
         self.log = b"Synthetic quality gates log\n"
         (self.evidence / "checks.log").write_bytes(self.log)
 
-        from standards_policy import select_rules, digest
+        from verification.standards_policy import select_rules, digest
         self.selection = select_rules(self.root, ["firmware/test.c"], base=self.base, version=2,
                                       candidate_sha256=self.source["candidate_sha256"])
         self.hashes = {r["rule_id"]: r["rule_sha256"] for r in self.selection["rules"]}

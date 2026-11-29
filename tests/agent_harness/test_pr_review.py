@@ -20,9 +20,9 @@ HARNESS_DIR = Path(__file__).resolve().parents[2] / "scripts" / "agent_harness"
 if str(HARNESS_DIR) not in sys.path:
     sys.path.insert(0, str(HARNESS_DIR))
 
-import pr_review
-import pr_review_policy as policy
-import standards_policy
+from verification import pr_review
+from verification import pr_review_policy as policy
+from verification import standards_policy
 
 
 class PRReviewPolicyUnitTests(unittest.TestCase):
@@ -2258,8 +2258,8 @@ class PRReviewCLITests(unittest.TestCase):
                 mocked_invoke.assert_not_called()
 
     def test_inspect_pr_feature_state_detects_valid_stale_and_issue_mismatch(self):
-        import feature_state as fs
-        from p1.state import issue_host_proof
+        from state import feature_state as fs
+        from state.journal import issue_host_proof
 
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)

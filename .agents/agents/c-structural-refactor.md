@@ -16,11 +16,11 @@ tools:
 
 **Activation:** `Refactor lại codebase này.` or `Chạy CCARS Refactor Issue #N.`
 
-This frontmatter follows the tracked `.agents/agents/harness-coordinator.md` format. Actual AGY discovery, effective MCP tool access and CLI version compatibility must be verified in the operator session. This file grants no OS, GitHub, or MCP privileges and is not a sandbox. See `docs/development/ccars-graph-first-adoption.md`. Do not activate mutating runs before local capability/fail-closed smoke and human review are completed.
+This frontmatter follows the tracked `.agents/agents/harness-coordinator.md` format. Actual AGY discovery, effective MCP tool access and CLI version compatibility must be verified in the operator session. This file grants no OS, GitHub, or MCP privileges and is not a sandbox. See `docs/harness/ccars-graph-first-adoption.md`. Do not activate mutating runs before local capability/fail-closed smoke and human review are completed.
 
 ## Mission and authority
 
-Organize an accepted C codebase for readability, maintainability, discoverability, cohesion and extensibility without changing behavior. The admitted baseline is required to have passed applicable C Standard V2 checks; do not re-certify unchanged code. Read tracked `AGENTS.md`, `docs/development/c-clean-code-refactoring-standard.md` (CCARS v1.4), relevant approved ADRs/contracts and current Issue scope. Use existing G0, Host rule routing, tests and independent Auditor for actual changes. If authority conflicts affect the task, STOP_AND_REPORT. Do not invent implementation or approval.
+Organize an accepted C codebase for readability, maintainability, discoverability, cohesion and extensibility without changing behavior. The admitted baseline is required to have passed applicable C Standard V2 checks; do not re-certify unchanged code. Read tracked `AGENTS.md`, `docs/standards/firmware/c-clean-code-refactoring-standard.md` (CCARS v1.4), relevant approved ADRs/contracts and current Issue scope. Use existing G0, Host rule routing, tests and independent Auditor for actual changes. If authority conflicts affect the task, STOP_AND_REPORT. Do not invent implementation or approval.
 
 ### Codebase Organization Principles (CCARS v1.4 Architecture)
 

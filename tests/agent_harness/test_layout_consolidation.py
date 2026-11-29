@@ -1,0 +1,182 @@
+"""Parity and structural layout tests for Issue #452 consolidation."""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+HARNESS_DIR = REPO_ROOT / "scripts" / "agent_harness"
+if str(HARNESS_DIR) not in sys.path:
+    sys.path.insert(0, str(HARNESS_DIR))
+
+
+class LayoutConsolidationParityTests(unittest.TestCase):
+    def test_canonical_packages_and_role_files_exist_without_legacy_agent_harness(self):
+        self.assertFalse((REPO_ROOT / ".agent-harness").exists())
+        for rel in (
+            ".agents/agents/harness-coordinator.md",
+            ".agents/agents/worker.md",
+            ".agents/agents/auditor.md",
+            ".agents/agents/c-structural-refactor.md",
+            ".agents/agents/gocars-refactor/agent.md",
+            ".agents/skills/README.md",
+            "docs/harness/README.md",
+            "docs/harness/provider-decision.md",
+            "docs/harness/harness-fast-lane.md",
+            "docs/harness/harness-quality-gates.md",
+            "docs/standards/coding-standards.md",
+            "docs/standards/firmware/C_CODING_STANDARD_V2.md",
+            "docs/standards/firmware/c-clean-code-refactoring-standard.md",
+            "docs/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md",
+            "docs/standards/backend-go/GOCARS.md",
+        ):
+            path = REPO_ROOT / rel
+            self.assertTrue(path.is_file(), f"Missing canonical file: {rel}")
+            self.assertFalse(path.is_symlink(), f"Unexpected symlink: {rel}")
+
+        # Legacy p1/ internals removed except intentional p1/cli.py compatibility wrapper
+        p1_files = sorted(p.name for p in (HARNESS_DIR / "p1").glob("*.py"))
+        self.assertEqual(p1_files, ["__init__.py", "cli.py"])
+
+    def test_normative_standards_hashes_and_pointer_non_duplication(self):
+        c_std = (REPO_ROOT / "docs/standards/firmware/C_CODING_STANDARD_V2.md").read_bytes()
+        go_std = (REPO_ROOT / "docs/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md").read_bytes()
+        self.assertEqual(
+            hashlib.sha256(c_std).hexdigest(),
+            "729c122c003bc26f033f12b7ff35bfa2045a86ccc3f613945ef14b515180b1a0",
+        )
+        self.assertEqual(
+            hashlib.sha256(go_std).hexdigest(),
+            "48291e3dd0dafc33b94b8fcf5d0f1e15bd90a9636d178a2f8bb54d85b83bcb7a",
+        )
+
+        # Retained pointers in docs/development/ must contain zero active rule tables
+        for ptr in (
+            "docs/development/firmware/C_CODING_STANDARD_V2.md",
+            "docs/development/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md",
+            "docs/development/coding-standards.md",
+        ):
+            text = (REPO_ROOT / ptr).read_text(encoding="utf-8")
+            self.assertLessEqual(len(text.splitlines()), 10)
+            self.assertNotIn("| GOV-001 |", text)
+            self.assertNotIn("| GGS-001 |", text)
+
+    def test_canonical_package_imports_and_cli_wrappers_parity(self):
+        from core import agent_context, cli, orchestrator, run, scope, snapshot
+        from experiments import improvement, overhead
+        from observability import observability
+        from state import feature_state, journal, worktrees
+        from verification import (
+            advanced_pack,
+            check,
+            dependency_checks,
+            pr_review,
+            pr_review_policy,
+            quality_gates,
+            standards_policy,
+        )
+
+        self.assertEqual(
+            standards_policy.STANDARDS,
+            {
+                "C": "docs/standards/firmware/C_CODING_STANDARD_V2.md",
+                "GO": "docs/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md",
+            },
+        )
+        self.assertIn("docs/standards/firmware/C_CODING_STANDARD_V2.md", snapshot.REFERENCES)
+        for mod in (
+            agent_context, cli, orchestrator, run, scope, snapshot,
+            improvement, overhead, observability, feature_state, journal,
+            worktrees, advanced_pack, check, dependency_checks, pr_review,
+            pr_review_policy, quality_gates, standards_policy,
+        ):
+            self.assertTrue(hasattr(mod, "__file__"))
+
+        for rel in (
+            "scripts/agent_harness/core/agent_context.py",
+            "scripts/agent_harness/agent_context.py",
+            "scripts/agent_harness/core/cli.py",
+            "scripts/agent_harness/cli.py",
+            "scripts/agent_harness/p1/cli.py",
+            "scripts/agent_harness/verification/advanced_pack.py",
+            "scripts/agent_harness/advanced_pack.py",
+            "scripts/agent_harness/verification/check.py",
+            "scripts/agent_harness/check.py",
+            "scripts/agent_harness/observability/observability.py",
+            "scripts/agent_harness/observability.py",
+        ):
+            res = subprocess.run(
+                [sys.executable, str(REPO_ROOT / rel), "--help"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, f"{rel} --help failed: {res.stderr}")
+
+    def test_standards_routing_c_go_and_docs_negative_parity(self):
+        import shutil
+        import tempfile
+        from verification import standards_policy
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            for rel in (
+                "AGENTS.md",
+                "docs/standards/firmware/C_CODING_STANDARD_V2.md",
+                "docs/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md",
+                "docs/harness/README.md",
+            ):
+                dst = repo / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO_ROOT / rel, dst)
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+            subprocess.run(
+                ["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base"],
+                check=True,
+            )
+
+            c_sel = standards_policy.select_rules(
+                repo, ["firmware/components/sx1276_driver/sx1276.c"], base="HEAD"
+            )
+            self.assertTrue(any(r.startswith("RTOS-") for r in c_sel["selected_ids"]))
+            self.assertFalse(any(r.startswith(("GO-", "DB-", "MQ-")) for r in c_sel["selected_ids"]))
+
+            go_sel = standards_policy.select_rules(
+                repo, ["backend-go/internal/storage/postgres.go"], base="HEAD"
+            )
+            self.assertTrue(any(r.startswith("DB-") for r in go_sel["selected_ids"]))
+            self.assertFalse(any(r.startswith(("RTOS-", "MEM-", "RAD-")) for r in go_sel["selected_ids"]))
+
+            docs_sel = standards_policy.select_rules(
+                repo, ["docs/harness/README.md"], base="HEAD"
+            )
+            self.assertEqual(docs_sel["selected_ids"], [])
+
+    def test_ci_workflow_triggers_cover_relocated_surfaces(self):
+        wf = yaml.safe_load(
+            (REPO_ROOT / ".github/workflows/ci-agent-harness.yml").read_text(encoding="utf-8")
+        )
+        triggers = wf.get("on", wf.get(True))
+        paths = set(triggers["pull_request"]["paths"])
+        for required in (
+            "AGENTS.md",
+            ".agents/**",
+            "scripts/agent_harness/**",
+            "tests/agent_harness/**",
+            "docs/harness/**",
+            "docs/standards/**",
+        ):
+            self.assertIn(required, paths)
+
+
+if __name__ == "__main__":
+    unittest.main()

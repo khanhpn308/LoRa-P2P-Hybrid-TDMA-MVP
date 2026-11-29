@@ -13,9 +13,9 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "scripts" / "agent_harness"))
-import check as check_mod
-import feature_state as fs
-from p1.state import Journal
+from verification import check as check_mod
+from state import feature_state as fs
+from state.journal import Journal
 
 
 def _git(repo: pathlib.Path, *args: str) -> str:
@@ -169,7 +169,7 @@ class CheckMatrixAndExecutionTests(unittest.TestCase):
         self._write("firmware/components/lora_mac/src/mac.c", "int mac_init(void) { return 0; }\n")
         self._write("tests/unit/test_stub.py", "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n")
         ev_dir = self.root / "ev_fw_prereq"
-        with patch("check.shutil.which", return_value=None):
+        with patch("verification.check.shutil.which", return_value=None):
             res = check_mod.run_checks(
                 self.repo,
                 base_sha=self.base,

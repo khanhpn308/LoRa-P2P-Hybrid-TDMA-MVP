@@ -15,9 +15,9 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "scripts" / "agent_harness"))
 
-import feature_state as fs
-from p1.state import HostVerificationProof, Journal, StateConflict, issue_host_proof
-from p1.worktrees import make_plan, prepare
+from state import feature_state as fs
+from state.journal import HostVerificationProof, Journal, StateConflict, issue_host_proof
+from state.worktrees import make_plan, prepare
 
 
 def _git(repo: pathlib.Path, *args: str) -> str:
@@ -858,7 +858,7 @@ class FeatureStateUnitTests(unittest.TestCase):
             )
 
     def test_run_entrypoint_blocks_journal_unit_without_trusted_definitions(self):
-        import run as run_mod
+        from core import run as run_mod
 
         ev_tmp = self.root / "run_ev"
         ev_tmp.mkdir()

@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "scripts" / "agent_harness"))
-from scope import parse_allowed_paths, violations, assert_scoped
+from core.scope import parse_allowed_paths, violations, assert_scoped
 
 
 BODY = """## Title

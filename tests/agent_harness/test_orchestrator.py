@@ -19,12 +19,12 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "scripts" / "agent_harness"))
 
-import feature_state
-import orchestrator
-import run as harness_run
-from p1 import cli as p1_cli
-from p1.state import Journal, StateConflict
-from snapshot import REFERENCES as SNAPSHOT_REFERENCES
+from state import feature_state
+from core import orchestrator
+from core import run as harness_run
+from core import cli as p1_cli
+from state.journal import Journal, StateConflict
+from core.snapshot import REFERENCES as SNAPSHOT_REFERENCES
 
 
 def _git(repo: pathlib.Path, *args: str) -> str:
@@ -95,9 +95,9 @@ class OrchestratorControlPlaneTests(unittest.TestCase):
         return wt_path
 
     def _seed_harness_files(self, repo_path: pathlib.Path) -> None:
-        (repo_path / ".agent-harness").mkdir(exist_ok=True)
-        (repo_path / ".agent-harness" / "worker.md").write_text("Worker rules\n", encoding="utf-8")
-        (repo_path / ".agent-harness" / "auditor.md").write_text("Auditor rules\n", encoding="utf-8")
+        (repo_path / ".agents" / "agents").mkdir(parents=True, exist_ok=True)
+        (repo_path / ".agents" / "agents" / "worker.md").write_text("Worker rules\n", encoding="utf-8")
+        (repo_path / ".agents" / "agents" / "auditor.md").write_text("Auditor rules\n", encoding="utf-8")
         (repo_path / "scripts" / "agent_harness" / "adapters").mkdir(parents=True, exist_ok=True)
         (repo_path / "scripts" / "agent_harness" / "adapters" / "audit.schema.json").write_text("{}\n", encoding="utf-8")
         (repo_path / "scripts" / "verify_structure.py").write_text("print('OK')\n", encoding="utf-8")
@@ -493,7 +493,7 @@ class OrchestratorControlPlaneTests(unittest.TestCase):
             "cli.py", "admit", "--issue", "437", "--repo", str(self.repo),
             "--state", str(self.journal_path), "--base-sha", self.base_sha,
         ]
-        with patch("orchestrator._fetch_live_issue", return_value=self.issue_data), \
+        with patch("core.orchestrator._fetch_live_issue", return_value=self.issue_data), \
              patch.object(sys, "argv", argv_no_app), contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(p1_cli.main(), 2)
         self.assertEqual(json.loads(out.getvalue())["state"], "BLOCKED")
@@ -505,7 +505,7 @@ class OrchestratorControlPlaneTests(unittest.TestCase):
             "--state", str(self.journal_path), "--base-sha", self.base_sha,
             "--supervised-issue-open", "--maker-provider", "native_supervised", "--checker-provider", "native_subagent",
         ]
-        with patch("orchestrator._fetch_live_issue", return_value=self.issue_data), \
+        with patch("core.orchestrator._fetch_live_issue", return_value=self.issue_data), \
              patch("shutil.which", return_value="/usr/bin/agy"), \
              patch.object(sys, "argv", argv_ok), contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(p1_cli.main(), 0)
@@ -1381,9 +1381,9 @@ class OrchestratorControlPlaneTests(unittest.TestCase):
         child_script = f"""
 import json, pathlib, sys, time
 sys.path.insert(0, {harness_dir!r})
-import orchestrator
-from feature_state import compute_candidate_snapshot
-from p1.state import Journal
+from core import orchestrator
+from state.feature_state import compute_candidate_snapshot
+from state.journal import Journal
 
 repo = pathlib.Path({str(repo_path)!r})
 journal_path = pathlib.Path({str(journal_path)!r})

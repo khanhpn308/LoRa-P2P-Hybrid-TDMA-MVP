@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "scripts" / "agent_harness"))
-from snapshot import REFERENCES, assemble, digest, unchanged
+from core.snapshot import REFERENCES, assemble, digest, unchanged
 
 
 class SnapshotTests(unittest.TestCase):

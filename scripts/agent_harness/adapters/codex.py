@@ -38,9 +38,9 @@ def invoke(prompt: str, worktree: Path, timeout: int, required_rules=None,
                        "stderr_bytes": len(result.stderr.encode())}
             if required_rules is not None:
                 try:
-                    from ..quality_gates import safe_read
+                    from ..verification.quality_gates import safe_read
                 except ImportError:
-                    from quality_gates import safe_read
+                    from verification.quality_gates import safe_read
                 raw = safe_read(root, "report.json")
                 antigravity._safe_report_bytes(raw, structured=True)
                 report = json.loads(raw, object_pairs_hook=antigravity._reject_duplicate_object_keys,

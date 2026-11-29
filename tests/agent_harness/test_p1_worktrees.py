@@ -10,9 +10,9 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "scripts" / "agent_harness"))
-from p1.worktrees import WorktreeError, make_plan, prepare, git
-from p1 import cli
-from p1.state import Journal
+from state.worktrees import WorktreeError, make_plan, prepare, git
+from core import cli
+from state.journal import Journal
 
 
 def git_cmd(path, *args):
@@ -73,7 +73,7 @@ class WorktreeTests(unittest.TestCase):
                 return subprocess.CompletedProcess(args, 128, "", "git database error")
             return real_run(args, **kwargs)
 
-        with patch("p1.worktrees.subprocess.run", side_effect=fake_run):
+        with patch("state.worktrees.subprocess.run", side_effect=fake_run):
             with self.assertRaises(WorktreeError):
                 make_plan(self.repo, 32, self.run_id)
 
@@ -127,7 +127,7 @@ class WorktreeTests(unittest.TestCase):
                              "RECOVERY_REQUIRED")
 
     def test_cleanup_owned_worktree_only_removes_clean_owned_tree(self):
-        from p1.worktrees import cleanup_owned_worktree
+        from state.worktrees import cleanup_owned_worktree
         p1 = make_plan(self.repo, 32, self.run_id)
         p2 = make_plan(self.repo, 32, "b" * 32)
         prepare(p1)
@@ -143,7 +143,7 @@ class WorktreeTests(unittest.TestCase):
         self.assertTrue(p1.target.exists())
 
     def test_inspect_worktree_and_cli_status_checkpoint_resume(self):
-        from p1.worktrees import inspect_worktree
+        from state.worktrees import inspect_worktree
         db = self.root / "journal" / "state.sqlite"
         (self.repo / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
         git_cmd(self.repo, "add", "AGENTS.md")

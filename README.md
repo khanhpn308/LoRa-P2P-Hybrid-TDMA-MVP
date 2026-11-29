@@ -16,9 +16,9 @@ Scheduled Maintenance Superframes between DATA Superframes target a **300 s** sy
 - `backend-go` — minimal Go scaffold; no MQTT/TDMA implementation yet
 - `simulator` — model/test planning, **not a verified digital twin**
 - `clients` — placeholders until web/mobile work begins
-- [Acceptance gates](docs/verification/acceptance-gates.md), [coding standards](docs/development/coding-standards.md) and [Vietnamese Monorepo Handbook](docs/development/monorepo-guide.md)
+- [Acceptance gates](docs/verification/acceptance-gates.md), [coding standards](docs/standards/coding-standards.md) and [Vietnamese Monorepo Handbook](docs/development/monorepo-guide.md)
 - [Pre-Task-Breakdown Readiness](docs/development/task-breakdown-readiness.md) — Gate field, CODEOWNERS and Path-Scoped Issues
-- [Harness V2 Advanced Pack Index](docs/harness/ADVANCED_PACK.md), [Quality Score & Debt](docs/QUALITY_SCORE.md), and [Generated DB Schema Metadata](docs/generated/db-schema.md) (`SOURCE_DERIVED_ONLY`)
+- [Harness Layout Map](docs/harness/README.md), [Harness V2 Advanced Pack Index](docs/harness/ADVANCED_PACK.md), [Quality Score & Debt](docs/QUALITY_SCORE.md), and [Generated DB Schema Metadata](docs/generated/db-schema.md) (`SOURCE_DERIVED_ONLY`)
 
 ## ESP-IDF toolchain baseline — v6.1
 
@@ -47,4 +47,4 @@ Existing experimental firmware lives separately in `khanhpn308/esp32e_sx1768-915
 
 **Pinned toolchain: Go 1.27.3.** Root [`.go-version`](.go-version) records the local development selection; [`backend-go/go.mod`](backend-go/go.mod) requires the same patch release; [backend CI](.github/workflows/ci-backend.yml) installs and checks the exact version with `GOTOOLCHAIN=local`. Verify `go version` prints `go1.27.3` before running backend checks. This is a Go-only change; the ESP-IDF firmware toolchain is independent.
 
-[Go Backend Engineering Standard v1.0](docs/development/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V1.0.md) and [backend AI instructions](.github/instructions/backend.instructions.md) are **DRAFT, pending human technical review**.
+[Go Backend Engineering Standard v1.0](docs/development/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V1.0.md) is **DRAFT, pending human technical review** (superseded by [Go Standard v2](docs/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md)).

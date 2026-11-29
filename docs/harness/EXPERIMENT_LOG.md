@@ -2,7 +2,7 @@
 
 **Issue:** [#443](https://github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/issues/443) (`[Harness V2][P08-D]`) · **Baseline Revision:** `500acba0eb834e5f8c8daf7ec46142ec25a12798`
 **Authoritative Spec & Plan:** [HARNESS_SPEC.md §6.6](HARNESS_SPEC.md#66-fleet-orchestration-and-meta-improvement) · [HARNESS_MASTER_PLAN.md §11](HARNESS_MASTER_PLAN.md#11-p08--orchestrator-multi-round-maker-checker--improvement-pilot) · [HARNESS_BASELINE_REPORT.md §7](phase-01/HARNESS_BASELINE_REPORT.md#7-wp-f--benchmark-protocol--metric-specifications-harness_specmd-73--od-06)
-**Controller & Journal:** [`scripts/agent_harness/improvement.py`](../../scripts/agent_harness/improvement.py) · [`scripts/agent_harness/p1/state.py`](../../scripts/agent_harness/p1/state.py) (`improvement_experiments`, `improvement_events`) · [`tests/agent_harness/fixtures/improvement/`](../../tests/agent_harness/fixtures/improvement/controlled_experiment_scenarios.json)
+**Controller & Journal:** [`scripts/agent_harness/experiments/improvement.py`](../../scripts/agent_harness/experiments/improvement.py) · [`scripts/agent_harness/state/journal.py`](../../scripts/agent_harness/state/journal.py) (`improvement_experiments`, `improvement_events`) · [`tests/agent_harness/fixtures/improvement/`](../../tests/agent_harness/fixtures/improvement/controlled_experiment_scenarios.json)
 
 > [!IMPORTANT]
 > **Honest Status & Anti-Goodhart Boundary (`H2-FBK-10` / `H2-FBK-11` / `OD-10`):**

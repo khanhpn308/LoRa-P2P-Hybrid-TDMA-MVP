@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-SRC = Path(__file__).resolve().parents[2] / "scripts" / "agent_harness" / "mcp_host.py"
+SRC = Path(__file__).resolve().parents[2] / "scripts" / "agent_harness" / "adapters" / "mcp_host.py"
 spec = importlib.util.spec_from_file_location("mcp_host", SRC)
 mod = importlib.util.module_from_spec(spec)
 sys.modules["mcp_host"] = mod
@@ -23,9 +23,10 @@ class HostMCPBoundaryTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.repo = Path(self.temp.name) / "project"
-        (self.repo / "scripts/agent_harness/p1").mkdir(parents=True)
-        for name in ("cli.py", "host_gate.py"):
-            (self.repo / "scripts/agent_harness/p1" / name).write_text("# fixture\n")
+        (self.repo / "scripts/agent_harness/core").mkdir(parents=True)
+        (self.repo / "scripts/agent_harness/verification").mkdir(parents=True)
+        (self.repo / "scripts/agent_harness/core/cli.py").write_text("# fixture\n")
+        (self.repo / "scripts/agent_harness/verification/host_gate.py").write_text("# fixture\n")
         self.host = HarnessMCPHost(self.repo)
 
     def test_rejects_invalid_issue_inputs_without_spawning(self):
@@ -46,7 +47,7 @@ class HostMCPBoundaryTests(unittest.TestCase):
         with patch.object(mod.subprocess, "run", return_value=done) as runner:
             self.assertEqual(self.host.preflight(81), payload)
             cmd = runner.call_args.args[0]
-            self.assertEqual(cmd[1], str(self.repo / "scripts/agent_harness/p1/cli.py"))
+            self.assertEqual(cmd[1], str(self.repo / "scripts/agent_harness/core/cli.py"))
             self.assertEqual(cmd[2:], ["prepare", "--issue", "81", "--source", str(self.repo)])
             self.assertEqual(runner.call_args.kwargs["stdin"], subprocess.DEVNULL)
 
@@ -77,7 +78,7 @@ class HostMCPBoundaryTests(unittest.TestCase):
         with patch.object(mod.subprocess, "run", return_value=done) as runner:
             self.assertEqual(self.host.verify_candidate("a"*32)["status"], "SCOPE_SCAN_PASS_ONLY")
             argv = runner.call_args.args[0]
-            self.assertEqual(argv[1], str(self.repo / "scripts/agent_harness/p1/host_gate.py"))
+            self.assertEqual(argv[1], str(self.repo / "scripts/agent_harness/verification/host_gate.py"))
             self.assertNotIn("--image-id", argv)
 
 

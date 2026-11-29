@@ -51,9 +51,9 @@ HOST_TIMEOUT_GRACE_SECONDS = 30
 
 def _safe_report_bytes(raw: bytes, structured=False) -> None:
     try:
-        from ..quality_gates import secret_line
+        from ..verification.quality_gates import secret_line
     except ImportError:
-        from quality_gates import secret_line
+        from verification.quality_gates import secret_line
     assignment = re.search(
         rb"(?i)\b(?:authorization|api[_-]?key|token|password|secret)\s*[:=]\s*[^\s\"',}]+", raw)
     if (len(raw) > _MAX_ENVELOPE_BYTES or secret_line(raw)

@@ -12,11 +12,11 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "scripts" / "agent_harness"))
-from p1.state import Journal
-from p1.worktrees import make_plan, prepare
-from p1.verify import verify_candidate, VerificationBlocked
-from p1.runtime_boundary import BuildBoundary, BoundaryError, deny_model_execution_in_build_boundary
-from p1 import host_gate
+from state.journal import Journal
+from state.worktrees import make_plan, prepare
+from verification.verify import verify_candidate, VerificationBlocked
+from core.runtime_boundary import BuildBoundary, BoundaryError, deny_model_execution_in_build_boundary
+from verification import host_gate
 
 
 def git(repo, *argv):

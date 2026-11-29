@@ -10,10 +10,10 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "scripts" / "agent_harness"))
 
-import improvement as imp
-from observability import query_signals, record_process_signal
-from orchestrator import RoleAccessDenied
-from p1.state import Journal, StateConflict
+from experiments import improvement as imp
+from observability.observability import query_signals, record_process_signal
+from core.orchestrator import RoleAccessDenied
+from state.journal import Journal, StateConflict
 
 
 def _init_git_repo(repo_dir: pathlib.Path) -> str:

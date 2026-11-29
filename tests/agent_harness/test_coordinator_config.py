@@ -169,10 +169,10 @@ class HarnessCoordinatorConfigTests(unittest.TestCase):
             ".agents/agents/harness-coordinator.md",
             "docs/adr/README.md",
             "docs/hardware/sx1276/README.md",
-            "docs/development/coding-standards.md",
-            "docs/development/harness-fast-lane.md",
-            "docs/development/agy-native-coordinator-sop.md",
-            "docs/development/AI_TASK_START_PROTOCOL.md",
+            "docs/standards/coding-standards.md",
+            "docs/harness/harness-fast-lane.md",
+            "docs/harness/archive/agy-native-coordinator-sop.md",
+            "docs/harness/AI_TASK_START_PROTOCOL.md",
         )
         for rel in active_docs:
             doc_path = self.repo_root / rel
@@ -189,14 +189,14 @@ class HarnessCoordinatorConfigTests(unittest.TestCase):
     def test_coordinator_and_auditor_use_mac_v2_not_tdma_timing(self):
         coord = self.coordinator_path.read_text(encoding="utf-8")
         self.assertNotIn("TDMA timing PASS", coord)
-        auditor = (self.repo_root / ".agent-harness" / "auditor.md").read_text(encoding="utf-8")
+        auditor = (self.repo_root / ".agents" / "agents" / "auditor.md").read_text(encoding="utf-8")
         self.assertIn("ADR-0004", auditor)
         self.assertNotIn("backend-controlled schedule", auditor)
 
     def test_p04_session_continuity_documented_and_schema_valid(self):
         import json
         coord = self.coordinator_path.read_text(encoding="utf-8")
-        fast_lane = (self.repo_root / "docs" / "development" / "harness-fast-lane.md").read_text(encoding="utf-8")
+        fast_lane = (self.repo_root / "docs" / "harness" / "harness-fast-lane.md").read_text(encoding="utf-8")
         for marker in ("feature_state.py session-start", "feature_state.py checkpoint", "WIP=1"):
             self.assertIn(marker, coord)
         for marker in ("feature_state.py session-start", "feature_state.py checkpoint", "WIP=1"):
@@ -207,9 +207,9 @@ class HarnessCoordinatorConfigTests(unittest.TestCase):
 
     def test_p07_advanced_pack_routing_and_links_valid(self):
         coord = self.coordinator_path.read_text(encoding="utf-8")
-        fast_lane = (self.repo_root / "docs" / "development" / "harness-fast-lane.md").read_text(encoding="utf-8")
-        qg = (self.repo_root / "docs" / "development" / "harness-quality-gates.md").read_text(encoding="utf-8")
-        pr = (self.repo_root / "docs" / "development" / "harness-pr-review.md").read_text(encoding="utf-8")
+        fast_lane = (self.repo_root / "docs" / "harness" / "harness-fast-lane.md").read_text(encoding="utf-8")
+        qg = (self.repo_root / "docs" / "harness" / "harness-quality-gates.md").read_text(encoding="utf-8")
+        pr = (self.repo_root / "docs" / "harness" / "harness-pr-review.md").read_text(encoding="utf-8")
         self.assertIn("advanced_pack.py verify", coord)
         self.assertIn("QUALITY_SCORE.md", fast_lane)
         self.assertIn("ADVANCED_PACK.md", fast_lane)

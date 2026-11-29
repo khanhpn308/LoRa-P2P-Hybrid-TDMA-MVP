@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "scripts" / "agent_harness"))
-from p1 import auto_issue as job
+from core import auto_issue as job
 
 MODEL = "gemini-test-model"
 SHA = "a" * 64
