@@ -167,9 +167,20 @@ class HarnessCoordinatorConfigTests(unittest.TestCase):
         active_docs = (
             "AGENTS.md",
             ".agents/agents/harness-coordinator.md",
+            ".agents/agents/worker.md",
+            ".agents/agents/auditor.md",
+            ".agents/agents/c-structural-refactor.md",
+            ".agents/agents/gocars-refactor/agent.md",
             "docs/adr/README.md",
             "docs/hardware/sx1276/README.md",
             "docs/standards/coding-standards.md",
+            "docs/standards/firmware/C_CODING_STANDARD_V2.md",
+            "docs/standards/firmware/c-clean-code-refactoring-standard.md",
+            "docs/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md",
+            "docs/standards/backend-go/GOCARS.md",
+            "docs/harness/README.md",
+            "docs/harness/ADVANCED_PACK.md",
+            "docs/harness/standards-migration.md",
             "docs/harness/harness-fast-lane.md",
             "docs/harness/archive/agy-native-coordinator-sop.md",
             "docs/harness/AI_TASK_START_PROTOCOL.md",
@@ -215,6 +226,26 @@ class HarnessCoordinatorConfigTests(unittest.TestCase):
         self.assertIn("ADVANCED_PACK.md", fast_lane)
         self.assertIn("advanced-pack-freshness", qg)
         self.assertIn("QUALITY_SCORE.md", pr)
+
+    def test_unified_placement_routing_and_thin_refactor_workflows(self):
+        agents_md = (self.repo_root / "AGENTS.md").read_text(encoding="utf-8")
+        coord = self.coordinator_path.read_text(encoding="utf-8")
+        worker = (self.agent_dir / "worker.md").read_text(encoding="utf-8")
+        auditor = (self.agent_dir / "auditor.md").read_text(encoding="utf-8")
+        ccars_agent = (self.agent_dir / "c-structural-refactor.md").read_text(encoding="utf-8")
+        gocars_agent = (self.agent_dir / "gocars-refactor" / "agent.md").read_text(encoding="utf-8")
+
+        self.assertIn("CPL-001..008", agents_md)
+        self.assertIn("GPL-001..008", agents_md)
+        self.assertIn("standards-migration.md", agents_md)
+        self.assertIn("CPL-007", coord)
+        self.assertIn("GPL-007", coord)
+        self.assertIn("CPL-007", worker)
+        self.assertIn("GPL-007", worker)
+        self.assertIn("CPL-*", auditor)
+        self.assertIn("GPL-*", auditor)
+        self.assertIn("C_CODING_STANDARD_V2.md", ccars_agent)
+        self.assertIn("GO_BACKEND_ENGINEERING_STANDARD_V2.md", gocars_agent)
 
 
 if __name__ == "__main__":

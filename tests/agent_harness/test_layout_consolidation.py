@@ -27,6 +27,7 @@ class LayoutConsolidationParityTests(unittest.TestCase):
             ".agents/agents/gocars-refactor/agent.md",
             ".agents/skills/README.md",
             "docs/harness/README.md",
+            "docs/harness/standards-migration.md",
             "docs/harness/provider-decision.md",
             "docs/harness/harness-fast-lane.md",
             "docs/harness/harness-quality-gates.md",
@@ -45,16 +46,20 @@ class LayoutConsolidationParityTests(unittest.TestCase):
         self.assertEqual(p1_files, ["__init__.py", "cli.py"])
 
     def test_normative_standards_hashes_and_pointer_non_duplication(self):
+        from verification import standards_policy
+
         c_std = (REPO_ROOT / "docs/standards/firmware/C_CODING_STANDARD_V2.md").read_bytes()
         go_std = (REPO_ROOT / "docs/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md").read_bytes()
         self.assertEqual(
             hashlib.sha256(c_std).hexdigest(),
-            "729c122c003bc26f033f12b7ff35bfa2045a86ccc3f613945ef14b515180b1a0",
+            "0f4efda1a06901b2928f5c94b6b797f89d90c1437b02f0391abf7777d7be2c75",
         )
         self.assertEqual(
             hashlib.sha256(go_std).hexdigest(),
-            "48291e3dd0dafc33b94b8fcf5d0f1e15bd90a9636d178a2f8bb54d85b83bcb7a",
+            "3c79b428afbce56fb811e70df002bffb01ac34780894ebfcf435e16678a90a61",
         )
+        self.assertEqual(len(standards_policy.parse_standard(c_std, "C")), 112)
+        self.assertEqual(len(standards_policy.parse_standard(go_std, "GO")), 156)
 
         # Retained pointers in docs/development/ must contain zero active rule tables
         for ptr in (
@@ -66,6 +71,8 @@ class LayoutConsolidationParityTests(unittest.TestCase):
             self.assertLessEqual(len(text.splitlines()), 10)
             self.assertNotIn("| GOV-001 |", text)
             self.assertNotIn("| GGS-001 |", text)
+            self.assertNotIn("| CPL-001 |", text)
+            self.assertNotIn("| GPL-001 |", text)
 
     def test_canonical_package_imports_and_cli_wrappers_parity(self):
         from core import agent_context, cli, orchestrator, run, scope, snapshot

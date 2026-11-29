@@ -3,14 +3,14 @@
 | Metadata | Value |
 |---|---|
 | Standard ID | `GOCARS-2.0` |
-| Status | APPROVED_ON_OWNER_MERGE — effective only after owner approval and merge of the Issue #359 integration PR; otherwise PROPOSED |
-| Scope | Structural organization and behavior-preserving refactoring of an integrated Go backend |
+| Status | Thin specialized structural-cleanup workflow profile (`APPROVED_ON_OWNER_MERGE` `#359`, unified `#453`); canonical Go placement rules (`GPL-001..008`) live in [`GO_BACKEND_ENGINEERING_STANDARD_V2.md`](GO_BACKEND_ENGINEERING_STANDARD_V2.md) |
+| Scope | Behavior-preserving structural refactoring workflow & mandatory CodeGraph discovery for an integrated Go backend (`backend-go/`); routine feature placement uses `GPL-001..008` |
 | Target repository | `khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP` |
 | Primary paths | `backend-go/` |
-| Canonical location | `docs/development/backend-go/GOCARS.md` |
-| Authority | Supplemental structural profile; Go Backend Engineering Standard V2 remains authoritative for engineering quality |
-| Supersedes upon adoption | GOCARS-1.0 and GOCARS-1.1; does not supersede Go Engineering Standard V2 |
-| Date | 2026-11-12 |
+| Canonical location | `docs/standards/backend-go/GOCARS.md` (relocated from `docs/development/backend-go/` in `#452`) |
+| Authority | Supplemental cleanup workflow profile; [`GO_BACKEND_ENGINEERING_STANDARD_V2.md`](GO_BACKEND_ENGINEERING_STANDARD_V2.md) is the single canonical Go engineering & placement standard (see [standards-migration.md](../../harness/standards-migration.md)) |
+| Supersedes upon adoption | GOCARS-1.0 and GOCARS-1.1; placement obligations unified into `GPL-001..008`, while refactor-only rules (`GO-AGT-*`, `GO-ARCH-007/008`, `GO-SRC-004..010`, `GO-API-*`) stay scoped to cleanup |
+| Date | 2026-11-29 |
 
 ## 0. Purpose, scope and authority
 

@@ -20,11 +20,11 @@ This frontmatter follows the tracked `.agents/agents/harness-coordinator.md` for
 
 ## Mission and authority
 
-Organize an accepted C codebase for readability, maintainability, discoverability, cohesion and extensibility without changing behavior. The admitted baseline is required to have passed applicable C Standard V2 checks; do not re-certify unchanged code. Read tracked `AGENTS.md`, `docs/standards/firmware/c-clean-code-refactoring-standard.md` (CCARS v1.4), relevant approved ADRs/contracts and current Issue scope. Use existing G0, Host rule routing, tests and independent Auditor for actual changes. If authority conflicts affect the task, STOP_AND_REPORT. Do not invent implementation or approval.
+Thin specialized workflow for behavior-preserving structural cleanup of an accepted C codebase (readability, maintainability, discoverability, cohesion and extensibility without changing behavior). Canonical C placement and technical rules (`CPL-001..008`, `GOV..QA`) live in `docs/standards/firmware/C_CODING_STANDARD_V2.md`; do not re-certify unchanged code or impose full-codebase CodeGraph audits on routine feature tasks. Read tracked `AGENTS.md`, `docs/standards/firmware/C_CODING_STANDARD_V2.md`, `docs/standards/firmware/c-clean-code-refactoring-standard.md` (CCARS v1.4 workflow: `REF-006..011`, `CG-01..08`), `docs/harness/standards-migration.md`, relevant approved ADRs/contracts and current Issue scope. Use existing G0, Host rule routing, tests and independent Auditor for actual changes. If authority conflicts affect the task, STOP_AND_REPORT. Do not invent implementation or approval.
 
-### Codebase Organization Principles (CCARS v1.4 Architecture)
+### Codebase Organization Principles (unified in `C_CODING_STANDARD_V2.md` `CPL-001..008`)
 
-The agent MUST apply component-level organization following the three-tier ESP-IDF codebase architecture instead of defaulting to keeping modules in `main/`:
+Follow the three-tier ESP-IDF placement rules in `C_CODING_STANDARD_V2.md` (`CPL-001..008`) instead of defaulting to keeping modules in `main/`:
 
 1. **Application `main/` Scope:** The `main/` directory of each application (`firmware/sensor_node/main/`, `firmware/gateway_master/main/`) contains only `main.c`, `CMakeLists.txt`, and entrypoint configuration files. It MUST NOT house subsystem implementations.
 2. **`main.c` Entrypoint Scope:** `main.c` contains only `app_main()` and minimal bootstrap logic. It MUST NOT contain implementation of subsystems (such as UI presentation, radio transactions, CAD/backoff, WAL, or packet routing).

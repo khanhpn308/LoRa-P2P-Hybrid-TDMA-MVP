@@ -1,5 +1,6 @@
 | Group | Rule IDs |
 |---|---|
+| GPL | GPL-001..008 |
 | GGS | GGS-001..014 |
 | GB | GB-001..010 |
 | AR | AR-001..008 |
@@ -16,6 +17,23 @@
 | AI | AI-001..012 |
 
 Rule fields: `ID | scope | directive | verification | failure action | source`. `v1#Lnn` expands to [immutable v1](https://github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/blob/da566695a92bd54ee9226141c2340cfe6e67b399/docs/development/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V1.0.md#Lnn). `CARRIED`, `REVISED`, `VARIANT` preserve source disposition, not technical sign-off.
+
+Canonical Go standard unifying engineering rules with correct-by-construction placement (`GPL-001..008`). Dedicated behavior-preserving structural refactoring workflows (`GO-AGT-*`, `CG-001..010`) remain in [GOCARS v2.0](GOCARS.md); ID disposition and conflicts are indexed in [standards-migration.md](../../harness/standards-migration.md).
+
+## 0. GPL — Go placement, ownership and dependency boundaries (before editing)
+
+| Rule ID | Scope | Directive | Verify | Failure Action | Source |
+|---|---|---|---|---|---|
+| GPL-001 | `backend-go/cmd/server/**` | MUST keep `cmd/server/main.go` as minimal executable entrypoint (one `func main()`, no `init()`/package `var`/business logic/SQL/MQTT mechanics); supporting packages MUST_NOT depend on `cmd/` | STATIC,BUILD | `STOP_ON_SCOPE` | GOCARS#GO-BE-002/003,GO-ARCH-001 |
+| GPL-002 | `backend-go/**` | MUST keep composition/lifecycle in an existing suitable owner near the executable (`internal/app` when appropriate) and configuration in its existing owner (`internal/config`), preserving executable/module without creating a relocated God Function | STATIC,BUILD | `STOP_ON_SCOPE` | GOCARS#GO-BE-004/005/006/009 |
+| GPL-003 | `backend-go/internal/**` | MUST place each business invariant in exactly one feature/domain owner, HTTP/MQTT adapters in transport packages, and SQL/transactions in `internal/storage` or approved persistence owner; domain MUST_NOT import concrete transport/SQL where boundaries require | STATIC,BUILD | `STOP_ON_SCOPE` | GOCARS#GO-ARCH-002/003,GO-HTTP-001,GO-DB-001,GO-MQTT-001 |
+| GPL-004 | `backend-go/**` | MUST preserve the Go Modular Monolith and ADR-0004 Gateway-owns-RF boundary; MUST_NOT add layers for a template, import cycles, global mutable indirection, or TDMA/LoRaWAN/RF execution logic | STATIC,BUILD | `STOP_ON_SCOPE` | GOCARS#GO-ARCH-004/011,GO-LORA-001/003 |
+| GPL-005 | `backend-go/**` | SHOULD reuse cohesive existing packages and split into responsibility-named files with colocated `*_test.go` before creating a new package; MUST_NOT create generic `utils`/`common`/`manager` dumping grounds or pass-through layers | REVIEW,STATIC | `FIX_OR_EXPLAIN` | GOCARS#GO-ARCH-006/009,GO-SRC-001 |
+| GPL-006 | `backend-go/**` | SHOULD keep private helpers/types/state next to their single owner behind narrow public APIs (consumer-owned interfaces only when justified), preserving naming, `context.Context`, error, transaction and RBAC semantics | REVIEW,STATIC | `FIX_OR_EXPLAIN` | GOCARS#GO-ARCH-005/012,GO-API-006/012 |
+| GPL-007 | `backend-go/**` | MUST record a compact pre-edit placement decision before coding (existing/new owner, target package/file, symbol visibility/state owner, dependency direction, test location, approved scope) after searching existing owners; treat template examples as illustrative unless repo-verified and apply no arbitrary LOC limits | AUDIT,ISSUE | `STOP_ON_SCOPE` | GOCARS#GO-AGT-002,GO-SRC-007,V2#AI-001/003/005 |
+| GPL-008 | `backend-go/**` | MUST place edits and tests strictly within approved Issue scope, protecting existing APIs/contracts/migrations; stop and request scope amendment for out-of-scope destinations including `cmd/server/main.go` wiring | AUDIT,ISSUE | `STOP_ON_SCOPE` | GOCARS#GO-ARCH-008,V2#AI-002/007 |
+
+**Pre-edit placement summary:** Before ordinary Go edits, search existing owners first and state: `owner` (existing vs new), `target_path`, `visibility_and_state`, `dependencies` (import direction + acyclic check), `test_location` (colocated package `*_test.go`), and `approved_scope`. Structural package examples in GOCARS are illustrative unless verified in the live `backend-go/` tree.
 
 ## 1. GGS — Google Go style
 
@@ -119,6 +137,8 @@ Rule fields: `ID | scope | directive | verification | failure action | source`. 
 | MQ-012 | `backend-go/internal/mqtt/**` | MQTT adapter không quyết định slot activation, RF guard time hay radio hardware behavior. Đó là trách nhiệm Gateway Firmware/contract. | CONTRACT,INTEGRATION | `STOP_ON_CONTRACT` | v1#L183 · CARRIED |
 
 ### 2.6 SC — TDMA Scheduler Planning Logic (SC-001..008)
+
+> **Authority conflict notice (ADR-0004):** `SC-001..008` preserve historical Rule IDs and planning/CAS safety obligations; active MAC authority is [ADR-0004](../../adr/0004-pure-cad-csma-ca-mac.md) (Event-driven CAD/CSMA-CA + Gateway Continuous RX 24/7, Owner #273), superseding Hybrid TDMA. Backend MUST_NOT time RF slots or restore TDMA (`AGENTS.md §3`, `GPL-004`).
 
 | Rule ID | Scope | Directive | Verify | Failure Action | Source |
 |---|---|---|---|---|---|
@@ -256,7 +276,7 @@ Rule fields: `ID | scope | directive | verification | failure action | source`. 
 
 ## 4. Agent verification/evidence contract (for every implementation Issue)
 
-**Before coding report:** `ISSUE_URL`, `BASE_SHA`, `BRANCH`, `ISSUE_ALLOWED_PATHS`, `APPLICABLE_RULE_IDS`, `RULE_APPROVAL_STATUS`, `CONTRACT_CONFLICTS`, `BLOCKED_DECISIONS`, `TEST_PLAN`.
+**Before coding report:** `ISSUE_URL`, `BASE_SHA`, `BRANCH`, `ISSUE_ALLOWED_PATHS`, `APPLICABLE_RULE_IDS`, `RULE_APPROVAL_STATUS`, `PLACEMENT_DECISION` (`owner`, `target_path`, `visibility_state_owner`, `dependencies`, `test_location`, `approved_scope`), `CONTRACT_CONFLICTS`, `BLOCKED_DECISIONS`, `TEST_PLAN`.
 
 **After coding report:** `TASK_ID`, `ISSUE_URL`, `BASE_SHA`, `HEAD_SHA`, `BRANCH`, `CHANGED_PATHS`, `SCOPE_CHECK`, `RULE_IDS_CONSULTED`, `RULE_IDS_APPLIED`, `CONFLICTS_OR_EXCEPTIONS`, `BLOCKED_DECISIONS`, `TOOLCHAIN_VERSION`, `TEST_COMMANDS`, `TESTS_RUN`, `NOT_RUN`, `KNOWN_LIMITATIONS`, `EVIDENCE_STATUS`, `EVIDENCE_URLS`, `REVIEWERS_REQUIRED`, `PR_URL`, `FINAL_STATUS`.
 

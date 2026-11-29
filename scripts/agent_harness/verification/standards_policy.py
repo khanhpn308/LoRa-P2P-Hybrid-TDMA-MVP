@@ -24,9 +24,9 @@ STANDARDS = {
     "GO": "docs/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md",
 }
 GROUPS = {
-    "C": {"GOV": 10, "C": 20, "MEM": 8, "ERR": 7, "RTOS": 10, "ARCH": 7,
+    "C": {"CPL": 8, "GOV": 10, "C": 20, "MEM": 8, "ERR": 7, "RTOS": 10, "ARCH": 7,
           "SEC": 8, "RAD": 9, "MAC": 7, "TDMA": 10, "QA": 8},
-    "GO": {"GGS": 14, "GB": 10, "AR": 8, "GO": 14, "CT": 9, "MQ": 12,
+    "GO": {"GPL": 8, "GGS": 14, "GB": 10, "AR": 8, "GO": 14, "CT": 9, "MQ": 12,
            "SC": 8, "DB": 10, "RT": 11, "OB": 12, "SE": 9, "TS": 11,
            "QG": 8, "AI": 12},
 }
@@ -41,10 +41,11 @@ MAX_AGGREGATE_RULES = 256
 MAX_AGGREGATE_BYTES = 192_000
 RULE_ID = re.compile(r"[A-Z]+-[0-9]{3}")
 BASELINE = {
-    "C": {*(f"GOV-{n:03}" for n in range(1, 11)), "C-001",
+    "C": {*(f"CPL-{n:03}" for n in range(1, 9)), *(f"GOV-{n:03}" for n in range(1, 11)), "C-001",
           *(f"MEM-{n:03}" for n in range(1, 9)), *(f"ERR-{n:03}" for n in range(1, 8)),
           *(f"QA-{n:03}" for n in range(1, 9)), "RTOS-003", "SEC-001", "SEC-004"},
-    "GO": {"GB-001", "GB-002", "GGS-001", "GGS-006", "GO-001", "SE-002",
+    "GO": {*(f"GPL-{n:03}" for n in range(1, 9)),
+           "GB-001", "GB-002", "GGS-001", "GGS-006", "GO-001", "SE-002",
            "SE-003", "SE-004", "SE-007", "SE-009", "QG-001", "QG-002", "QG-005",
            "QG-007", "QG-008", "AI-001", "AI-002", "AI-008", "AI-009",
            "AI-011", "AI-012"},

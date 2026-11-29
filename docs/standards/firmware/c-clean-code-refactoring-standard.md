@@ -2,16 +2,16 @@
 
 | Field | Value |
 |---|---|
-| Status | DRAFT — repository adoption via Issue #367; mandatory Graph-First policy when activated; human review and local capability verification required |
+| Status | Thin specialized structural-cleanup workflow profile (`#367` / `#453`); canonical C placement rules (`CPL-001..008`) live in [`C_CODING_STANDARD_V2.md`](C_CODING_STANDARD_V2.md) |
 | Repository | khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP |
-| Intended path | docs/development/c-clean-code-refactoring-standard.md |
-| Reviewed source baseline | 18d9eedd2b2cdc5a0b8ad2f886e491c587126a3b (GitHub main rechecked for this revision) |
-| Supersedes | Proposed CCARS v1.0, v1.1, v1.2, and adopted v1.3 upon adoption |
-| Purpose | Organize accepted C code without changing behavior; not a second coding-quality standard |
+| Canonical path | docs/standards/firmware/c-clean-code-refactoring-standard.md (relocated from `docs/development/` in `#452`) |
+| Reviewed source baseline | 18d9eedd2b2cdc5a0b8ad2f886e491c587126a3b (unified with C V2 in `#453`) |
+| Supersedes | Proposed CCARS v1.0, v1.1, v1.2, and v1.3; placement rules `REF-001..005` unified into `C_CODING_STANDARD_V2.md` `CPL-001..008` (see [standards-migration.md](../../harness/standards-migration.md)) |
+| Purpose | Behavior-preserving structural refactoring workflow & mandatory CodeGraph discovery (`REF-006..011`, `CG-01..08`); not a second coding standard or routine feature placement book |
 
 ## 1. Purpose and scope
 
-C Coding Standard V2 is the existing technical acceptance standard. CCARS is a structural organization profile for code that has already been accepted into the codebase. Its objectives are readability, discoverability, coherent module boundaries, maintainability and extensibility.
+[`C_CODING_STANDARD_V2.md`](C_CODING_STANDARD_V2.md) is the single canonical C standard governing both technical obligations and correct-by-construction pre-edit placement (`CPL-001..008`). CCARS v1.4 is retained strictly as the thin, specialized workflow profile for behavior-preserving structural cleanup of code already accepted into the codebase. Ordinary new feature and bug-fix tasks follow `CPL-001..008` in `C_CODING_STANDARD_V2.md` with existing scoped discovery—they do NOT run a full-codebase CodeGraph audit (`REF-011`). See [standards-migration.md](../../harness/standards-migration.md) for the complete ID disposition crosswalk.
 
 **Input premise (Owner clarification):** code admitted to the accepted codebase must have passed all applicable C Standard V2 Rule IDs through the existing acceptance process. Treat the accepted baseline as the starting point of structural refactoring. This policy premise is not proof that any particular historical commit actually passed; do not fabricate or retroactively assert test evidence.
 
