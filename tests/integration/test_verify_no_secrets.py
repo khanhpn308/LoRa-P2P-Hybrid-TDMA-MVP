@@ -1,10 +1,15 @@
 """Exercise the scanner in disposable Git repositories, with synthetic markers."""
 
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+import verify_no_secrets as scanner_mod
 
 
 SCANNER = Path(__file__).resolve().parents[2] / "scripts/verify_no_secrets.py"
@@ -29,7 +34,9 @@ class SecretScanTests(unittest.TestCase):
         return result.stdout
 
     def stage(self, name, content):
-        (self.root / name).write_text(content)
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
         self.git("add", name)
 
     def test_public_cert_and_env_template_allowed(self):
@@ -76,6 +83,103 @@ class SecretScanTests(unittest.TestCase):
         (self.root / "link").symlink_to("/etc/passwd")
         self.git("add", "link")
         self.scan(1)
+
+    def test_code_expressions_type_declarations_empty_literals_and_scanner_accepted(self):
+        self.stage(
+            "service_test.go",
+            'Password: passFixture,\nPassword: wrongPassFixture,\nPassword: "",\nPassword: "$OldPassword123",\n',
+        )
+        self.stage("login.tsx", "  password: password.trim(),\n")
+        self.stage("users.tsx", "  password: newPassword,\n")
+        self.stage("api.ts", "  password: string;\n")
+        self.stage("scanner.py", 'PASSWORD = re.compile(rb"password")\n')
+        self.stage(
+            "tests/integration.test.ts",
+            '  access_token: "REPLACE_WITH_TEST_ACCESS_TOKEN",\n'
+            '  password: "REPLACE_WITH_TEST_PASSWORD",\n'
+            '  api_key: "<REPLACE_WITH_KEY>",\n'
+            '  password: "   ",\n',
+        )
+        self.scan(0)
+
+    def test_credential_literals_in_test_paths_and_tokens_rejected_without_echo(self):
+        ghp_token = "ghp_" + ("A" * 24)
+        aws_key = "AKIA" + ("0" * 16)
+        cases = (
+            ('  password: "synthetic-literal-password",\n', "synthetic-literal-password"),
+            ('  access_token: "synthetic-access-token",\n', "synthetic-access-token"),
+            ("  api_key: 'synthetic-api-key',\n", "synthetic-api-key"),
+            ('  password: "it\'s-a-synthetic-secret",\n', "it's-a-synthetic-secret"),
+            ("MQTT_PASSWORD=synthetic-mqtt-pw\n", "synthetic-mqtt-pw"),
+            (f'  token = "{ghp_token}"\n', ghp_token),
+            (f'  aws = "{aws_key}"\n', aws_key),
+        )
+        for content, secret_value in cases:
+            with self.subTest(secret=secret_value[:12]):
+                self.stage("tests/integration.test.ts", content)
+                output = self.scan(1)
+                self.assertIn("tests/integration.test.ts", output)
+                self.assertNotIn(secret_value, output)
+                self.git("rm", "-f", "tests/integration.test.ts")
+
+    def test_staged_token_hidden_by_worktree_and_unchanged_committed_secret(self):
+        ghp_token = "ghp_" + ("B" * 24)
+        self.stage("app.ts", f'const t = "{ghp_token}";\n')
+        (self.root / "app.ts").write_text('const t = "REPLACE_WITH_TOKEN";\n')
+        output = self.scan(1)
+        self.assertIn("index", output)
+        self.assertNotIn(ghp_token, output)
+
+        self.git("add", "app.ts")
+        self.stage("committed.env", "MQTT_PASSWORD=committed-synthetic-secret\n")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "commit secret")
+        output = self.scan(1)
+        self.assertIn("committed.env", output)
+        self.assertNotIn("committed-synthetic-secret", output)
+
+    def test_forbidden_path_not_opened_and_fail_closed_on_unmerged_unreadable_and_budget(self):
+        self.stage("server.key", "synthetic-unopened-key-material")
+        original_read_bytes = Path.read_bytes
+
+        def guarded_read(path_self):
+            self.assertNotEqual(path_self.name, "server.key")
+            return original_read_bytes(path_self)
+
+        old_cwd = os.getcwd()
+        os.chdir(self.root)
+        try:
+            with mock.patch.object(Path, "read_bytes", autospec=True, side_effect=guarded_read):
+                self.assertTrue(scanner_mod.main())
+        finally:
+            os.chdir(old_cwd)
+        self.git("rm", "-f", "server.key")
+
+        # Unmerged index entry (merge conflict) must fail closed.
+        self.stage("conflict.txt", "base\n")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base-c")
+        self.git("checkout", "-qb", "branch-a")
+        self.stage("conflict.txt", "branch-a\n")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "a")
+        self.git("checkout", "-q", "-")
+        self.stage("conflict.txt", "branch-b\n")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "b")
+        merge = subprocess.run(["git", "merge", "branch-a"], cwd=self.root, capture_output=True)
+        self.assertNotEqual(merge.returncode, 0)
+        output = self.scan(1)
+        self.assertIn("unmerged", output)
+
+        # Unreadable file raises OSError in main() and exits non-zero in CLI.
+        self.git("merge", "--abort")
+        os.chdir(self.root)
+        try:
+            with mock.patch.object(Path, "read_bytes", side_effect=PermissionError("denied")):
+                with self.assertRaises(PermissionError):
+                    scanner_mod.main()
+            with mock.patch.object(scanner_mod, "MAX_BYTES", 2):
+                with self.assertRaises(ValueError):
+                    scanner_mod.main()
+        finally:
+            os.chdir(old_cwd)
 
 
 if __name__ == "__main__":

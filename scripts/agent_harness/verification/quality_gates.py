@@ -61,7 +61,7 @@ MAX_BYTES = 8_000_000
 MAX_TOTAL = 64_000_000
 PRIVATE_KEY = re.compile(rb"(?m)^[ \t]*-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")
 PASSWORD = re.compile(
-    rb'''(?im)^[ \t]*(?:(?:POSTGRES_PASSWORD|MQTT_PASSWORD)[ \t]*=[ \t]*([^\s#]+)|["']?(?:POSTGRES_PASSWORD|MQTT_PASSWORD|password|api_key|access_token)["']?[ \t]*[:=][ \t]*["']([^"'\r\n]+)["'])''')
+    rb'''(?im)^[ \t]*(?:(?:POSTGRES_PASSWORD|MQTT_PASSWORD)[ \t]*=[ \t]*([^\s#]+)|["']?(?:POSTGRES_PASSWORD|MQTT_PASSWORD|password|api_key|access_token)["']?[ \t]*[:=][ \t]*(?:"([^"\r\n]+)"|'([^'\r\n]+)'))''')
 TOKEN = re.compile(rb"(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{20,}|AKIA[A-Z0-9]{16}")
 ACL_ERROR = re.compile(
     r"(?im)^.*(?:warning:.*(?:acl|owner|permission|group|root)|chown:|read-only file system|permission denied|"
@@ -124,11 +124,16 @@ def forbidden(name):
 
 
 def secret_line(data):
+    """Return 1-based line of a private-key, token, or literal credential match, else None.
+
+    Signature/placeholder scan only; accepts $, REPLACE_, and < placeholder prefixes
+    and requires quoted string literals for password/api_key/access_token fields.
+    """
     match = PRIVATE_KEY.search(data) or TOKEN.search(data)
     if match:
         return data[:match.start()].count(b"\n") + 1
     for match in PASSWORD.finditer(data):
-        value = (match[1] or match[2]).strip(b'''"' ''')
+        value = (match[1] or match[2] or match[3]).strip(b'''"' ''')
         if value and not value.startswith((b"$", b"REPLACE_", b"<")):
             return data[:match.start()].count(b"\n") + 1
     return None

@@ -523,6 +523,73 @@ class GitTests(unittest.TestCase):
         self.write("generate.py", '    "POSTGRES_PASSWORD": secrets.token_hex(24)\n')
         self.assertEqual(self.rule("SECRET-SCAN")["status"], "PASS")
 
+    def test_code_expressions_types_scanner_and_placeholders_are_accepted(self):
+        self.write(
+            "service_test.go",
+            'Password: passFixture,\nPassword: wrongPassFixture,\nPassword: "",\nPassword: "$OldPassword123",\n',
+        )
+        self.write("login.tsx", "  password: password.trim(),\n")
+        self.write("users.tsx", "  password: newPassword,\n")
+        self.write("api.ts", "  password: string;\n")
+        self.write("scanner.py", 'PASSWORD = re.compile(rb"password")\n')
+        self.write(
+            "tests/integration.test.ts",
+            '  access_token: "REPLACE_WITH_TEST_ACCESS_TOKEN",\n'
+            '  password: "REPLACE_WITH_TEST_PASSWORD",\n'
+            '  api_key: "<REPLACE_WITH_KEY>",\n'
+            '  password: "   ",\n',
+        )
+        self.assertEqual(self.rule("SECRET-SCAN")["status"], "PASS")
+
+    def test_synthetic_credential_literals_in_test_paths_and_receipts_rejected_without_echo(self):
+        ghp_token = "ghp_" + ("A" * 24)
+        aws_key = "AKIA" + ("0" * 16)
+        priv_marker = "-----BEGIN " + "RSA PRIVATE KEY-----\nsynthetic\n"
+        cases = (
+            ('  password: "synthetic-literal-password",\n', "synthetic-literal-password"),
+            ('  access_token: "synthetic-access-token",\n', "synthetic-access-token"),
+            ("  api_key: 'synthetic-api-key',\n", "synthetic-api-key"),
+            ('  password: "it\'s-a-synthetic-secret",\n', "it's-a-synthetic-secret"),
+            ('  password: "a"\'b\n', "a\"'b"),
+            (f'  token = "{ghp_token}"\n', ghp_token),
+            (f'  aws = "{aws_key}"\n', aws_key),
+            (priv_marker, "PRIVATE KEY-----"),
+        )
+        for content, secret_value in cases:
+            with self.subTest(secret=secret_value[:12]):
+                self.write("tests/integration.test.ts", content)
+                report = self.scan()
+                rule = next(r for r in report["results"] if r["rule_id"] == "SECRET-SCAN")
+                self.assertEqual(rule["status"], "FAIL")
+                self.assertEqual(rule["file:line"], "tests/integration.test.ts:1")
+                self.assertNotIn(secret_value, json.dumps(report))
+        self.write("tests/integration.test.ts", '  password: "REPLACE_WITH_TEST_PASSWORD",\n')
+
+        # Receipt logs and tool_version carrying literal credentials must also fail closed without echo.
+        with tempfile.TemporaryDirectory() as external:
+            evidence = Path(external)
+            source, _ = gates.inventory(self.root, self.base)
+            for label, log_bytes, tool_ver, secret_marker in (
+                ("apostrophe-secret", b'  password: "it\'s-a-synthetic-receipt-secret"\n', "tool 1", "it's-a-synthetic-receipt-secret"),
+                ("ghp-token", f"token={ghp_token}\n".encode(), "tool 1", ghp_token),
+                ("tool-ver-secret", b"safe log line\n", f"tool {aws_key}", aws_key),
+            ):
+                with self.subTest(receipt=label):
+                    (evidence / "runtime.log").write_bytes(log_bytes)
+                    entry = {
+                        **source,
+                        "command": ["trusted-host-test"],
+                        "tool_version": tool_ver,
+                        "exit_code": 0,
+                        "receipt_path": "runtime.log",
+                        "receipt_sha256": gates.digest(log_bytes),
+                        "observations": {"checks_complete": True},
+                    }
+                    status, message, meta = gates.receipt_check("TOOLING-CHECK", entry, evidence, source)
+                    self.assertEqual(status, "NOT_VERIFIED")
+                    self.assertNotIn(secret_marker, message)
+                    self.assertNotIn(secret_marker, json.dumps(meta))
+
     def test_duplicate_manifest_keys_rejected(self):
         self.write("manifest.json", '{"checks": {}, "checks": {}}')
         with self.assertRaises(ValueError):

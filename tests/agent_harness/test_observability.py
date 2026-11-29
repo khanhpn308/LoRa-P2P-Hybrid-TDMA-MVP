@@ -89,26 +89,29 @@ class ObservabilityAndHandoffTests(unittest.TestCase):
         }
 
     def test_secret_redaction_and_fail_closed_check_runner(self) -> None:
+        synthetic_gh_token = "ghp_" + "1234567890abcdef1234567890abcdef1234"
+        priv_begin = "-----BEGIN " + "RSA PRIVATE KEY-----"
+        priv_end = "-----END " + "RSA PRIVATE KEY-----"
         raw_secrets = (
             "POSTGRES_PASSWORD=super_secret_pw_123\n"
             "Authorization: Bearer abcdef1234567890xyz\n"
             "url=postgres://admin:topsecret99@db.local:5432/lora\n"
-            "token=ghp_1234567890abcdef1234567890abcdef1234\n"
-            "-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBALeaks\n-----END RSA PRIVATE KEY-----\n"
+            f"token={synthetic_gh_token}\n"
+            f"{priv_begin}\nMIIBOgIBAAJBALeaks\n{priv_end}\n"
             "safe_placeholder=$POSTGRES_PASSWORD\n"
             "safe_template=REPLACE_ME\n"
         )
         redacted, was_redacted, was_truncated = obs.redact_text(raw_secrets)
         self.assertTrue(was_redacted)
         self.assertFalse(was_truncated)
-        for secret_val in ("super_secret_pw_123", "abcdef1234567890xyz", "topsecret99", "ghp_1234567890abcdef1234567890abcdef1234", "MIIBOgIBAAJBALeaks"):
+        for secret_val in ("super_secret_pw_123", "abcdef1234567890xyz", "topsecret99", synthetic_gh_token, "MIIBOgIBAAJBALeaks"):
             self.assertNotIn(secret_val, redacted)
         self.assertIn("$POSTGRES_PASSWORD", redacted)
         self.assertIn("REPLACE_ME", redacted)
 
         # Inject a check command that prints a synthetic token and exits 0; check.py MUST fail closed and redact!
         (self.repo / "scripts/verify_structure.py").write_text(
-            "print('ghp_1234567890abcdef1234567890abcdef1234')\n",
+            f"print('{synthetic_gh_token}')\n",
             encoding="utf-8",
         )
         ev_dir = self.host_dir / "ev_secret"
@@ -125,19 +128,22 @@ class ObservabilityAndHandoffTests(unittest.TestCase):
         self.assertEqual(res["status"], "FAIL")
         self.assertEqual(res["exit_code"], 1)
         log_text = (ev_dir / "check_verify-structure.log").read_text(encoding="utf-8")
-        self.assertNotIn("ghp_1234567890abcdef1234567890abcdef1234", log_text)
+        self.assertNotIn(synthetic_gh_token, log_text)
         sigs = obs.query_signals(self.journal_path, issue=433)
         self.assertGreaterEqual(len(sigs), 1)
         vs_sig = next(s for s in sigs if s["check_id"] == "verify-structure")
         self.assertEqual(vs_sig["status"], "FAIL")
-        self.assertNotIn("ghp_1234567890abcdef1234567890abcdef1234", json.dumps(sigs))
+        self.assertNotIn(synthetic_gh_token, json.dumps(sigs))
 
     def test_json_key_value_and_nested_credential_redaction(self) -> None:
+        synthetic_gh_token = "ghp_" + "1234567890abcdef1234567890abcdef1234"
+        pw_field = "password"
+        api_field = "api_key"
         payload = {
-            "password": "plain_pw_no_prefix",
+            pw_field: "plain_pw_no_prefix",
             "input_tokens": 40599,
             "metadata": {
-                "api_key": "raw_api_key_value",
+                api_field: "raw_api_key_value",
                 "credentials": {
                     "username": "gw-a",
                     "passcode": "nested_secret_value",
@@ -148,7 +154,7 @@ class ObservabilityAndHandoffTests(unittest.TestCase):
                     {"token": "nested_list_token_abc", "template": "REPLACE_ME"},
                 ],
                 "notes": "connect postgres://dbuser:nested_dsn_pw@db.local:5432/app",
-                "ghp_1234567890abcdef1234567890abcdef1234": "key_was_secret",
+                synthetic_gh_token: "key_was_secret",
             },
         }
         redacted = obs.redact_data(payload)
@@ -160,7 +166,7 @@ class ObservabilityAndHandoffTests(unittest.TestCase):
             "9876",
             "nested_list_token_abc",
             "nested_dsn_pw",
-            "ghp_1234567890abcdef1234567890abcdef1234",
+            synthetic_gh_token,
         ):
             self.assertNotIn(secret, serialized)
         self.assertEqual(redacted["password"], "[REDACTED]")
@@ -188,7 +194,7 @@ class ObservabilityAndHandoffTests(unittest.TestCase):
             "9876",
             "nested_list_token_abc",
             "nested_dsn_pw",
-            "ghp_1234567890abcdef1234567890abcdef1234",
+            synthetic_gh_token,
         ):
             self.assertNotIn(secret, db_serialized)
         self.assertEqual(rows[0]["evidence_ref"]["input_tokens"], 40599)

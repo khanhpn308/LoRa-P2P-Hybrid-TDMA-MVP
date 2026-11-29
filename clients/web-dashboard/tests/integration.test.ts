@@ -28,7 +28,7 @@ describe("Web Integration Services & Realtime Contracts", () => {
       assert.ok(String(input).includes("/api/v1/auth/login"));
       return new Response(
         JSON.stringify({
-          access_token: "jwt-token-admin01-session",
+          access_token: "REPLACE_WITH_TEST_ACCESS_TOKEN",
           token_type: "Bearer",
           expires_in: 3600,
           role: "ADMIN",
@@ -37,8 +37,8 @@ describe("Web Integration Services & Realtime Contracts", () => {
       );
     };
 
-    const resp = await login({ username: "admin01", password: "password123" });
-    assert.strictEqual(resp.access_token, "jwt-token-admin01-session");
+    const resp = await login({ username: "admin01", password: "REPLACE_WITH_TEST_PASSWORD" });
+    assert.strictEqual(resp.access_token, "REPLACE_WITH_TEST_ACCESS_TOKEN");
     assert.strictEqual(resp.role, "ADMIN");
     assert.strictEqual(resp.expires_in, 3600);
   });
@@ -293,12 +293,12 @@ describe("Web Integration Services & Realtime Contracts", () => {
       username: "newoperator",
       full_name: "Nguyen Van New",
       email: "new@lora.vn",
-      password: "Password123!",
+      password: "REPLACE_WITH_TEST_PASSWORD",
       role: "OPERATOR",
     });
     assert.strictEqual(capturedMethod, "POST");
     assert.strictEqual((capturedBody as Record<string, string> | null)?.username, "newoperator");
-    assert.strictEqual((capturedBody as Record<string, string> | null)?.password, "Password123!");
+    assert.strictEqual((capturedBody as Record<string, string> | null)?.password, "REPLACE_WITH_TEST_PASSWORD");
     assert.strictEqual(created.username, "newoperator");
 
     // 3. Get user details
