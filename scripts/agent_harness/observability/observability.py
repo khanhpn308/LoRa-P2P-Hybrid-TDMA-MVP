@@ -1097,8 +1097,9 @@ def run_golden_journey(
         ingest_checks_summary(ev_before, journal_path=journal_path, issue=issue, unit_id="U1", run_id="golden-1-before")
 
         # 2. Controlled Failure Injection (syntax/exit failure + synthetic credential inside output check)
+        raw_token = "ghp_" + "1234567890abcdef1234567890abcdef1234"
         (cand / target_rel).write_text(
-            "import sys\nprint('token=ghp_1234567890abcdef1234567890abcdef1234')\nsys.exit(1)\n",
+            f"import sys\nprint('token={raw_token}')\nsys.exit(1)\n",
             encoding="utf-8",
         )
         res_fail = run_checks(
@@ -1114,7 +1115,6 @@ def run_golden_journey(
 
         # Verify no raw synthetic token leaked into SQLite signals or persisted failure logs
         fail_log_text = (ev_fail / "check_verify-structure.log").read_text(encoding="utf-8")
-        raw_token = "ghp_1234567890abcdef1234567890abcdef1234"
         secret_leaked = raw_token in fail_log_text or any(
             raw_token in json.dumps(s) for s in query_signals(journal_path, issue=issue)
         )

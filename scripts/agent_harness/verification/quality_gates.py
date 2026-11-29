@@ -60,9 +60,17 @@ REGISTRY = {
 MAX_BYTES = 8_000_000
 MAX_TOTAL = 64_000_000
 PRIVATE_KEY = re.compile(rb"(?m)^[ \t]*-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")
+_KEY_NAMES = rb"(?:POSTGRES_PASSWORD|MQTT_PASSWORD|password|api_key|access_token)"
 PASSWORD = re.compile(
-    rb'''(?im)^[ \t]*(?:(?:POSTGRES_PASSWORD|MQTT_PASSWORD)[ \t]*=[ \t]*([^\s#]+)|["']?(?:POSTGRES_PASSWORD|MQTT_PASSWORD|password|api_key|access_token)["']?[ \t]*[:=][ \t]*["']([^"'\r\n]+)["'])''')
+    rb"(?im)^[ \t]*(?:\"" + _KEY_NAMES + rb"\"|'" + _KEY_NAMES + rb"'|" + _KEY_NAMES
+    + rb")[ \t]*([:=])[ \t]*(?:\"([^\"\r\n]*)\"|'([^'\r\n]*)'|([^\"'\s#][^\s#]*))"
+)
 TOKEN = re.compile(rb"(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{20,}|AKIA[A-Z0-9]{16}")
+_EXPR_CODE_SUFFIXES = frozenset((".go", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"))
+_TS_TYPE_SUFFIXES = frozenset((".ts", ".tsx"))
+_CODE_EXPR_RE = re.compile(rb"^[A-Za-z_][A-Za-z0-9_.]*(?:\([^()]*\))?[,;]$")
+_PY_CALL_RE = re.compile(rb"^[A-Za-z_][A-Za-z0-9_.]*\(")
+_TS_TYPE_RE = re.compile(rb"^(?:string|number|boolean|unknown|any|void|never);?$")
 ACL_ERROR = re.compile(
     r"(?im)^.*(?:warning:.*(?:acl|owner|permission|group|root)|chown:|read-only file system|permission denied|"
     r"unable to open (?:acl|config)|error opening acl|acl.*(?:world.readable|invalid|incorrect|not owned|not.*(?:owner|group))|"
@@ -123,14 +131,45 @@ def forbidden(name):
         or "secrets" in p.parts or p.name == "mosquitto.passwd")
 
 
-def secret_line(data):
+def _is_verified_code_exemption(sep, value, path):
+    if not path:
+        return False
+    suffix = PurePosixPath(path).suffix.lower()
+    if suffix == ".py":
+        return bool(_PY_CALL_RE.match(value))
+    if sep == b":" and suffix in _EXPR_CODE_SUFFIXES:
+        if _CODE_EXPR_RE.match(value):
+            return True
+        if suffix in _TS_TYPE_SUFFIXES and _TS_TYPE_RE.match(value.lower()):
+            return True
+    return False
+
+
+def secret_line(data, path=None):
+    """Return 1-based line of a private-key, token, or literal credential match, else None.
+
+    Signature/placeholder scan only; accepts empty/whitespace values and $, REPLACE_, or <
+    placeholder prefixes across all inputs. Limits unquoted code expression, TypeScript type,
+    and Python call exemptions strictly to verified source-code file suffixes (never config
+    files or untrusted receipt content).
+    """
     match = PRIVATE_KEY.search(data) or TOKEN.search(data)
     if match:
         return data[:match.start()].count(b"\n") + 1
     for match in PASSWORD.finditer(data):
-        value = (match[1] or match[2]).strip(b'''"' ''')
-        if value and not value.startswith((b"$", b"REPLACE_", b"<")):
-            return data[:match.start()].count(b"\n") + 1
+        sep = match[1]
+        if match[2] is not None or match[3] is not None:
+            raw_val = match[2] if match[2] is not None else match[3]
+            value = raw_val.strip(b" \t")
+            if value and not value.startswith((b"$", b"REPLACE_", b"<")):
+                return data[:match.start()].count(b"\n") + 1
+            continue
+        value = match[4].strip(b" \t")
+        if not value or value.startswith((b"$", b"REPLACE_", b"<")):
+            continue
+        if _is_verified_code_exemption(sep, value, path):
+            continue
+        return data[:match.start()].count(b"\n") + 1
     return None
 
 
@@ -196,7 +235,7 @@ def inventory(repo, base):
         if total > MAX_TOTAL:
             raise ValueError("Source exceeds scan budget")
         hashes[name] = digest(data)
-        line = secret_line(data)
+        line = secret_line(data, path=name)
         if line:
             findings.append((name, line))
     # Inspect the index as well: a worktree edit must not hide a staged secret.
@@ -211,7 +250,7 @@ def inventory(repo, base):
         total += size
         if size > MAX_BYTES or total > MAX_TOTAL:
             raise ValueError("Index exceeds scan budget")
-        line = secret_line(git(repo, "cat-file", "blob", blob))
+        line = secret_line(git(repo, "cat-file", "blob", blob), path=name)
         if line:
             findings.append((name, line))
     diff_bytes = git(repo, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", base)
