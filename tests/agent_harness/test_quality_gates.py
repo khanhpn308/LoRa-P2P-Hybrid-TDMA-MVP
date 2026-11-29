@@ -345,7 +345,9 @@ class GitTests(unittest.TestCase):
         repo_root = Path(__file__).resolve().parents[2]
         scanner_test = "tests/integration/test_verify_no_secrets.py"
         self.assertTrue(gates.is_standalone_tooling_integration_test(scanner_test, repo=repo_root))
-        self.assertEqual(gates.route([scanner_test]), {"all", "tooling", "security"})
+        # Missing repository context must fail closed rather than exempting the path.
+        self.assertFalse(gates.is_standalone_tooling_integration_test(scanner_test))
+        self.assertEqual(gates.route([scanner_test]), {"all", "infra", "mqtt", "tooling", "security"})
         self.assertEqual(gates.route([scanner_test], repo=repo_root), {"all", "tooling", "security"})
         self.assertEqual(
             gates.route(["scripts/verify_no_secrets.py", scanner_test], repo=repo_root),
@@ -362,7 +364,7 @@ class GitTests(unittest.TestCase):
             ("tests/integration/mqtt_session_key/test_mqtt_session_key_integration.py", {"all", "infra", "mqtt"}),
         ):
             with self.subTest(path=path):
-                self.assertEqual(gates.route([path]), expected)
+                self.assertEqual(gates.route([path], repo=repo_root), expected)
 
         for infra_path in (
             "deploy/compose.yaml",
@@ -379,44 +381,42 @@ class GitTests(unittest.TestCase):
                 risks = gates.route([scanner_test, infra_path], repo=repo_root)
                 self.assertTrue({"infra", "mqtt"}.issubset(risks))
 
-    def test_standalone_scanner_test_fail_closes_when_infra_deps_or_ambiguity_introduced(self):
+    def test_standalone_scanner_test_fail_closes_when_hash_mismatches_or_unreadable(self):
         scanner_test = "tests/integration/test_verify_no_secrets.py"
-        real_src = (Path(__file__).resolve().parents[2] / scanner_test).read_text(encoding="utf-8")
-        self.write(scanner_test, real_src)
+        real_bytes = (Path(__file__).resolve().parents[2] / scanner_test).read_bytes()
+        self.write(scanner_test, real_bytes.decode("utf-8"))
         self.git("add", scanner_test)
         self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "scanner test baseline")
         base = self.git("rev-parse", "HEAD").decode().strip()
 
-        # Legitimate standalone update passes evaluate() with TOOLING-CHECK + SECURITY-CHECK only.
-        self.write(scanner_test, real_src + "\n# harmless standalone test comment\n")
+        # Reviewed content hash passes evaluate() with TOOLING-CHECK + SECURITY-CHECK only (plus dummy commit diff).
+        self.write("scripts/verify_no_secrets.py", "# scanner touch\n")
         clean_report = gates.evaluate(self.root, base)
         self.assertEqual(clean_report["risks"], ["all", "security", "tooling"])
         for gate_id in ("INFRA-CHECK", "SEC-KEY-MOUNT", "MQTT-ACL-PERM", "NET-LOOPBACK", "TLS-AUTH/ACL-NEGATIVE"):
             self.assertEqual(next(r for r in clean_report["results"] if r["rule_id"] == gate_id)["status"], "NOT_RUN")
 
-        # Tampering to introduce infra/MQTT dependencies, dynamic imports, or syntax ambiguity fails closed.
-        tampered_variants = (
+        # Any unreviewed edit (hash mismatch) or infra dependency introduction fails closed.
+        for idx, body in enumerate((
+            real_bytes.decode("utf-8") + "\n# unreviewed change\n",
             "import socket\nimport unittest\n",
-            "import unittest\nimport paho.mqtt.client\n",
-            "import subprocess\nimport unittest\nsubprocess.run(['docker', 'ps'])\n",
-            "import subprocess, sys, unittest\nsubprocess.run([sys.executable, '-c', 'import socket'])\n",
-            "import unittest\nBROKER = 'eclipse-mosquitto'\n",
-            "import unittest\nPATH = 'deploy/compose.yaml'\n",
-            "import importlib, unittest\nimportlib.import_module('ssl')\n",
-            "def broken(:\n",
-        )
-        for idx, body in enumerate(tampered_variants):
+            "import subprocess, unittest\nsubprocess.run(['docker', 'ps'])\n",
+        )):
             with self.subTest(variant=idx):
                 self.write(scanner_test, body)
                 report = gates.evaluate(self.root, base)
                 self.assertTrue({"infra", "mqtt", "tooling", "security"}.issubset(set(report["risks"])))
                 self.assertEqual(report["auto_check"], "BLOCKED")
 
-        # Deleted/missing standalone test also fails closed rather than bypassing.
+        # Symlink (unreadable via safe_read) and deleted/missing file also fail closed.
         (self.root / scanner_test).unlink()
         missing_report = gates.evaluate(self.root, base)
         self.assertTrue({"infra", "mqtt", "tooling", "security"}.issubset(set(missing_report["risks"])))
         self.assertEqual(missing_report["auto_check"], "BLOCKED")
+
+        (self.root / scanner_test).symlink_to("scripts/verify_no_secrets.py")
+        self.assertFalse(gates.is_standalone_tooling_integration_test(scanner_test, repo=self.root))
+        self.assertTrue({"infra", "mqtt", "tooling", "security"}.issubset(gates.route([scanner_test], repo=self.root)))
 
     def test_hostile_git_fsmonitor_is_never_executed(self):
         with tempfile.TemporaryDirectory() as outside:

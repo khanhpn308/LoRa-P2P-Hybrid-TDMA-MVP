@@ -183,7 +183,7 @@ def plan_checks(
     advanced_pack_hit = _has_advanced_pack_impact(norm_paths)
     scanner_hit = any(
         p.lower() == "scripts/verify_no_secrets.py"
-        or p.lower() in STANDALONE_TOOLING_INTEGRATION_TESTS
+        or p in STANDALONE_TOOLING_INTEGRATION_TESTS
         for p in norm_paths
     )
     fw_hit = _has_domain(norm_paths, "firmware/", ("tests/unit/",)) or _has_domain(norm_paths, "tests/unit/")

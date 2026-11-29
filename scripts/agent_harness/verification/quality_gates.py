@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import ast
 import hashlib
 import ipaddress
 import json
@@ -174,208 +173,26 @@ def secret_line(data, path=None):
     return None
 
 
-# Exact-path allowlist for standalone tooling/security tests under tests/integration/.
-# Wildcard directory exemptions and filename-keyword rules are forbidden; any new path or
-# infra/MQTT dependency falls back fail-closed to full infra+mqtt routing.
-STANDALONE_TOOLING_INTEGRATION_TESTS = frozenset({
-    "tests/integration/test_verify_no_secrets.py",
-})
-_STANDALONE_TEST_ALLOWED_IMPORTS = frozenset({
-    "os", "re", "subprocess", "sys", "tempfile", "unittest", "pathlib", "verify_no_secrets",
-})
-_STANDALONE_TEST_ALLOWED_SUBPROCESS_IMPORTS = frozenset({
-    "run", "PIPE", "SubprocessError", "CalledProcessError", "TimeoutExpired",
-})
-_STANDALONE_TEST_FORBIDDEN_NAMES = frozenset({
-    "__import__", "eval", "exec", "compile", "getattr", "globals", "locals", "vars", "importlib",
-})
-_STANDALONE_TEST_FORBIDDEN_ATTRS = frozenset({
-    "Popen", "call", "check_call", "check_output", "getoutput", "getstatusoutput",
-    "system", "popen", "import_module", "which", "modules",
-    "execl", "execle", "execlp", "execlpe", "execv", "execve", "execvp", "execvpe",
-    "spawnl", "spawnle", "spawnlp", "spawnlpe", "spawnv", "spawnve", "spawnvp", "spawnvpe",
-})
-_STANDALONE_TEST_INFRA_TERMS_RE = re.compile(
-    r"\b(?:docker|deploy|postgres|postgresql|psql|psycopg|psycopg2|paho|mosquitto(?!\.passwd\b)|"
-    r"eclipse-mosquitto|postgres:16|test_local_infra|test_infra_security|mqtt_session_key|"
-    r"suback|puback|acl|broker|tls|ssl)\b"
-)
-_STANDALONE_TEST_INFRA_SUBSTRINGS = (
-    "contracts/mqtt",
-    "deploy/",
-    "backend-go/migrations",
-    "tests/integration/secrets",
-    ":1883",
-    ":5432",
-    ":8883",
-)
-
-
-def _is_sys_executable(node, sys_aliases, executable_aliases):
-    if isinstance(node, ast.Name):
-        return node.id in executable_aliases
-    return (isinstance(node, ast.Attribute)
-            and isinstance(node.value, ast.Name)
-            and node.value.id in sys_aliases
-            and node.attr == "executable")
-
-
-def _is_scanner_path_expr(node):
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value.replace("\\", "/").endswith("scripts/verify_no_secrets.py")
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-        return _is_scanner_path_expr(node.right)
-    return False
-
-
-def _is_scanner_arg(node, scanner_names):
-    if isinstance(node, ast.Name):
-        return node.id in scanner_names
-    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-            and node.func.id == "str" and len(node.args) == 1 and not node.keywords):
-        inner = node.args[0]
-        return isinstance(inner, ast.Name) and inner.id in scanner_names
-    return _is_scanner_path_expr(node)
-
-
-def _is_allowed_subprocess_run(call, sys_aliases, executable_aliases, scanner_names):
-    for kw in call.keywords:
-        if kw.arg == "shell":
-            if not (isinstance(kw.value, ast.Constant) and kw.value.value is False):
-                return False
-        elif kw.arg is None:
-            return False
-    cmd_node = call.args[0] if call.args else None
-    if cmd_node is None:
-        for kw in call.keywords:
-            if kw.arg == "args":
-                cmd_node = kw.value
-                break
-    if not isinstance(cmd_node, (ast.List, ast.Tuple)) or not cmd_node.elts:
-        return False
-    first = cmd_node.elts[0]
-    if isinstance(first, ast.Constant) and first.value == "git":
-        return True
-    if _is_sys_executable(first, sys_aliases, executable_aliases) and len(cmd_node.elts) >= 2:
-        if not _is_scanner_arg(cmd_node.elts[1], scanner_names):
-            return False
-        for extra in cmd_node.elts[2:]:
-            if isinstance(extra, ast.Starred):
-                return False
-            if isinstance(extra, ast.Constant) and isinstance(extra.value, str):
-                if extra.value.startswith(("-c", "-m")):
-                    return False
-        return True
-    return False
-
-
-def _verify_standalone_tooling_test_source(data):
-    """Fail-closed AST/content check verifying no infra/MQTT dependencies were introduced."""
-    try:
-        tree = ast.parse(data.decode("utf-8"))
-    except (UnicodeDecodeError, SyntaxError, ValueError):
-        return False
-
-    has_unittest = False
-    sys_aliases = set()
-    executable_aliases = set()
-    subprocess_aliases = set()
-    run_aliases = set()
-    scanner_names = {"SCANNER"}
-
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                top = alias.name.split(".", 1)[0]
-                if top not in _STANDALONE_TEST_ALLOWED_IMPORTS:
-                    return False
-                if alias.name not in _STANDALONE_TEST_ALLOWED_IMPORTS and alias.name not in ("unittest.mock", "os.path"):
-                    return False
-                bound = alias.asname or top
-                if top == "unittest":
-                    has_unittest = True
-                elif alias.name == "sys":
-                    sys_aliases.add(bound)
-                elif alias.name == "subprocess":
-                    subprocess_aliases.add(bound)
-        elif isinstance(node, ast.ImportFrom):
-            if node.level != 0 or not node.module:
-                return False
-            top = node.module.split(".", 1)[0]
-            if top not in _STANDALONE_TEST_ALLOWED_IMPORTS:
-                return False
-            if node.module not in _STANDALONE_TEST_ALLOWED_IMPORTS and node.module != "unittest.mock":
-                return False
-            if top == "unittest":
-                has_unittest = True
-            for alias in node.names:
-                if alias.name == "*":
-                    return False
-                bound = alias.asname or alias.name
-                if node.module == "subprocess":
-                    if alias.name not in _STANDALONE_TEST_ALLOWED_SUBPROCESS_IMPORTS:
-                        return False
-                    if alias.name == "run":
-                        run_aliases.add(bound)
-                elif node.module == "os":
-                    if alias.name in _STANDALONE_TEST_FORBIDDEN_ATTRS or alias.name.startswith(("exec", "spawn")):
-                        return False
-                elif node.module == "sys" and alias.name == "executable":
-                    executable_aliases.add(bound)
-        elif isinstance(node, ast.Name):
-            if node.id in _STANDALONE_TEST_FORBIDDEN_NAMES:
-                return False
-        elif isinstance(node, ast.Attribute):
-            if node.attr in _STANDALONE_TEST_FORBIDDEN_ATTRS:
-                return False
-            if (isinstance(node.value, ast.Name) and node.value.id in subprocess_aliases
-                    and node.attr not in _STANDALONE_TEST_ALLOWED_SUBPROCESS_IMPORTS):
-                return False
-        elif isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and target.id in scanner_names:
-                    if not _is_scanner_path_expr(node.value):
-                        return False
-        elif isinstance(node, ast.AnnAssign):
-            if isinstance(node.target, ast.Name) and node.target.id in scanner_names:
-                if node.value is None or not _is_scanner_path_expr(node.value):
-                    return False
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            low = node.value.lower()
-            if any(sub in low for sub in _STANDALONE_TEST_INFRA_SUBSTRINGS):
-                return False
-            if _STANDALONE_TEST_INFRA_TERMS_RE.search(low):
-                return False
-
-    if not has_unittest:
-        return False
-
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        is_sp_run = (
-            (isinstance(node.func, ast.Name) and node.func.id in run_aliases)
-            or (isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id in subprocess_aliases
-                and node.func.attr == "run")
-        )
-        if is_sp_run and not _is_allowed_subprocess_run(node, sys_aliases, executable_aliases, scanner_names):
-            return False
-    return True
+# Exact path -> reviewed SHA-256 of standalone tooling/security tests under tests/integration/.
+# Wildcard directory exemptions, keyword exemptions, missing repository context, unreadable
+# files, and hash mismatches all fail closed to full infra+mqtt routing.
+STANDALONE_TOOLING_INTEGRATION_TESTS = {
+    "tests/integration/test_verify_no_secrets.py": "baeff27e2a0a89b7b05265bdbe5d87f09954cbb235dce904c75b5bfd7d2ffd2c",
+}
 
 
 def is_standalone_tooling_integration_test(name, repo=None):
-    """Return True iff exact-path standalone tooling test is verified free of infra/MQTT deps."""
-    if not isinstance(name, str) or name.lower() not in STANDALONE_TOOLING_INTEGRATION_TESTS:
+    """Return True iff exact-path standalone tooling test matches its reviewed content hash."""
+    if not isinstance(name, str) or repo is None:
         return False
-    if repo is None:
-        return True
+    expected_sha = STANDALONE_TOOLING_INTEGRATION_TESTS.get(name)
+    if not expected_sha:
+        return False
     try:
         data = safe_read(Path(repo), name)
     except (OSError, ValueError):
         return False
-    return _verify_standalone_tooling_test_source(data)
+    return digest(data) == expected_sha
 
 
 def route(paths, repo=None):

@@ -103,19 +103,17 @@ prerequisite in `check.py`, which runs `python3 -m unittest discover -s
 tests/integration -p test_verify_no_secrets.py -v` for `SECURITY-CHECK` in
 `software`/`integration` profiles when the scanner or this test changes). Both
 `quality_gates.route()` and `check.py` share `STANDALONE_TOOLING_INTEGRATION_TESTS`
-and `is_standalone_tooling_integration_test()`, with no wildcard `tests/integration/`
-bypass or filename-keyword exemption. When `repo` is provided
-(`quality_gates.evaluate()`, `check.freeze_checks()`, `check.run_checks()`), the
-Host inspects the file via `safe_read` + Python AST and fails closed to full
-`infra` + `mqtt` + `integration-suite` if the file is missing, unreadable,
-unparseable, or introduces non-allowlisted imports, dynamic imports/exec,
-non-allowlisted subprocesses, or infra/MQTT/PostgreSQL/TLS/ACL markers.
-Limitations: static AST inspection of `test_verify_no_secrets.py` does not prove
-arbitrary runtime behavior inside `scripts/verify_no_secrets.py` itself (changes
-to the scanner still trigger `TOOLING-CHECK` + `SECURITY-CHECK` and require human
-security review), and path-only `route(paths)` / `plan_checks(paths)` calls
-without `repo` rely on the exact-path allowlist entry. All other
-`tests/integration/` paths (including `test_infra_security.py`,
+and `is_standalone_tooling_integration_test()`, mapping the exact path to its
+reviewed SHA-256 digest with no wildcard `tests/integration/` bypass or
+filename-keyword exemption. Missing repository context (`repo=None`), missing/symlinked/unreadable
+files, or any content hash mismatch fail closed to full `infra` + `mqtt` +
+`integration-suite`.
+Limitations: pinning the reviewed test SHA-256 requires updating the digest in
+`STANDALONE_TOOLING_INTEGRATION_TESTS` under human security review whenever
+`tests/integration/test_verify_no_secrets.py` is intentionally modified, and
+hash verification of the test file does not replace `TOOLING-CHECK` +
+`SECURITY-CHECK` + human security review when `scripts/verify_no_secrets.py`
+changes. All other `tests/integration/` paths (including `test_infra_security.py`,
 `test_local_infra.py`, PostgreSQL/MQTT suites, and any unclassified or unknown
 paths) retain conservative `infra` + `mqtt` + `integration-suite` routing.
 Infrastructure routing is deliberately conservative. For example, a deployment

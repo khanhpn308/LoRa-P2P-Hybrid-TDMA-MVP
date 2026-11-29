@@ -350,6 +350,7 @@ class CheckMatrixAndExecutionTests(unittest.TestCase):
             self.assertEqual(summary["results"][0]["exit_code"], 124)
 
     def test_standalone_scanner_integration_test_routing_and_execution(self):
+        real_repo = pathlib.Path(__file__).resolve().parents[2]
         scanner_test_rel = "tests/integration/test_verify_no_secrets.py"
         scanner_impl_rel = "scripts/verify_no_secrets.py"
         expected_cmd = [
@@ -357,7 +358,18 @@ class CheckMatrixAndExecutionTests(unittest.TestCase):
             "-p", "test_verify_no_secrets.py", "-v",
         ]
 
-        # Path-only planning across software & integration profiles selects scanner test, not Docker suite.
+        # Scanner implementation alone selects scanner regression without Docker even when repo is None.
+        for prof in ("software", "integration"):
+            specs = check_mod.plan_checks([scanner_impl_rel], profile=prof)
+            by_id = {s.check_id: s for s in specs}
+            self.assertIn("verify-structure", by_id)
+            self.assertIn("scanner-integration-test", by_id)
+            self.assertEqual(by_id["scanner-integration-test"].command, expected_cmd)
+            self.assertEqual(by_id["scanner-integration-test"].gate_rule_id, "SECURITY-CHECK")
+            self.assertEqual(by_id["scanner-integration-test"].prerequisite, "")
+            self.assertNotIn("integration-suite", by_id)
+
+        # Verified repo context classifies exact reviewed scanner test without integration-suite/Docker.
         for paths in (
             [scanner_test_rel],
             [scanner_impl_rel],
@@ -365,7 +377,7 @@ class CheckMatrixAndExecutionTests(unittest.TestCase):
         ):
             for prof in ("software", "integration"):
                 with self.subTest(paths=paths, profile=prof):
-                    specs = check_mod.plan_checks(paths, profile=prof)
+                    specs = check_mod.plan_checks(paths, profile=prof, repo=real_repo)
                     by_id = {s.check_id: s for s in specs}
                     self.assertIn("verify-structure", by_id)
                     self.assertIn("scanner-integration-test", by_id)
@@ -373,6 +385,10 @@ class CheckMatrixAndExecutionTests(unittest.TestCase):
                     self.assertEqual(by_id["scanner-integration-test"].gate_rule_id, "SECURITY-CHECK")
                     self.assertEqual(by_id["scanner-integration-test"].prerequisite, "")
                     self.assertNotIn("integration-suite", by_id)
+
+        # Missing repo context for tests/integration/* fails closed to integration-suite (docker_infra).
+        missing_ctx_specs = check_mod.plan_checks([scanner_test_rel], profile="integration", repo=None)
+        self.assertIn("integration-suite", {s.check_id for s in missing_ctx_specs})
 
         # Mixed infra/MQTT/unknown integration paths retain integration-suite (docker_infra) in integration profile.
         for mixed in (
@@ -387,20 +403,14 @@ class CheckMatrixAndExecutionTests(unittest.TestCase):
             ["tests/integration/sub/test_verify_no_secrets.py"],
         ):
             with self.subTest(mixed=mixed):
-                specs = check_mod.plan_checks(mixed, profile="integration")
+                specs = check_mod.plan_checks(mixed, profile="integration", repo=real_repo)
                 by_id = {s.check_id: s for s in specs}
                 self.assertIn("integration-suite", by_id)
                 self.assertEqual(by_id["integration-suite"].prerequisite, "docker_infra")
 
-        # Real execution with standalone scanner test in integration profile passes without Docker.
-        self._write(
-            scanner_impl_rel,
-            "def ok():\n    return True\n",
-        )
-        self._write(
-            scanner_test_rel,
-            "import unittest\n\nclass StandaloneTest(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n",
-        )
+        # Real execution with reviewed standalone scanner + test in integration profile passes without Docker.
+        self._write(scanner_impl_rel, (real_repo / scanner_impl_rel).read_text(encoding="utf-8"))
+        self._write(scanner_test_rel, (real_repo / scanner_test_rel).read_text(encoding="utf-8"))
         ev_dir = self.root / "ev_scanner_only"
         res = check_mod.run_checks(
             self.repo,
@@ -415,10 +425,10 @@ class CheckMatrixAndExecutionTests(unittest.TestCase):
         executed_ids = {r["check_id"] for r in res["results"]}
         self.assertEqual(executed_ids, {"verify-structure", "scanner-integration-test"})
 
-        # Modifying test_verify_no_secrets.py to introduce infra/MQTT dependency fails closed to integration-suite + docker_infra.
+        # Any unreviewed edit (hash mismatch) to test_verify_no_secrets.py fails closed to integration-suite + docker_infra.
         self._write(
             scanner_test_rel,
-            "import subprocess, unittest\n\nclass TamperedTest(unittest.TestCase):\n    def test_docker(self):\n        subprocess.run(['docker', 'ps'])\n",
+            (real_repo / scanner_test_rel).read_text(encoding="utf-8") + "\n# unreviewed edit\n",
         )
         tampered_specs = check_mod.plan_checks([scanner_test_rel], profile="integration", repo=self.repo)
         self.assertIn("integration-suite", {s.check_id for s in tampered_specs})
