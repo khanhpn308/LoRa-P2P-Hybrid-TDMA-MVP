@@ -22,6 +22,9 @@ class SecretScanTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
         self.git("init", "-q")
+        self.git("config", "user.name", "Test")
+        self.git("config", "user.email", "test@example.invalid")
+        self.git("config", "commit.gpgsign", "false")
         self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                  "commit", "--allow-empty", "-qm", "baseline")
 
@@ -174,10 +177,27 @@ class SecretScanTests(unittest.TestCase):
         self.git("checkout", "-q", "-")
         self.stage("conflict.txt", "branch-b\n")
         self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "b")
-        merge = subprocess.run(["git", "merge", "branch-a"], cwd=self.root, capture_output=True)
-        self.assertNotEqual(merge.returncode, 0)
+        merge = subprocess.run(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "merge", "branch-a"],
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+        )
+        # Genuine merge conflict exits 1; setup/identity errors (e.g. 128) must fail the fixture.
+        self.assertEqual(merge.returncode, 1, merge.stdout + merge.stderr)
+        stage_lines = subprocess.run(
+            ["git", "ls-files", "--stage", "conflict.txt"],
+            cwd=self.root,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+        stages = {line.split()[2] for line in stage_lines}
+        self.assertEqual(stages, {"1", "2", "3"}, stage_lines)
+        self.assertTrue(all(line.endswith("\tconflict.txt") for line in stage_lines), stage_lines)
         output = self.scan(1)
         self.assertIn("unmerged", output)
+        self.assertIn("conflict.txt", output)
 
         # Unreadable file raises OSError in main() and exits non-zero in CLI.
         self.git("merge", "--abort")
