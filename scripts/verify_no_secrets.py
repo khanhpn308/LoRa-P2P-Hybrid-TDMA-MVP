@@ -7,8 +7,10 @@ Scope and limitations:
   private-key markers, GitHub/AWS token signatures, and literal
   POSTGRES_PASSWORD, MQTT_PASSWORD, password, api_key, or access_token values.
 - Signature/placeholder/path scan only: accepts empty/whitespace values, $,
-  REPLACE_, or < placeholder prefixes, call expressions, and colon-delimited
-  code/type annotations while rejecting unquoted credential assignments.
+  REPLACE_, or < placeholder prefixes across all files; limits unquoted code
+  expression, TypeScript type, and Python call exemptions strictly to verified
+  source-code file suffixes while preserving full detection on configuration
+  files and untrusted content.
 - Does not scan untracked/gitignored files, full Git history, or arbitrary
   high-entropy strings; not a guarantee of general secret detection.
 """
@@ -28,8 +30,11 @@ CREDENTIAL = re.compile(
     + rb")[ \t]*([:=])[ \t]*(?:\"([^\"\r\n]*)\"|'([^'\r\n]*)'|([^\"'\s#][^\s#]*))"
 )
 TOKEN = re.compile(rb"(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{20,}|AKIA[A-Z0-9]{16}")
-CODE_CALL = re.compile(rb"^[A-Za-z_][A-Za-z0-9_.]*\(")
-TS_TYPE_WORDS = frozenset((b"string", b"number", b"boolean", b"unknown", b"any", b"void", b"never"))
+_EXPR_CODE_SUFFIXES = frozenset((".go", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"))
+_TS_TYPE_SUFFIXES = frozenset((".ts", ".tsx"))
+_CODE_EXPR_RE = re.compile(rb"^[A-Za-z_][A-Za-z0-9_.]*(?:\([^()]*\))?[,;]$")
+_PY_CALL_RE = re.compile(rb"^[A-Za-z_][A-Za-z0-9_.]*\(")
+_TS_TYPE_RE = re.compile(rb"^(?:string|number|boolean|unknown|any|void|never);?$")
 
 
 def git(*args):
@@ -48,7 +53,21 @@ def forbidden_path(name):
     )
 
 
-def contains_secret(data):
+def _is_verified_code_exemption(sep, value, path):
+    if not path:
+        return False
+    suffix = PurePosixPath(path).suffix.lower()
+    if suffix == ".py":
+        return bool(_PY_CALL_RE.match(value))
+    if sep == b":" and suffix in _EXPR_CODE_SUFFIXES:
+        if _CODE_EXPR_RE.match(value):
+            return True
+        if suffix in _TS_TYPE_SUFFIXES and _TS_TYPE_RE.match(value.lower()):
+            return True
+    return False
+
+
+def contains_secret(data, path=None):
     if PRIVATE_KEY.search(data) or TOKEN.search(data):
         return True
     for match in CREDENTIAL.finditer(data):
@@ -60,12 +79,38 @@ def contains_secret(data):
                 return True
             continue
         value = match[4].strip(b" \t")
-        if not value or value.startswith((b"$", b"REPLACE_", b"<")) or CODE_CALL.match(value):
+        if not value or value.startswith((b"$", b"REPLACE_", b"<")):
             continue
-        if sep == b":" and (value.endswith((b",", b";")) or value.lower() in TS_TYPE_WORDS):
+        if _is_verified_code_exemption(sep, value, path):
             continue
         return True
     return False
+
+
+def _diff_has_secret(diff_bytes):
+    current_path = None
+    in_hunk = False
+    added = []
+    for line in diff_bytes.splitlines():
+        if line.startswith(b"diff --git "):
+            if added and contains_secret(b"\n".join(added), path=current_path):
+                return True
+            added.clear()
+            current_path = None
+            in_hunk = False
+        elif not in_hunk and line.startswith(b"+++ "):
+            target = line[4:]
+            if target.startswith(b"b/"):
+                current_path = target[2:].decode("utf-8", "surrogateescape")
+            elif target.startswith(b'"b/') and target.endswith(b'"'):
+                current_path = target[3:-1].decode("utf-8", "surrogateescape")
+            else:
+                current_path = None
+        elif line.startswith(b"@@ "):
+            in_hunk = True
+        elif in_hunk and line.startswith(b"+"):
+            added.append(line[1:])
+    return bool(added and contains_secret(b"\n".join(added), path=current_path))
 
 
 def main():
@@ -91,19 +136,17 @@ def main():
             total += len(data)
             if len(data) > MAX_BYTES or total > MAX_TOTAL:
                 raise ValueError("Worktree exceeds scan budget")
-            if contains_secret(data):
+            if contains_secret(data, path=name):
                 failures.add(f"{name}: secret signature in worktree")
         blob_size = int(git("cat-file", "-s", blob))
         total += blob_size
         if blob_size > MAX_BYTES or total > MAX_TOTAL:
             raise ValueError("Index exceeds scan budget")
-        if contains_secret(git("cat-file", "blob", blob)):
+        if contains_secret(git("cat-file", "blob", blob), path=name):
             failures.add(f"{name}: secret signature in index")
     for args in (("diff", "--no-ext-diff", "--no-textconv", "--unified=0"),
                  ("diff", "--cached", "--no-ext-diff", "--no-textconv", "--unified=0")):
-        added = b"\n".join(line[1:] for line in git(*args).splitlines()
-                           if line.startswith(b"+") and not line.startswith(b"+++"))
-        if contains_secret(added):
+        if _diff_has_secret(git(*args)):
             failures.add("Git diff: secret signature in added lines")
     for failure in sorted(failures):
         print(f"FAIL: {failure}")

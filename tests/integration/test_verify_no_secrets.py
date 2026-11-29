@@ -1,6 +1,7 @@
 """Exercise the scanner in disposable Git repositories, with synthetic markers."""
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -190,6 +191,93 @@ class SecretScanTests(unittest.TestCase):
                     scanner_mod.main()
         finally:
             os.chdir(old_cwd)
+
+    def test_config_and_untrusted_contexts_reject_code_shaped_secrets_and_diff_routing(self):
+        # Code-like expressions/types MUST still be rejected in config files and untrusted content (path=None).
+        for config_name in ("config.yaml", "settings.conf", "notes.txt"):
+            for content, secret_value in (
+                ("password: synthetic-secret,\n", "synthetic-secret"),
+                ("password: synthetic-secret;\n", "synthetic-secret"),
+                ("password: string\n", "string"),
+                ("password: string;\n", "string"),
+                ("password: re.compile(\n", "re.compile"),
+                ("POSTGRES_PASSWORD: secrets.token_hex(24)\n", "secrets.token_hex"),
+            ):
+                with self.subTest(config=config_name, content=content.strip()):
+                    self.stage(config_name, content)
+                    output = self.scan(1)
+                    self.assertIn(config_name, output)
+                    self.assertNotIn(secret_value, output)
+                    self.assertTrue(scanner_mod.contains_secret(content.encode(), path=None))
+                    self.git("rm", "-f", config_name)
+
+        # Even inside verified code files, hyphenated/symbol literals and `=` assignments are rejected.
+        for code_name, bad_line, secret_value in (
+            ("app.ts", "  password: my-secret-pw,\n", "my-secret-pw"),
+            ("app.ts", "  password: p@ss123,\n", "p@ss123"),
+            ("app.ts", "  password=synthetic_secret\n", "synthetic_secret"),
+            ("app.py", "password=synthetic_secret\n", "synthetic_secret"),
+            ("app.py", "  password: string;\n", "string"),
+        ):
+            with self.subTest(code=code_name, line=bad_line.strip()):
+                self.stage(code_name, bad_line)
+                output = self.scan(1)
+                self.assertIn(code_name, output)
+                self.assertNotIn(secret_value, output)
+                self.git("rm", "-f", code_name)
+
+        # Unstaged Git diff checks apply verified code context per destination path only.
+        self.stage("api.ts", "export interface Req {\n  username: string;\n}\n")
+        self.stage("config.yaml", "host: localhost\n")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "diff-base")
+        (self.root / "api.ts").write_text("export interface Req {\n  username: string;\n  password: string;\n}\n")
+        self.scan(0)
+        (self.root / "config.yaml").write_text("host: localhost\npassword: string;\n")
+        self.assertIn("Git diff", self.scan(1))
+
+    def test_original_baseline_vs_final_candidate_comparison(self):
+        baseline_cred = re.compile(
+            rb"(?im)^[ \t]*(?:POSTGRES_PASSWORD|MQTT_PASSWORD|password)[ \t]*[:=][ \t]*([^\s#]+)"
+        )
+        baseline_pk = re.compile(rb"(?m)^[ \t]*-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")
+
+        def baseline_contains_secret(data):
+            if baseline_pk.search(data):
+                return True
+            for m in baseline_cred.finditer(data):
+                val = m[1].strip(b"\"'")
+                if val and not val.startswith((b"$", b"REPLACE_", b"<")):
+                    return True
+            return False
+
+        # Baseline false positives resolved in final candidate:
+        for path, data in (
+            ("backend-go/internal/auth/service_test.go", b"Password: passFixture,\n"),
+            ("backend-go/internal/auth/service_test.go", b'Password: "",\n'),
+            ("clients/web-dashboard/src/app/login/page.tsx", b"  password: password.trim(),\n"),
+            ("clients/web-dashboard/src/app/users/page.tsx", b"  password: newPassword,\n"),
+            ("clients/web-dashboard/src/types/api.ts", b"  password: string;\n"),
+            ("scripts/agent_harness/verification/quality_gates.py", b"PASSWORD = re.compile(\n"),
+        ):
+            with self.subTest(resolved=path):
+                self.assertTrue(baseline_contains_secret(data))
+                self.assertFalse(scanner_mod.contains_secret(data, path=path))
+
+        # Baseline unquoted/private-key coverage preserved and token/API-key/config gaps closed:
+        ghp_token = ("ghp_" + ("A" * 24)).encode()
+        for path, data, expected_baseline in (
+            ("config.env", b"POSTGRES_PASSWORD=synthetic-secret\n", True),
+            ("config.env", b"password=synthetic-secret\n", True),
+            ("config.yaml", b"POSTGRES_PASSWORD: synthetic-secret\n", True),
+            ("config.yaml", b"password: synthetic-secret,\n", True),
+            (None, b"password: string;\n", True),
+            ("config.env", b"api_key=synthetic-api-key\n", False),
+            ("tests/integration.test.ts", b'  access_token: "synthetic-token",\n', False),
+            ("tests/integration.test.ts", b'token = "' + ghp_token + b'"\n', False),
+        ):
+            with self.subTest(preserved=data.decode().strip()):
+                self.assertEqual(baseline_contains_secret(data), expected_baseline)
+                self.assertTrue(scanner_mod.contains_secret(data, path=path))
 
 
 if __name__ == "__main__":

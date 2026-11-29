@@ -3,6 +3,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import shlex
 import sys
@@ -598,6 +599,75 @@ class GitTests(unittest.TestCase):
                     self.assertEqual(status, "NOT_VERIFIED")
                     self.assertNotIn(secret_marker, message)
                     self.assertNotIn(secret_marker, json.dumps(meta))
+
+        # Untrusted receipts and configuration files must NOT inherit code expression/type exemptions.
+        with tempfile.TemporaryDirectory() as external:
+            evidence = Path(external)
+            source, _ = gates.inventory(self.root, self.base)
+            for label, log_bytes, tool_ver in (
+                ("untrusted-comma", b"password: synthetic-secret,\n", "tool 1"),
+                ("untrusted-ts-type", b"password: string;\n", "tool 1"),
+                ("untrusted-py-call", b"POSTGRES_PASSWORD: secrets.token_hex(24)\n", "tool 1"),
+                ("untrusted-tool-ver", b"safe log line\n", "password: string"),
+            ):
+                with self.subTest(untrusted_receipt=label):
+                    (evidence / "runtime.log").write_bytes(log_bytes)
+                    entry = {
+                        **source,
+                        "command": ["trusted-host-test"],
+                        "tool_version": tool_ver,
+                        "exit_code": 0,
+                        "receipt_path": "runtime.log",
+                        "receipt_sha256": gates.digest(log_bytes),
+                        "observations": {"checks_complete": True},
+                    }
+                    status, _, _ = gates.receipt_check("TOOLING-CHECK", entry, evidence, source)
+                    self.assertEqual(status, "NOT_VERIFIED")
+
+        for config_path, bad_line in (
+            ("deploy/config.yaml", "password: synthetic-secret,\n"),
+            ("deploy/config.yaml", "password: string;\n"),
+            ("deploy/config.yaml", "password: re.compile(\n"),
+            ("deploy/config.yaml", "POSTGRES_PASSWORD: secrets.token_hex(24)\n"),
+            ("clients/web-dashboard/src/app/login/page.tsx", "  password: my-secret-pw,\n"),
+        ):
+            with self.subTest(config=config_path, line=bad_line.strip()):
+                self.write(config_path, bad_line)
+                self.assertEqual(self.rule("SECRET-SCAN")["status"], "FAIL")
+                (self.root / config_path).unlink()
+
+    def test_original_baseline_vs_final_candidate_secret_line(self):
+        baseline_pw = re.compile(
+            rb'''(?im)^[ \t]*(?:(?:POSTGRES_PASSWORD|MQTT_PASSWORD)[ \t]*=[ \t]*([^\s#]+)|["']?(?:POSTGRES_PASSWORD|MQTT_PASSWORD|password|api_key|access_token)["']?[ \t]*[:=][ \t]*["']([^"'\r\n]+)["'])'''
+        )
+        baseline_tok = re.compile(rb"(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{20,}|AKIA[A-Z0-9]{16}")
+
+        def baseline_hit(data):
+            if baseline_tok.search(data):
+                return True
+            for m in baseline_pw.finditer(data):
+                val = (m[1] or m[2]).strip(b'''"' ''')
+                if val and not val.startswith((b"$", b"REPLACE_", b"<")):
+                    return True
+            return False
+
+        # Mock fixture placeholder accepted in final candidate, rejected at baseline:
+        mock_line = b'          access_token: "REPLACE_WITH_TEST_ACCESS_TOKEN",\n'
+        old_mock = b'          access_token: "jwt-token-admin01-session",\n'
+        self.assertTrue(baseline_hit(old_mock))
+        self.assertIsNone(gates.secret_line(mock_line, path="clients/web-dashboard/tests/integration.test.ts"))
+
+        # Unquoted assignments missed by original baseline quality_gates now caught in config and receipts:
+        for path, data, expected_baseline in (
+            ("config.env", b"password=synthetic-unquoted\n", False),
+            ("deploy/compose.yaml", b"POSTGRES_PASSWORD: synthetic-yaml-pw\n", False),
+            ("deploy/compose.yaml", b"password: synthetic-secret,\n", False),
+            (None, b"password: string;\n", False),
+            ("tests/integration.test.ts", b'  password: "it\'s-a-synthetic-secret",\n', True),
+        ):
+            with self.subTest(data=data.decode().strip()):
+                self.assertEqual(baseline_hit(data), expected_baseline)
+                self.assertIsNotNone(gates.secret_line(data, path=path))
 
     def test_duplicate_manifest_keys_rejected(self):
         self.write("manifest.json", '{"checks": {}, "checks": {}}')
