@@ -173,7 +173,29 @@ def secret_line(data, path=None):
     return None
 
 
-def route(paths):
+# Exact path -> reviewed SHA-256 of standalone tooling/security tests under tests/integration/.
+# Wildcard directory exemptions, keyword exemptions, missing repository context, unreadable
+# files, and hash mismatches all fail closed to full infra+mqtt routing.
+STANDALONE_TOOLING_INTEGRATION_TESTS = {
+    "tests/integration/test_verify_no_secrets.py": "baeff27e2a0a89b7b05265bdbe5d87f09954cbb235dce904c75b5bfd7d2ffd2c",
+}
+
+
+def is_standalone_tooling_integration_test(name, repo=None):
+    """Return True iff exact-path standalone tooling test matches its reviewed content hash."""
+    if not isinstance(name, str) or repo is None:
+        return False
+    expected_sha = STANDALONE_TOOLING_INTEGRATION_TESTS.get(name)
+    if not expected_sha:
+        return False
+    try:
+        data = safe_read(Path(repo), name)
+    except (OSError, ValueError):
+        return False
+    return digest(data) == expected_sha
+
+
+def route(paths, repo=None):
     risks = {"all"}
     for name in paths:
         low = name.lower()
@@ -188,6 +210,11 @@ def route(paths):
         if low.startswith("tests/agent_harness/"):
             risks.update(("tooling", "security"))
             continue
+        if is_standalone_tooling_integration_test(name, repo=repo):
+            risks.update(("tooling", "security"))
+            continue
+        if low in STANDALONE_TOOLING_INTEGRATION_TESTS:
+            risks.update(("tooling", "security"))
         if low.startswith(("scripts/", ".github/workflows/")):
             risks.add("tooling")
         if low.startswith("firmware/"):
@@ -573,7 +600,7 @@ def evaluate(repo, base, manifest=None, evidence_root=None):
     if Path(git(repo, "rev-parse", "--show-toplevel").decode().strip()) != repo:
         raise ValueError("Select the repository root")
     source, secrets = inventory(repo, base)
-    risks = route(source["changed_paths"])
+    risks = route(source["changed_paths"], repo=repo)
     entries = {}
     standards_payload = None
     manifest_hash = None

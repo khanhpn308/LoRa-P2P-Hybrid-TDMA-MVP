@@ -96,6 +96,26 @@ executable policy. Other paths use these rules:
 
 Synthetic `tests/agent_harness/` fixtures select tooling/security checks, even
 when fixture names contain ACL or TLS. They do not select live infrastructure.
+The exact standalone scanner integration test path
+`tests/integration/test_verify_no_secrets.py` is also explicitly classified as
+`tooling` + `security` (without `infra` or `mqtt`, and without a `docker_infra`
+prerequisite in `check.py`, which runs `python3 -m unittest discover -s
+tests/integration -p test_verify_no_secrets.py -v` for `SECURITY-CHECK` in
+`software`/`integration` profiles when the scanner or this test changes). Both
+`quality_gates.route()` and `check.py` share `STANDALONE_TOOLING_INTEGRATION_TESTS`
+and `is_standalone_tooling_integration_test()`, mapping the exact path to its
+reviewed SHA-256 digest with no wildcard `tests/integration/` bypass or
+filename-keyword exemption. Missing repository context (`repo=None`), missing/symlinked/unreadable
+files, or any content hash mismatch fail closed to full `infra` + `mqtt` +
+`integration-suite`.
+Limitations: pinning the reviewed test SHA-256 requires updating the digest in
+`STANDALONE_TOOLING_INTEGRATION_TESTS` under human security review whenever
+`tests/integration/test_verify_no_secrets.py` is intentionally modified, and
+hash verification of the test file does not replace `TOOLING-CHECK` +
+`SECURITY-CHECK` + human security review when `scripts/verify_no_secrets.py`
+changes. All other `tests/integration/` paths (including `test_infra_security.py`,
+`test_local_infra.py`, PostgreSQL/MQTT suites, and any unclassified or unknown
+paths) retain conservative `infra` + `mqtt` + `integration-suite` routing.
 Infrastructure routing is deliberately conservative. For example, a deployment
 Dockerfile change selects all infrastructure security rules. A reviewer can
 narrow tests within the Host receipt with an explicit coverage justification,
