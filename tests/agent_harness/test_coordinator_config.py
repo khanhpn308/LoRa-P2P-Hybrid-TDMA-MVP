@@ -74,9 +74,10 @@ class HarnessCoordinatorConfigTests(unittest.TestCase):
 
     def test_all_project_agents_use_unique_canonical_tools(self):
         paths = sorted(self.agent_dir.glob("*.md")) + sorted(self.agent_dir.glob("*/agent.md"))
-        self.assertIn(self.coordinator_path, paths)
-        self.assertIn(self.agent_dir / "c-structural-refactor.md", paths)
-        self.assertIn(self.agent_dir / "gocars-refactor" / "agent.md", paths)
+        self.assertEqual(
+            [p.name for p in paths],
+            ["auditor.md", "harness-coordinator.md", "worker.md"],
+        )
         names = set()
         for path in paths:
             with self.subTest(path=str(path.relative_to(self.repo_root))):
@@ -89,18 +90,11 @@ class HarnessCoordinatorConfigTests(unittest.TestCase):
                 names.add(name)
 
     def test_all_workflow_agents_preserve_required_capabilities(self):
-        agents = {
-            "harness-coordinator": self.agent_dir / "harness-coordinator.md",
-            "c-structural-refactor": self.agent_dir / "c-structural-refactor.md",
-            "gocars-refactor": self.agent_dir / "gocars-refactor" / "agent.md",
-        }
-        for name, path in agents.items():
-            with self.subTest(agent=name):
-                data = load_agent_frontmatter(path.read_text(encoding="utf-8"))
-                self.assertEqual(data.get("name"), name)
-                self.assertIs(data.get("mainAgent"), True)
-                self.assertIs(data.get("subagent"), False)
-                self.assertTrue(REQUIRED_WORKFLOW_TOOLS <= validate_tool_allowlist(data))
+        data = load_agent_frontmatter(self.coordinator_path.read_text(encoding="utf-8"))
+        self.assertEqual(data.get("name"), "harness-coordinator")
+        self.assertIs(data.get("mainAgent"), True)
+        self.assertIs(data.get("subagent"), False)
+        self.assertTrue(REQUIRED_WORKFLOW_TOOLS <= validate_tool_allowlist(data))
 
     def test_rejects_legacy_aliases_including_reported_collision(self):
         for tools in (["read_file", "view_file"], ["read_file"],
@@ -154,11 +148,15 @@ class HarnessCoordinatorConfigTests(unittest.TestCase):
         commands = [step.get("run", "") for step in workflow["jobs"]["harness-unit"]["steps"]]
         self.assertTrue(any("unittest discover -s tests/agent_harness" in cmd for cmd in commands))
 
-    def test_ccars_graph_first_policy_preserved(self):
-        content = (self.agent_dir / "c-structural-refactor.md").read_text(encoding="utf-8")
-        for marker in ("CodeGraph is REQUIRED", "BLOCKED_CODEGRAPH", "PLAN_ONLY",
-                       "codegraph_explore", "No bulk-read fallback"):
-            self.assertIn(marker, content)
+    def test_consolidated_structural_refactor_graph_first_policy_preserved(self):
+        coord = self.coordinator_path.read_text(encoding="utf-8")
+        fast_lane = (self.repo_root / "docs" / "harness" / "harness-fast-lane.md").read_text(encoding="utf-8")
+        for content in (coord, fast_lane):
+            for marker in ("CodeGraph", "BLOCKED_CODEGRAPH", "PLAN_ONLY", "AUDIT_ONLY",
+                           "codegraph_explore", "CPL-001..008", "GPL-001..008"):
+                self.assertIn(marker, content)
+        self.assertIn("no bulk source scan fallback", coord.lower().replace("bulk-scan", "bulk source scan"))
+        self.assertIn("no recursive bulk-read fallback", fast_lane.lower())
 
     def test_active_instruction_and_routing_links_exist(self):
         import re
@@ -169,19 +167,17 @@ class HarnessCoordinatorConfigTests(unittest.TestCase):
             ".agents/agents/harness-coordinator.md",
             ".agents/agents/worker.md",
             ".agents/agents/auditor.md",
-            ".agents/agents/c-structural-refactor.md",
-            ".agents/agents/gocars-refactor/agent.md",
             "docs/adr/README.md",
             "docs/hardware/sx1276/README.md",
             "docs/standards/coding-standards.md",
             "docs/standards/firmware/C_CODING_STANDARD_V2.md",
-            "docs/standards/firmware/c-clean-code-refactoring-standard.md",
             "docs/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md",
-            "docs/standards/backend-go/GOCARS.md",
             "docs/harness/README.md",
             "docs/harness/ADVANCED_PACK.md",
             "docs/harness/standards-migration.md",
             "docs/harness/harness-fast-lane.md",
+            "docs/harness/harness-quality-gates.md",
+            "docs/QUALITY_SCORE.md",
             "docs/harness/archive/agy-native-coordinator-sop.md",
             "docs/harness/AI_TASK_START_PROTOCOL.md",
         )
@@ -227,13 +223,11 @@ class HarnessCoordinatorConfigTests(unittest.TestCase):
         self.assertIn("advanced-pack-freshness", qg)
         self.assertIn("QUALITY_SCORE.md", pr)
 
-    def test_unified_placement_routing_and_thin_refactor_workflows(self):
+    def test_unified_placement_routing_and_consolidated_refactor_workflows(self):
         agents_md = (self.repo_root / "AGENTS.md").read_text(encoding="utf-8")
         coord = self.coordinator_path.read_text(encoding="utf-8")
         worker = (self.agent_dir / "worker.md").read_text(encoding="utf-8")
         auditor = (self.agent_dir / "auditor.md").read_text(encoding="utf-8")
-        ccars_agent = (self.agent_dir / "c-structural-refactor.md").read_text(encoding="utf-8")
-        gocars_agent = (self.agent_dir / "gocars-refactor" / "agent.md").read_text(encoding="utf-8")
 
         self.assertIn("CPL-001..008", agents_md)
         self.assertIn("GPL-001..008", agents_md)
@@ -244,8 +238,10 @@ class HarnessCoordinatorConfigTests(unittest.TestCase):
         self.assertIn("GPL-007", worker)
         self.assertIn("CPL-*", auditor)
         self.assertIn("GPL-*", auditor)
-        self.assertIn("C_CODING_STANDARD_V2.md", ccars_agent)
-        self.assertIn("GO_BACKEND_ENGINEERING_STANDARD_V2.md", gocars_agent)
+        self.assertIn("C_CODING_STANDARD_V2.md", coord)
+        self.assertIn("GO_BACKEND_ENGINEERING_STANDARD_V2.md", coord)
+        self.assertFalse((self.agent_dir / "c-structural-refactor.md").exists())
+        self.assertFalse((self.agent_dir / "gocars-refactor").exists())
 
 
 if __name__ == "__main__":

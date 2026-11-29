@@ -19,12 +19,27 @@ if str(HARNESS_DIR) not in sys.path:
 class LayoutConsolidationParityTests(unittest.TestCase):
     def test_canonical_packages_and_role_files_exist_without_legacy_agent_harness(self):
         self.assertFalse((REPO_ROOT / ".agent-harness").exists())
+        for obsolete in (
+            ".agents/agents/c-structural-refactor.md",
+            ".agents/agents/gocars-refactor",
+            "docs/standards/firmware/c-clean-code-refactoring-standard.md",
+            "docs/standards/backend-go/GOCARS.md",
+            "docs/harness/ccars-graph-first-adoption.md",
+            "docs/harness/gocars-agy-workflow.md",
+        ):
+            self.assertFalse((REPO_ROOT / obsolete).exists(), f"Obsolete file still exists: {obsolete}")
+        self.assertEqual(
+            sorted(p.name for p in (REPO_ROOT / "docs/standards/firmware").glob("*.md")),
+            ["C_CODING_STANDARD_V2.md"],
+        )
+        self.assertEqual(
+            sorted(p.name for p in (REPO_ROOT / "docs/standards/backend-go").glob("*.md")),
+            ["GO_BACKEND_ENGINEERING_STANDARD_V2.md"],
+        )
         for rel in (
             ".agents/agents/harness-coordinator.md",
             ".agents/agents/worker.md",
             ".agents/agents/auditor.md",
-            ".agents/agents/c-structural-refactor.md",
-            ".agents/agents/gocars-refactor/agent.md",
             ".agents/skills/README.md",
             "docs/harness/README.md",
             "docs/harness/standards-migration.md",
@@ -33,9 +48,7 @@ class LayoutConsolidationParityTests(unittest.TestCase):
             "docs/harness/harness-quality-gates.md",
             "docs/standards/coding-standards.md",
             "docs/standards/firmware/C_CODING_STANDARD_V2.md",
-            "docs/standards/firmware/c-clean-code-refactoring-standard.md",
             "docs/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md",
-            "docs/standards/backend-go/GOCARS.md",
         ):
             path = REPO_ROOT / rel
             self.assertTrue(path.is_file(), f"Missing canonical file: {rel}")
@@ -52,11 +65,11 @@ class LayoutConsolidationParityTests(unittest.TestCase):
         go_std = (REPO_ROOT / "docs/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md").read_bytes()
         self.assertEqual(
             hashlib.sha256(c_std).hexdigest(),
-            "0f4efda1a06901b2928f5c94b6b797f89d90c1437b02f0391abf7777d7be2c75",
+            "732e65e646483b56cb8f1a2bf8693354bc915ea1f2d905b52b53dcd539668f90",
         )
         self.assertEqual(
             hashlib.sha256(go_std).hexdigest(),
-            "3c79b428afbce56fb811e70df002bffb01ac34780894ebfcf435e16678a90a61",
+            "506b78c4f16f885687e5af32ad642955e2362971859a731f01df6b68ecb4d222",
         )
         self.assertEqual(len(standards_policy.parse_standard(c_std, "C")), 112)
         self.assertEqual(len(standards_policy.parse_standard(go_std, "GO")), 156)

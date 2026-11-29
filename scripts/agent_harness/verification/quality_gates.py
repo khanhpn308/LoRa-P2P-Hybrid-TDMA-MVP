@@ -31,6 +31,7 @@ POLICY_FILES = {
     "docs/harness/harness-onboarding.md",
     "docs/harness/harness-mcp-onboarding.md",
     "docs/harness/provider-decision.md",
+    "docs/harness/standards-migration.md",
     "docs/harness/ai_task_start_protocol.md",
     "docs/harness/ccars-graph-first-adoption.md",
     "docs/harness/gocars-agy-workflow.md",

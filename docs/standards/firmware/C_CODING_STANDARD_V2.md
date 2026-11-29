@@ -15,7 +15,7 @@
 
 Rule fields: `ID | scope | directive | verification | failure action`. Source mapping: §15. `STATIC(CG)` uses available CodeGraph for caller/owner inspection; unavailable tooling is `NOT_RUN`, never runtime proof.
 
-Canonical C standard unifying engineering rules with correct-by-construction placement (`CPL-001..008`). Dedicated behavior-preserving refactoring procedures (`REF-006..011`, `CG-01..08`) remain in [CCARS v1.4](c-clean-code-refactoring-standard.md); ID disposition and conflicts are indexed in [standards-migration.md](../../harness/standards-migration.md).
+Canonical active C standard unifying engineering rules, correct-by-construction placement (`CPL-001..008`), and behavior-preserving structural refactoring obligations (`§0.1`). Historical Rule ID dispositions, conflicts, and immutable source baseline references are indexed in [standards-migration.md](../../harness/standards-migration.md).
 
 ## 0. CPL — C placement, ownership and dependency boundaries (before editing)
 | Rule ID | Scope | Directive | Verify | If violated |
@@ -29,7 +29,12 @@ Canonical C standard unifying engineering rules with correct-by-construction pla
 | CPL-007 | `firmware/**` | MUST record a compact pre-edit placement decision before coding (existing/new owner, target path/file, symbol visibility/state owner, dependency direction, test location, approved Issue scope) after searching existing owners | STATIC/HUMAN | STOP |
 | CPL-008 | `firmware/**` | MUST place unit/component tests with the owning component per approved Issue scope, preserve existing API/ABI/contracts and execution/ISR/IRAM/lifetime constraints, and stop on out-of-scope destinations | STATIC/UNIT | STOP |
 
-**Pre-edit placement summary:** Before ordinary firmware edits, search existing owners first and state: `owner` (existing vs new), `target_path` (`main/`, `firmware/<app>/components/<owner>/`, or `firmware/components/<owner>/`), `visibility_and_state`, `dependencies` (3-tier direction + `REQUIRES`/`PRIV_REQUIRES`), `test_location`, and `approved_scope`. Examples elsewhere (e.g., `node_ui`, `gateway_wal`) are illustrative unless verified in the live tree.
+**Pre-edit placement summary:** Before ordinary firmware edits, search existing owners first and state: `owner` (existing vs new), `target_path` (`main/`, `firmware/<app>/components/<owner>/`, or `firmware/components/<owner>/`), `visibility_and_state`, `dependencies` (3-tier direction + `REQUIRES`/`PRIV_REQUIRES`), `test_location`, and `approved_scope`. Illustrative names (e.g., `node_ui`, `gateway_wal`, `node_cad_backoff`) are examples unless verified in the live tree.
+
+### 0.1 Structural Refactoring Obligations (behavior-preserving cleanup)
+- **Modes & authorization:** `AUDIT_ONLY` / `PLAN_ONLY` (default for bare `"Refactor lại codebase này."` without an OPEN Issue: read-only inventory/mapping, no tracked writes or branches), `REFACTOR` (requires OPEN Issue, allowed paths, isolated branch/worktree, G0 + Host rule selection), and `VERIFY` (read-only regression + Auditor).
+- **Behavior preservation & scope isolation:** Treat accepted code as the baseline; do not re-certify unchanged code or mix feature/bug-fix/security changes into cleanup diffs. Separate formatting, mechanical moves, and structural changes; preserve algorithms, call ordering, execution context (ISR/IRAM/timer/task), resource lifetime, persistent/RTC state, and contracts. Record incidental defects separately without opportunistic fixes. Classify moves by risk (`R0` cosmetic, `R1` mechanical relocation, `R2` boundary/state ownership, `R3` radio/ISR/timer/security/protocol/persistence — `R3` excluded from routine cleanup without separate authorization).
+- **CodeGraph & review heuristics:** Structural refactoring MUST follow the mandatory CodeGraph discovery, impact, refresh, and fail-closed (`BLOCKED_CODEGRAPH`/`DEFER`) procedure in [`harness-fast-lane.md`](../../harness/harness-fast-lane.md) and [`harness-coordinator.md`](../../../.agents/agents/harness-coordinator.md); routine new feature tasks retain scoped discovery (`codegraph_explore` optional). Review triggers (`main/` extra files, `main.c` >1 fn or >50 SLOC, fn >50 SLOC, CC >10, nesting >4, new exported symbols, new cycles) are non-blocking heuristics, never mechanical split mandates. Legacy `REF-*` / `CG-*` IDs are non-Host-catalog historical/workflow identifiers only.
 
 ## 1. GOV — agent safety, scope, authority (all firmware work)
 | Rule ID | Scope | Directive | Verify | If violated |

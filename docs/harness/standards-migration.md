@@ -1,33 +1,37 @@
 # Standards Unification & Placement Migration Crosswalk (Issue #453)
 
-> **Status:** Active design & disposition ledger for Issue `#453` (post-`#452` layout at `214d85f`).
-> **Canonical Standards:** [`docs/standards/firmware/C_CODING_STANDARD_V2.md`](../standards/firmware/C_CODING_STANDARD_V2.md) (`112` rules: `CPL-001..008` + `104` existing V2 rules) and [`docs/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md`](../standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md) (`156` rules: `GPL-001..008` + `148` existing V2 rules).
-> **Thin Refactor Workflows Retained:** [`c-clean-code-refactoring-standard.md`](../standards/firmware/c-clean-code-refactoring-standard.md) (CCARS v1.4) + [`c-structural-refactor`](../../.agents/agents/c-structural-refactor.md); [`GOCARS.md`](../standards/backend-go/GOCARS.md) (GOCARS v2.0) + [`gocars-refactor`](../../.agents/agents/gocars-refactor/agent.md).
+> **Status:** Active disposition & migration ledger for Issue `#453` (post-`#452` layout at `214d85f0ab2d3eeae9c1e6d827f99c8e0993cbb3`).
+> **Sole Active Canonical Standards:** [`docs/standards/firmware/C_CODING_STANDARD_V2.md`](../standards/firmware/C_CODING_STANDARD_V2.md) (`112` rules: `CPL-001..008` + `104` existing V2 rules + `§0.1` structural refactoring obligations) and [`docs/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md`](../standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md) (`156` rules: `GPL-001..008` + `148` existing V2 rules + `§0.1` structural refactoring obligations).
+> **Consolidated Structural Workflow:** [`harness-coordinator.md`](../../.agents/agents/harness-coordinator.md) and [`harness-fast-lane.md`](harness-fast-lane.md).
 
 ---
 
-## 1. Purpose & Separation of Concerns
+## 1. Purpose, Removed Redundant Files & Immutable Provenance
 
-Issue `#453` unifies correct-by-construction file, function, type, and state placement into the two canonical V2 standards so ordinary new feature and bug-fix tasks decide placement **before** coding rather than deferring to subsequent structural cleanup:
+Issue `#453` eliminates duplicate coding/structural standards, redundant refactoring agents, and superseded CCARS/GOCARS runbooks so there is **exactly one canonical active standard per language** and **one unified Coordinator/SOP workflow**:
 
-- **Ordinary implementation (`Chạy Issue #N`):** Host selector (`scripts/agent_harness/verification/standards_policy.py`) automatically includes `CPL-001..008` for C (`firmware/`) or `GPL-001..008` for Go (`backend-go/`) alongside scoped technical rules—even for previously unrecognized generic component/package paths. Requires a compact pre-edit placement decision (`CPL-007` / `GPL-007`), recomputes on final diff, and is reviewed by `Fresh-Independent-Auditor`. CodeGraph remains **optional** (`AGENTS.md §5`).
-- **Behavior-preserving structural refactoring (`Chạy CCARS Refactor Issue #N` / `Refactor backend #N`):** Retained in `c-structural-refactor` and `gocars-refactor`, referencing the unified standards for placement (`CPL-*` / `GPL-*`) while keeping refactor-only preservation, risk tiers, and **mandatory** CodeGraph preflight/impact/refresh (`REF-011`, `CG-*`) strictly scoped to structural cleanup.
-- **No silent deletions or two competing standards:** All existing active C V2 (`104`) and Go V2 (`148`) Rule IDs remain intact. Non-normative relocation pointers in `docs/development/` remain zero-rule stubs per `#452`.
+- **Ordinary implementation (`Chạy Issue #N`):** Host selector (`scripts/agent_harness/verification/standards_policy.py`) automatically includes `CPL-001..008` for C (`firmware/`) or `GPL-001..008` for Go (`backend-go/`) alongside scoped technical rules—including previously unrecognized generic component/package paths. Requires a compact pre-edit placement decision (`CPL-007` / `GPL-007`), recomputes on final diff, and is reviewed by `Fresh-Independent-Auditor`. CodeGraph remains **optional** (`AGENTS.md §5`).
+- **Behavior-preserving structural refactoring (`Refactor lại codebase này.` / `Chạy CCARS Refactor Issue #N` / `Refactor backend #N`):** Handled directly by `harness-coordinator` under `C_CODING_STANDARD_V2.md §0.1`, `GO_BACKEND_ENGINEERING_STANDARD_V2.md §0.1`, and `harness-fast-lane.md`, preserving mandatory CodeGraph discovery, impact analysis, and post-patch refresh (`BLOCKED_CODEGRAPH`/`DEFER`) without imposing full-codebase graph audits on routine new features.
+- **No archival copies; Git history preserves source:** All existing active C V2 (`104`) and Go V2 (`148`) Rule IDs remain intact byte-for-byte. Non-normative zero-rule relocation pointers in `docs/development/{firmware/C_CODING_STANDARD_V2.md,backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md,coding-standards.md}` remain solely for outside-scope historical links (`docs/adr/README.md`, `docs/requirements/requirements.md`) per `#452`.
 
-### Post-`#452` Relocated Paths Verified at `214d85f`
-- `docs/development/firmware/C_CODING_STANDARD_V2.md` -> canonical `docs/standards/firmware/C_CODING_STANDARD_V2.md` (stub retained)
-- `docs/development/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md` -> canonical `docs/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md` (stub retained)
-- `docs/development/coding-standards.md` -> canonical `docs/standards/coding-standards.md` (stub retained)
-- `docs/development/ccars-graph-first-adoption.md` -> canonical `docs/harness/ccars-graph-first-adoption.md`
-- `docs/development/backend-go/gocars-agy-workflow.md` -> canonical `docs/harness/gocars-agy-workflow.md`
+### Removed Redundant Files & Immutable Git Source Revisions
+
+| Removed Path (deleted in `#453`) | Role Before Removal | Immutable Recovery Reference |
+|---|---|---|
+| `docs/standards/firmware/c-clean-code-refactoring-standard.md` | Standalone CCARS v1.4 standard (`REF-001..011`, `CG-01..08`) | `214d85f0ab2d3eeae9c1e6d827f99c8e0993cbb3` (upstream CCARS baseline `18d9eedd2b2cdc5a0b8ad2f886e491c587126a3b`) |
+| `docs/standards/backend-go/GOCARS.md` | Standalone GOCARS v2.0 standard (`52` active + `34` retired IDs) | `214d85f0ab2d3eeae9c1e6d827f99c8e0993cbb3` (upstream Go V1 baseline `da566695a92bd54ee9226141c2340cfe6e67b399`) |
+| `.agents/agents/c-structural-refactor.md` | Redundant C refactor coordinator agent | `214d85f0ab2d3eeae9c1e6d827f99c8e0993cbb3` |
+| `.agents/agents/gocars-refactor/agent.md` | Redundant Go refactor coordinator agent (`CG-001..010`) | `214d85f0ab2d3eeae9c1e6d827f99c8e0993cbb3` |
+| `docs/harness/ccars-graph-first-adoption.md` | Superseded CCARS adoption runbook | `214d85f0ab2d3eeae9c1e6d827f99c8e0993cbb3` |
+| `docs/harness/gocars-agy-workflow.md` | Superseded GOCARS AGY workflow runbook | `214d85f0ab2d3eeae9c1e6d827f99c8e0993cbb3` |
 
 ---
 
 ## 2. ID-Level Disposition & Crosswalk
 
-Disposition categories: `MERGED` (unified into canonical `CPL-*`/`GPL-*` Host rules), `RETAINED` (`WORKFLOW_ONLY` for dedicated refactoring), `DUPLICATE` (already covered by existing V2 rule), `RETIRED_RESERVED` (never reused/rejected by Host), `CONFLICT` (historical TDMA wording superseded by ADR-0004).
+Disposition categories: `MERGED` (unified into canonical `CPL-*`/`GPL-*` Host rules), `RETAINED` (`WORKFLOW_ONLY` migrated into canonical `§0.1` + Coordinator/SOPs), `DUPLICATE` (covered by existing V2 rule), `RETIRED_RESERVED` (never reused/rejected by Host), `CONFLICT` (historical TDMA wording superseded by ADR-0004).
 
-### 2.1 C / ESP-IDF Directives (CCARS v1.4 + `c-structural-refactor` + C V2)
+### 2.1 C / ESP-IDF Directives (Retired CCARS v1.4 + `c-structural-refactor` -> Unified C V2 & Coordinator)
 
 | Source ID(s) | Disposition | Canonical / Target Home | Notes & Safety / Scope Boundary |
 |---|---|---|---|
@@ -36,12 +40,12 @@ Disposition categories: `MERGED` (unified into canonical `CPL-*`/`GPL-*` Host ru
 | `REF-003` | `MERGED` | `CPL-004` | Single clear owner for function, type, mutable state, and radio/SPI/IRQ/RTOS context under ADR-0004. |
 | `REF-004` | `MERGED` | `CPL-005` | Public headers in `include/`, private implementation in `src/` or component root with `static` helpers; reinforces `C-003/004/015`, `ARCH-007`. |
 | `REF-005` | `MERGED` | `CPL-006` (+ `DEP-FW-001..003`) | Acyclic 3-tier dependency direction (no shared->app, cross-app, or component->`main/`); accurate `REQUIRES`/`PRIV_REQUIRES` (`C-006`). |
-| `REF-007` | `MERGED` / `WORKFLOW_ONLY` | `CPL-003` + CCARS §5 | Arbitrary LOC splits forbidden in `CPL-003`; CCARS §5 complexity triggers stay refactor review heuristics only. |
-| `REF-006`, `REF-008`, `REF-009`, `REF-010` | `RETAINED` (`WORKFLOW_ONLY`) | CCARS v1.4 | Refactor-only behavior preservation, incremental move separation, before/after delta reporting, no baseline re-certification. Ordinary work uses `CPL-007/008`, `ARCH-004`, `GOV-007`, `C-019`. |
-| `REF-011`, `CG-01..CG-08` | `RETAINED` (`WORKFLOW_ONLY`) | CCARS §3.1 + `c-structural-refactor` | Mandatory CodeGraph preflight/impact/refresh (`BLOCKED_CODEGRAPH` on unavailable graph) applies **only** to structural refactoring; NOT imposed on routine new features and NOT registered in Host C/Go selector. |
+| `REF-007` | `MERGED` / `WORKFLOW_ONLY` | `CPL-003` + C V2 `§0.1` | Arbitrary LOC splits forbidden in `CPL-003`; complexity triggers stay non-blocking review heuristics in C V2 `§0.1`. |
+| `REF-006`, `REF-008`, `REF-009`, `REF-010` | `RETAINED` (`WORKFLOW_ONLY`) | C V2 `§0.1` + `harness-coordinator.md` | Refactor behavior preservation, incremental move separation, before/after delta reporting, no baseline re-certification. Ordinary work uses `CPL-007/008`, `ARCH-004`, `GOV-007`, `C-019`. |
+| `REF-011`, `CG-01..CG-08` | `RETAINED` (`WORKFLOW_ONLY`) | C V2 `§0.1` + `harness-coordinator.md` + `harness-fast-lane.md` | Mandatory CodeGraph preflight/impact/refresh (`BLOCKED_CODEGRAPH` on unavailable graph, no bulk-read fallback) applies **only** to structural refactoring; NOT imposed on routine new features and NOT registered in Host C/Go selector. |
 | `ARCH-001..003`, `TDMA-001..010` | `CONFLICT` | C V2 §§6, 10 (retained IDs) | Historical Hybrid TDMA / `tdma_common` wording conflicts with ADR-0004 Pure CAD/CSMA-CA + Gateway Continuous RX 24/7 (Owner `#273`). IDs and non-TDMA safety constraints preserved; do not revive TDMA. |
 
-### 2.2 Go Backend Directives (GOCARS v2.0 + `gocars-refactor` + Go V2)
+### 2.2 Go Backend Directives (Retired GOCARS v2.0 + `gocars-refactor` -> Unified Go V2 & Coordinator)
 
 | Source ID(s) | Disposition | Canonical / Target Home | Notes & Safety / Scope Boundary |
 |---|---|---|---|
@@ -53,9 +57,9 @@ Disposition categories: `MERGED` (unified into canonical `CPL-*`/`GPL-*` Host ru
 | `GO-ARCH-009` | `DUPLICATE` / `MERGED` | `GPL-005` + `GGS-003` + `GB-008` | Prohibits `utils`/`common`/`helpers`/`manager` dumping-ground packages. |
 | `GO-ARCH-005`, `GO-ARCH-012`, `GO-SRC-003`, `GO-API-006`, `GO-API-012` | `MERGED` | `GPL-006` | Private helpers/types/state next to single owner behind narrow public APIs (consumer-owned interface only when justified); reinforces `GGS-009`, `GB-006`. |
 | `GO-SRC-002` | `DUPLICATE` | `GGS-001` / `GO-001` | `gofmt` on touched files. |
-| `GO-AGT-001..011`, `CG-001..010` | `RETAINED` (`WORKFLOW_ONLY`) | GOCARS §1 + `gocars-refactor` | `AUDIT_ONLY`/`PLAN_ONLY`/`REFACTOR`/`VERIFY`, R0–R3 risk tiers, mandatory CodeGraph for cleanup; NOT imposed on routine new features and NOT registered in Host C/Go selector. |
-| `GO-ARCH-007`, `GO-ARCH-008`, `GO-SRC-004..010`, `GO-API-001/002/005/007` | `RETAINED` (`WORKFLOW_ONLY`) | GOCARS §§2–3 | Refactor equivalence, dead-code caller proof, build-tag preservation; ordinary pre-edit placement decision & no-arbitrary-LOC guard captured in `GPL-007`, `GPL-008`. |
-| `34` retired GOCARS v1.1 IDs (`GO-API-003/004/008..011`, `GO-SAFE-001..010`, `GO-BE-001/007`, `GO-HTTP-002/004..006`, `GO-DB-002..006`, `GO-MQTT-002..005`, `GO-LORA-002/004/005`) | `RETIRED_RESERVED` | GOCARS Appendix B | Reserved; never reused and always rejected by Host selector (`standards_policy.py`). |
+| `GO-AGT-001..011`, `CG-001..010` | `RETAINED` (`WORKFLOW_ONLY`) | Go V2 `§0.1` + `harness-coordinator.md` + `harness-fast-lane.md` | `AUDIT_ONLY`/`PLAN_ONLY`/`REFACTOR`/`VERIFY`, R0–R3 risk tiers, mandatory CodeGraph for cleanup; NOT imposed on routine new features and NOT registered in Host C/Go selector. |
+| `GO-ARCH-007`, `GO-ARCH-008`, `GO-SRC-004..010`, `GO-API-001/002/005/007` | `RETAINED` (`WORKFLOW_ONLY`) | Go V2 `§0.1` | Refactor equivalence, dead-code caller proof, build-tag preservation; ordinary pre-edit placement decision & no-arbitrary-LOC guard captured in `GPL-007`, `GPL-008`. |
+| `34` retired GOCARS v1.1 IDs (`GO-API-003/004/008..011`, `GO-SAFE-001..010`, `GO-BE-001/007`, `GO-HTTP-002/004..006`, `GO-DB-002..006`, `GO-MQTT-002..005`, `GO-LORA-002/004/005`) | `RETIRED_RESERVED` | `standards_policy.py` (rejected) | Reserved; never reused and always rejected by Host selector (`standards_policy.py`). |
 | `SC-001..008` | `CONFLICT` | Go V2 §2.6 (retained IDs) | Historical TDMA scheduler planning rules conflict with ADR-0004; Backend MUST_NOT time RF slots or restore TDMA (`AGENTS.md §3`, `GPL-004`). |
 
 ---
