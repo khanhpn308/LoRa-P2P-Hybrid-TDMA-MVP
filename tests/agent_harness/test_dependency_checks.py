@@ -206,6 +206,59 @@ class DependencyBoundaryTests(unittest.TestCase):
         self.assertEqual(data["status"], "FAIL")
         self.assertEqual(data["violations"][0]["rule_id"], "DEP-CTR-002")
 
+    def test_valid_three_tier_c_and_modular_go_placements_pass(self):
+        repo = self._mk_repo()
+        # Valid 3-tier C layout with multi-file cohesive app component -> shared component
+        self._write(repo, "firmware/components/oled_ssd1306/CMakeLists.txt",
+                    'idf_component_register(SRCS "oled.c" INCLUDE_DIRS "include")\n')
+        self._write(repo, "firmware/components/oled_ssd1306/include/oled_ssd1306.h",
+                    "void oled_draw(void);\n")
+        self._write(repo, "firmware/sensor_node/components/node_ui/CMakeLists.txt",
+                    'idf_component_register(SRCS "src/node_ui.c" "src/node_ui_screens.c" INCLUDE_DIRS "include" PRIV_REQUIRES oled_ssd1306)\n')
+        self._write(repo, "firmware/sensor_node/components/node_ui/include/node_ui.h",
+                    "void node_ui_show(void);\n")
+        self._write(repo, "firmware/sensor_node/components/node_ui/src/node_ui.c",
+                    '#include "node_ui.h"\n#include "oled_ssd1306.h"\n')
+        self._write(repo, "firmware/sensor_node/components/node_ui/src/node_ui_screens.c",
+                    '#include "node_ui.h"\n')
+        self._write(repo, "firmware/sensor_node/main/CMakeLists.txt",
+                    'idf_component_register(SRCS "main.c" INCLUDE_DIRS "." REQUIRES node_ui)\n')
+        self._write(repo, "firmware/sensor_node/main/main.c",
+                    '#include "node_ui.h"\nvoid app_main(void) { node_ui_show(); }\n')
+
+        # Valid Go Modular Monolith: main -> app -> {config,api,domain,storage}
+        self._write(repo, "backend-go/go.mod", "module example.com/lora/backend-go\n\ngo 1.27.3\n")
+        self._write(repo, "backend-go/cmd/server/main.go",
+                    'package main\nimport "example.com/lora/backend-go/internal/app"\nfunc main() { app.Run() }\n')
+        self._write(repo, "backend-go/internal/domain/device.go",
+                    "package domain\ntype Device struct { ID string }\n")
+        self._write(repo, "backend-go/internal/storage/repo.go",
+                    'package storage\nimport "example.com/lora/backend-go/internal/domain"\nfunc Save(d domain.Device) {}\n')
+        self._write(repo, "backend-go/internal/api/handler.go",
+                    'package api\nimport "example.com/lora/backend-go/internal/domain"\nfunc Handle(d domain.Device) {}\n')
+        self._write(repo, "backend-go/internal/app/app.go",
+                    'package app\nimport (\n  "example.com/lora/backend-go/internal/api"\n  "example.com/lora/backend-go/internal/storage"\n)\nfunc Run() { _ = api.Handle; _ = storage.Save }\n')
+
+        report = dc.evaluate_dependencies(repo, domains=["firmware", "backend-go"])
+        self.assertEqual(report["status"], "PASS", report)
+        self.assertEqual(report["violation_count"], 0)
+
+    def test_component_to_main_and_storage_to_mqtt_rejected(self):
+        repo = self._mk_repo()
+        self._write(repo, "firmware/gateway_master/main/gateway_app.h", "void gw_init(void);\n")
+        self._write(repo, "firmware/gateway_master/components/gateway_wal/src/wal.c",
+                    '#include "gateway_app.h"\n')
+        self._write(repo, "backend-go/go.mod", "module example.com/lora/backend-go\n\ngo 1.27.3\n")
+        self._write(repo, "backend-go/internal/mqtt/client.go", "package mqtt\n")
+        self._write(repo, "backend-go/internal/storage/repo.go",
+                    'package storage\nimport "example.com/lora/backend-go/internal/mqtt"\n')
+
+        report = dc.evaluate_dependencies(repo, domains=["firmware", "backend-go"])
+        self.assertEqual(report["status"], "FAIL")
+        rule_ids = {v["rule_id"] for v in report["violations"]}
+        self.assertIn("DEP-FW-002", rule_ids)
+        self.assertIn("DEP-GO-004", rule_ids)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -109,6 +109,13 @@ receipts, không thay thế human review và không enforcement GitHub branch ru
 - `scripts/agent_harness/mcp_server.py`: chỉ cung cấp 3 read-only P1 tools (`harness_preflight`, `harness_status`, `harness_verify_candidate`) khi người dùng chủ động chạy `--install-mcp`; mặc định không cài SDK và không bật trong bootstrap.
 - `scripts/agent_harness/p1/auto_issue.py`: tiếp tục **disabled** theo boundary provider (chỉ dành cho Enterprise runner được cô lập ngoài repo).
 
+### Structural Refactoring Route (CodeGraph-First, consolidated under `harness-coordinator`)
+
+- **Canonical authorities:** [C Standard v2 §0/§0.1](../standards/firmware/C_CODING_STANDARD_V2.md) and [Go Standard v2 §0/§0.1](../standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md) (consolidated from retired standalone CCARS/GOCARS docs and agents; see [standards-migration.md](standards-migration.md)).
+- **Triggers & default mode:** `Refactor lại codebase này.` / `Refactor this codebase` / `Chạy CCARS Refactor Issue #N` / `Refactor backend #N`. Without an OPEN Issue, exact `Target Directories (allowed paths)`, and required R2/R3 approvals, run read-only `AUDIT_ONLY` → `PLAN_ONLY` only (no tracked writes, Issue creation, or branch creation).
+- **Mandatory CodeGraph gate (structural refactors only):** Ordinary feature/bug-fix tasks use scoped discovery (`codegraph_explore` optional) and `CPL-007`/`GPL-007` pre-edit placement decisions. Actual structural refactoring (`AUDIT_ONLY`/`PLAN_ONLY`/`REFACTOR`/`VERIFY`) MUST verify CodeGraph availability (`codegraph_explore` MCP or verified `codegraph` CLI), exact candidate worktree root, freshness, and C/Go coverage before exploratory source reads, query caller/callee/impact before each MOVE/SPLIT/GROUP, and refresh the candidate graph after each patch. Missing/stale/incomplete graph => `BLOCKED_CODEGRAPH` (`DEFER` for unresolved indirect edges); **no recursive bulk-read fallback** and no automatic tool/MCP installation.
+- **Behavior preservation & gates:** Reuse accepted code as baseline (no second whole-repo V2 audit; incidental defects logged separately; `R3` excluded from routine cleanup). Execute edits only via Native Fast Lane G0–G6 on an isolated worktree with Host-selected V2 rules (including placement ranges `CPL-001..008` / `GPL-001..008`; never submit legacy `REF-*`, `GO-*`, or `CG-*` IDs to the Host selector), `dependency_checks.py`, `quality_gates.py`, and read-only `Fresh-Independent-Auditor`.
+
 ## 4. Điểm dừng bắt buộc dù Full Access
 
 - Không code trên `main`, không auto-merge, không force-push, không xóa/stash/reset thay đổi chưa được phép.

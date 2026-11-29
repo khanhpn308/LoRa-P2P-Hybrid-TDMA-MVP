@@ -100,13 +100,13 @@ except (ImportError, Exception):
         validate_rubric = None
 
 # Synchronized from standards_policy.py (C Coding Standard v2 and Go Backend Standard v2)
-# C groups: GOV, C, MEM, ERR, RTOS, ARCH, SEC, RAD, MAC, TDMA, QA
-# Go groups: GGS, GB, AR, GO, CT, MQ, SC, DB, RT, OB, SE, TS, QG, AI
+# C groups: CPL, GOV, C, MEM, ERR, RTOS, ARCH, SEC, RAD, MAC, TDMA, QA
+# Go groups: GPL, GGS, GB, AR, GO, CT, MQ, SC, DB, RT, OB, SE, TS, QG, AI
 _BASE_KNOWN_RULE_PREFIXES = frozenset({
-    # C Standard v2 groups (11)
-    "ARCH", "C", "ERR", "GOV", "MAC", "MEM", "QA", "RAD", "RTOS", "SEC", "TDMA",
-    # Go Standard v2 groups (14)
-    "AI", "AR", "CT", "DB", "GB", "GGS", "GO", "MQ", "OB", "QG", "RT", "SC", "SE", "TS",
+    # C Standard v2 groups (12)
+    "ARCH", "C", "CPL", "ERR", "GOV", "MAC", "MEM", "QA", "RAD", "RTOS", "SEC", "TDMA",
+    # Go Standard v2 groups (15)
+    "AI", "AR", "CT", "DB", "GB", "GGS", "GO", "GPL", "MQ", "OB", "QG", "RT", "SC", "SE", "TS",
 })
 
 KNOWN_RULE_PREFIXES = frozenset(

@@ -209,9 +209,9 @@ class GitTests(unittest.TestCase):
         controls = (
             "AGENTS.md", "firmware/AGENTS.md", ".github/copilot-instructions.md",
             ".github/instructions/backend.instructions.md", ".agents/agents/harness-coordinator.md",
-            ".agents/agents/c-structural-refactor.md",
-            "docs/standards/firmware/c-clean-code-refactoring-standard.md",
-            "docs/harness/ccars-graph-first-adoption.md",
+            "docs/standards/firmware/C_CODING_STANDARD_V2.md",
+            "docs/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md",
+            "docs/harness/standards-migration.md",
             ".agents/skills/example/SKILL.md", ".agents/agents/worker.md", ".agents/agents/auditor.md",
             "docs/harness/provider-decision.md", ".codex/config.toml",
             "docs/harness/harness-fast-lane.md", "docs/harness/harness-quality-gates.md",
@@ -269,9 +269,9 @@ class GitTests(unittest.TestCase):
         controls = ("AGENTS.md", ".agents/agents/harness-coordinator.md",
                     ".agents/agents/auditor.md", ".github/copilot-instructions.md",
                     "docs/harness/harness-fast-lane.md", "docs/harness/harness-quality-gates.md",
-                    ".agents/agents/c-structural-refactor.md",
-                    "docs/standards/firmware/c-clean-code-refactoring-standard.md",
-                    "docs/harness/ccars-graph-first-adoption.md")
+                    "docs/harness/standards-migration.md",
+                    "docs/standards/firmware/C_CODING_STANDARD_V2.md",
+                    "docs/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md")
         for name in controls:
             self.write(name, "Baseline policy\n")
         self.git("add", ".")

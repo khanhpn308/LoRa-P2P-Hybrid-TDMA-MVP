@@ -1,5 +1,6 @@
 | Group | Rule IDs |
 |---|---|
+| CPL | CPL-001..008 |
 | GOV | GOV-001..010 |
 | C | C-001..020 |
 | MEM | MEM-001..008 |
@@ -13,6 +14,27 @@
 | QA | QA-001..008 |
 
 Rule fields: `ID | scope | directive | verification | failure action`. Source mapping: §15. `STATIC(CG)` uses available CodeGraph for caller/owner inspection; unavailable tooling is `NOT_RUN`, never runtime proof.
+
+Canonical active C standard unifying engineering rules, correct-by-construction placement (`CPL-001..008`), and behavior-preserving structural refactoring obligations (`§0.1`). Historical Rule ID dispositions, conflicts, and immutable source baseline references are indexed in [standards-migration.md](../../harness/standards-migration.md).
+
+## 0. CPL — C placement, ownership and dependency boundaries (before editing)
+| Rule ID | Scope | Directive | Verify | If violated |
+|---|---|---|---|---|
+| CPL-001 | `firmware/*/main/**` | MUST keep `main/` strictly to `main.c`, `CMakeLists.txt` and entrypoint configs; `app_main()` MUST contain only minimal bootstrap/composition, never subsystem algorithms | STATIC/BUILD | STOP |
+| CPL-002 | `firmware/**` | MUST place app-owned subsystems in `firmware/<app>/components/<owner>/` and genuinely reusable cross-app logic in `firmware/components/<owner>/`; MUST_NOT place app-specific logic in shared components | STATIC/BUILD | STOP |
+| CPL-003 | `firmware/**` | SHOULD reuse cohesive existing component owners and split responsibility-named `.c`/`.h` files inside that component before creating a new component; MUST_NOT enforce 1-file=1-component or arbitrary LOC splits | STATIC | FIX |
+| CPL-004 | `firmware/**` | MUST identify one clear owner for every new function, type and mutable state before edits, mapping actual owners for radio/SPI/IRQ, MAC/codec, app CAD/backoff/UI/WAL and FreeRTOS task/ISR/callback under ADR-0004 without inventing APIs | STATIC/HUMAN | STOP |
+| CPL-005 | `firmware/**` | MUST place public headers in `include/`, private implementation in `src/` or component root with `static` helpers, and minimal exported API; MUST_NOT promote private symbols merely to cross files | STATIC/BUILD | FIX |
+| CPL-006 | `firmware/**` | MUST preserve acyclic three-tier dependency direction (no shared->app, no cross-app, no component->`main/`) and declare accurate `CMakeLists.txt` `REQUIRES`/`PRIV_REQUIRES` | STATIC(CG)/BUILD | STOP |
+| CPL-007 | `firmware/**` | MUST record a compact pre-edit placement decision before coding (existing/new owner, target path/file, symbol visibility/state owner, dependency direction, test location, approved Issue scope) after searching existing owners | STATIC/HUMAN | STOP |
+| CPL-008 | `firmware/**` | MUST place unit/component tests with the owning component per approved Issue scope, preserve existing API/ABI/contracts and execution/ISR/IRAM/lifetime constraints, and stop on out-of-scope destinations | STATIC/UNIT | STOP |
+
+**Pre-edit placement summary:** Before ordinary firmware edits, search existing owners first and state: `owner` (existing vs new), `target_path` (`main/`, `firmware/<app>/components/<owner>/`, or `firmware/components/<owner>/`), `visibility_and_state`, `dependencies` (3-tier direction + `REQUIRES`/`PRIV_REQUIRES`), `test_location`, and `approved_scope`. Illustrative names (e.g., `node_ui`, `gateway_wal`, `node_cad_backoff`) are examples unless verified in the live tree.
+
+### 0.1 Structural Refactoring Obligations (behavior-preserving cleanup)
+- **Modes & authorization:** `AUDIT_ONLY` / `PLAN_ONLY` (default for bare `"Refactor lại codebase này."` without an OPEN Issue: read-only inventory/mapping, no tracked writes or branches), `REFACTOR` (requires OPEN Issue, allowed paths, isolated branch/worktree, G0 + Host rule selection), and `VERIFY` (read-only regression + Auditor).
+- **Behavior preservation & scope isolation:** Treat accepted code as the baseline; do not re-certify unchanged code or mix feature/bug-fix/security changes into cleanup diffs. Separate formatting, mechanical moves, and structural changes; preserve algorithms, call ordering, execution context (ISR/IRAM/timer/task), resource lifetime, persistent/RTC state, and contracts. Record incidental defects separately without opportunistic fixes. Classify moves by risk (`R0` cosmetic, `R1` mechanical relocation, `R2` boundary/state ownership, `R3` radio/ISR/timer/security/protocol/persistence — `R3` excluded from routine cleanup without separate authorization).
+- **CodeGraph & review heuristics:** Structural refactoring MUST follow the mandatory CodeGraph discovery, impact, refresh, and fail-closed (`BLOCKED_CODEGRAPH`/`DEFER`) procedure in [`harness-fast-lane.md`](../../harness/harness-fast-lane.md) and [`harness-coordinator.md`](../../../.agents/agents/harness-coordinator.md); routine new feature tasks retain scoped discovery (`codegraph_explore` optional). Review triggers (`main/` extra files, `main.c` >1 fn or >50 SLOC, fn >50 SLOC, CC >10, nesting >4, new exported symbols, new cycles) are non-blocking heuristics, never mechanical split mandates. Legacy `REF-*` / `CG-*` IDs are non-Host-catalog historical/workflow identifiers only.
 
 ## 1. GOV — agent safety, scope, authority (all firmware work)
 | Rule ID | Scope | Directive | Verify | If violated |
@@ -87,6 +109,7 @@ Rule fields: `ID | scope | directive | verification | failure action`. Source ma
 | RTOS-009 | all | MUST coordinate shutdown/recovery with in-flight ISR, DMA, tasks and timers; MUST_NOT free a buffer or callback context while still referenced | STATIC/HIL | FIX |
 | RTOS-010 | all | MUST treat watchdog configuration, per-task liveness and fault reset as reviewed design—not proof of recovery from merely enabling WDT | HIL/HUMAN | STOP |
 ## 6. ARCH — component and dependency ownership
+> **Authority conflict notice (ADR-0004):** `ARCH-001..003` and `§10 TDMA-001..010` preserve historical Rule IDs and safety obligations; active MAC authority is [ADR-0004](../../adr/0004-pure-cad-csma-ca-mac.md) (Event-driven CAD/CSMA-CA + Gateway Continuous RX 24/7, Owner #273), superseding Hybrid TDMA. Do not revive TDMA or `tdma_common`.
 | Rule ID | Scope | Directive | Verify | If violated |
 |---|---|---|---|---|
 | ARCH-001 | shared components | MUST keep `sx1276_driver` for registers/SPI/radio state, `lora_mac` for framing/security, `tdma_common` for schedule utilities and `airtime_policy` for admission, subject to actual repo boundaries | STATIC/BUILD | FIX |
@@ -167,7 +190,7 @@ Rule fields: `ID | scope | directive | verification | failure action`. Source ma
 **Design authority boundaries:** `contracts/radio-mac/`, `contracts/mqtt/`, `contracts/api/` and `backend-go/migrations/` own their respective payloads and data contracts. A firmware Issue authorizing `firmware/**` does **not** authorize modifying those paths. `SEC-005` and `SYS-003` in RTM open items are proposed future coverage IDs, not approved requirements or ready-made implementation specifications.
 ## 13. Deterministic agent checklist (required PR evidence)
 ### Preflight
-**Pre-edit report:** `ISSUE_URL`, `BASE_SHA`, `BRANCH`, `ISSUE_ALLOWED_PATHS`, `APPLICABLE_RULE_IDS`, `RULE_APPROVAL_STATUS`, `CONTRACT_CONFLICTS`, `BLOCKED_DECISIONS`, `TEST_PLAN`.
+**Pre-edit report:** `ISSUE_URL`, `BASE_SHA`, `BRANCH`, `ISSUE_ALLOWED_PATHS`, `APPLICABLE_RULE_IDS`, `RULE_APPROVAL_STATUS`, `PLACEMENT_DECISION` (`owner`, `target_path`, `visibility_state_owner`, `dependencies`, `test_location`, `approved_scope`), `CONTRACT_CONFLICTS`, `BLOCKED_DECISIONS`, `TEST_PLAN`.
 ### Verification selection
 | Change kind | Minimum review/check (as permitted by Issue) | Explicitly NOT implied |
 |---|---|---|

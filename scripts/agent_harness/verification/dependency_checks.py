@@ -206,7 +206,7 @@ def check_firmware_boundaries(repo: pathlib.Path) -> list[BoundaryViolation]:
 
     violations: list[BoundaryViolation] = []
 
-    # Discover components across the 3-tier ESP-IDF layout (REF-002 / REF-005).
+    # Discover components across the 3-tier ESP-IDF layout (C V2 CPL-002 / CPL-006).
     comp_tiers: dict[str, str] = {}
     comp_paths: dict[str, pathlib.Path] = {}
     header_owners: dict[str, set[str]] = {}
@@ -231,7 +231,7 @@ def check_firmware_boundaries(repo: pathlib.Path) -> list[BoundaryViolation]:
                     continue
                 header_owners.setdefault(hdr.name, set()).add(cname)
 
-    # Record main entrypoints and check REF-001 main/ directory hygiene.
+    # Record main entrypoints and check CPL-001 main/ directory hygiene.
     main_headers: dict[str, str] = {}
     for app_name in ("gateway_master", "sensor_node"):
         app_dir = fw_dir / app_name
@@ -250,7 +250,7 @@ def check_firmware_boundaries(repo: pathlib.Path) -> list[BoundaryViolation]:
                             path=_rel(root, f),
                             line=1,
                             source=f.name,
-                            reason=f"Application main/ must contain only main.c entrypoint; found subsystem source {f.name!r} (CCARS REF-001).",
+                            reason=f"Application main/ must contain only main.c entrypoint; found subsystem source {f.name!r} (C V2 CPL-001).",
                             fix=f"Relocate {f.name} to firmware/{app_name}/components/<component>/ and register it via CMakeLists.txt.",
                         )
                     )
@@ -322,7 +322,7 @@ def check_firmware_boundaries(repo: pathlib.Path) -> list[BoundaryViolation]:
                             path=rel_src,
                             line=line_no,
                             source=inc,
-                            reason=f"Component {cname!r} ({tier}) must not include application main header {inc!r} (REF-005).",
+                            reason=f"Component {cname!r} ({tier}) must not include application main header {inc!r} (C V2 CPL-006).",
                             fix="Move shared declarations into a component public include/ header; main/ orchestrates components, never vice versa.",
                         )
                     )
@@ -354,7 +354,7 @@ def check_firmware_boundaries(repo: pathlib.Path) -> list[BoundaryViolation]:
                         source=loc_src,
                         reason=(
                             f"Shared component {src_comp!r} depends on application-specific "
-                            f"component {dst_comp!r} ({dst_tier}), violating three-tier boundary (CCARS REF-005)."
+                            f"component {dst_comp!r} ({dst_tier}), violating three-tier boundary (C V2 CPL-006)."
                         ),
                         fix=f"Invert the dependency via a callback/interface owned by {src_comp!r}, or relocate shared logic cleanly.",
                     )
@@ -369,7 +369,7 @@ def check_firmware_boundaries(repo: pathlib.Path) -> list[BoundaryViolation]:
                         source=loc_src,
                         reason=(
                             f"Application component {src_comp!r} ({src_tier}) depends on other "
-                            f"application component {dst_comp!r} ({dst_tier}) (CCARS REF-005)."
+                            f"application component {dst_comp!r} ({dst_tier}) (C V2 CPL-006)."
                         ),
                         fix=f"Extract genuinely shared interfaces to firmware/components/ instead of cross-coupling {src_tier} and {dst_tier}.",
                     )
@@ -385,7 +385,7 @@ def check_firmware_boundaries(repo: pathlib.Path) -> list[BoundaryViolation]:
                 path=loc_path,
                 line=loc_line,
                 source=" -> ".join(cyc),
-                reason=f"Cyclic firmware component dependency detected: {' -> '.join(cyc)} (ARCH-007/REF-005).",
+                reason=f"Cyclic firmware component dependency detected: {' -> '.join(cyc)} (ARCH-007/CPL-006).",
                 fix="Break the cycle by extracting shared types or moving the callback boundary to the caller component.",
             )
         )
@@ -434,7 +434,7 @@ def check_go_boundaries(repo: pathlib.Path) -> list[BoundaryViolation]:
                     path=_rel(root, gomod_path),
                     line=line_no,
                     source=dep,
-                    reason=f"Forbidden external service/ORM/LoRaWAN dependency {dep!r} in go.mod violates ARCH-005/GO-ARCH-011.",
+                    reason=f"Forbidden external service/ORM/LoRaWAN dependency {dep!r} in go.mod violates ARCH-005/GPL-004.",
                     fix="Remove unapproved datastore/ORM/LoRaWAN dependency; use approved Go stdlib/PostgreSQL/MQTT modular monolith stack.",
                 )
             )
@@ -473,7 +473,7 @@ def check_go_boundaries(repo: pathlib.Path) -> list[BoundaryViolation]:
                         path=rel_path,
                         line=line_no,
                         source=imp,
-                        reason=f"Forbidden stack import {imp!r} violates ARCH-005/GO-ARCH-011.",
+                        reason=f"Forbidden stack import {imp!r} violates ARCH-005/GPL-004.",
                         fix="Remove forbidden import and retain approved PostgreSQL + Mosquitto MQTT 5.0 modular monolith architecture.",
                     )
                 )
@@ -486,7 +486,7 @@ def check_go_boundaries(repo: pathlib.Path) -> list[BoundaryViolation]:
                         path=rel_path,
                         line=line_no,
                         source=imp,
-                        reason=f"Internal package {src_pkg!r} must not import executable entrypoint {imp!r} (GOCARS GO-ARCH-001).",
+                        reason=f"Internal package {src_pkg!r} must not import executable entrypoint {imp!r} (Go V2 GPL-001).",
                         fix="Move shared interfaces or types into internal/ and keep cmd/server as composition-only entrypoint.",
                     )
                 )
@@ -508,7 +508,7 @@ def check_go_boundaries(repo: pathlib.Path) -> list[BoundaryViolation]:
                             path=rel_path,
                             line=line_no,
                             source=imp,
-                            reason=f"Entrypoint cmd/server/main.go directly imports {imp!r}, bypassing internal/app composition root (GO-BE-002/GO-BE-003).",
+                            reason=f"Entrypoint cmd/server/main.go directly imports {imp!r}, bypassing internal/app composition root (GPL-001/GPL-002).",
                             fix="Assemble transport and persistence dependencies inside internal/app and invoke app.New(cfg) from main.go.",
                         )
                     )
@@ -530,7 +530,7 @@ def check_go_boundaries(repo: pathlib.Path) -> list[BoundaryViolation]:
                                 path=rel_path,
                                 line=line_no,
                                 source=imp,
-                                reason=f"Domain package internal/domain must not depend on transport/persistence/app package {dst_pkg!r} (GO-ARCH-003).",
+                                reason=f"Domain package internal/domain must not depend on transport/persistence/app package {dst_pkg!r} (GPL-003).",
                                 fix="Keep internal/domain pure; invert dependency with domain-owned types/interfaces consumed by adapters.",
                             )
                         )
@@ -542,7 +542,7 @@ def check_go_boundaries(repo: pathlib.Path) -> list[BoundaryViolation]:
                                 path=rel_path,
                                 line=line_no,
                                 source=imp,
-                                reason=f"Persistence package internal/storage must not depend on transport/bootstrap package {dst_pkg!r} (GO-ARCH-003).",
+                                reason=f"Persistence package internal/storage must not depend on transport/bootstrap package {dst_pkg!r} (GPL-003).",
                                 fix="Remove transport/bootstrap import from internal/storage; return domain structs or errors.",
                             )
                         )
@@ -555,7 +555,7 @@ def check_go_boundaries(repo: pathlib.Path) -> list[BoundaryViolation]:
                         path=rel_path,
                         line=line_no,
                         source=imp,
-                        reason=f"Package internal/{src_pkg} must not depend on HTTP transport {imp!r} (GO-ARCH-003).",
+                        reason=f"Package internal/{src_pkg} must not depend on HTTP transport {imp!r} (GPL-003).",
                         fix="Keep HTTP transport concerns in internal/api.",
                     )
                 )
@@ -570,7 +570,7 @@ def check_go_boundaries(repo: pathlib.Path) -> list[BoundaryViolation]:
                 path=loc_path,
                 line=loc_line,
                 source=" -> ".join(cyc),
-                reason=f"Go internal package import cycle detected: {' -> '.join(cyc)} (GO-ARCH-004).",
+                reason=f"Go internal package import cycle detected: {' -> '.join(cyc)} (GPL-004).",
                 fix="Extract shared contract/types to internal/domain or invert via a consumer-owned interface.",
             )
         )

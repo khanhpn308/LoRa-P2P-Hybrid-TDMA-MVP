@@ -19,22 +19,36 @@ if str(HARNESS_DIR) not in sys.path:
 class LayoutConsolidationParityTests(unittest.TestCase):
     def test_canonical_packages_and_role_files_exist_without_legacy_agent_harness(self):
         self.assertFalse((REPO_ROOT / ".agent-harness").exists())
+        for obsolete in (
+            ".agents/agents/c-structural-refactor.md",
+            ".agents/agents/gocars-refactor",
+            "docs/standards/firmware/c-clean-code-refactoring-standard.md",
+            "docs/standards/backend-go/GOCARS.md",
+            "docs/harness/ccars-graph-first-adoption.md",
+            "docs/harness/gocars-agy-workflow.md",
+        ):
+            self.assertFalse((REPO_ROOT / obsolete).exists(), f"Obsolete file still exists: {obsolete}")
+        self.assertEqual(
+            sorted(p.name for p in (REPO_ROOT / "docs/standards/firmware").glob("*.md")),
+            ["C_CODING_STANDARD_V2.md"],
+        )
+        self.assertEqual(
+            sorted(p.name for p in (REPO_ROOT / "docs/standards/backend-go").glob("*.md")),
+            ["GO_BACKEND_ENGINEERING_STANDARD_V2.md"],
+        )
         for rel in (
             ".agents/agents/harness-coordinator.md",
             ".agents/agents/worker.md",
             ".agents/agents/auditor.md",
-            ".agents/agents/c-structural-refactor.md",
-            ".agents/agents/gocars-refactor/agent.md",
             ".agents/skills/README.md",
             "docs/harness/README.md",
+            "docs/harness/standards-migration.md",
             "docs/harness/provider-decision.md",
             "docs/harness/harness-fast-lane.md",
             "docs/harness/harness-quality-gates.md",
             "docs/standards/coding-standards.md",
             "docs/standards/firmware/C_CODING_STANDARD_V2.md",
-            "docs/standards/firmware/c-clean-code-refactoring-standard.md",
             "docs/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md",
-            "docs/standards/backend-go/GOCARS.md",
         ):
             path = REPO_ROOT / rel
             self.assertTrue(path.is_file(), f"Missing canonical file: {rel}")
@@ -45,16 +59,20 @@ class LayoutConsolidationParityTests(unittest.TestCase):
         self.assertEqual(p1_files, ["__init__.py", "cli.py"])
 
     def test_normative_standards_hashes_and_pointer_non_duplication(self):
+        from verification import standards_policy
+
         c_std = (REPO_ROOT / "docs/standards/firmware/C_CODING_STANDARD_V2.md").read_bytes()
         go_std = (REPO_ROOT / "docs/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md").read_bytes()
         self.assertEqual(
             hashlib.sha256(c_std).hexdigest(),
-            "729c122c003bc26f033f12b7ff35bfa2045a86ccc3f613945ef14b515180b1a0",
+            "732e65e646483b56cb8f1a2bf8693354bc915ea1f2d905b52b53dcd539668f90",
         )
         self.assertEqual(
             hashlib.sha256(go_std).hexdigest(),
-            "48291e3dd0dafc33b94b8fcf5d0f1e15bd90a9636d178a2f8bb54d85b83bcb7a",
+            "506b78c4f16f885687e5af32ad642955e2362971859a731f01df6b68ecb4d222",
         )
+        self.assertEqual(len(standards_policy.parse_standard(c_std, "C")), 112)
+        self.assertEqual(len(standards_policy.parse_standard(go_std, "GO")), 156)
 
         # Retained pointers in docs/development/ must contain zero active rule tables
         for ptr in (
@@ -66,6 +84,8 @@ class LayoutConsolidationParityTests(unittest.TestCase):
             self.assertLessEqual(len(text.splitlines()), 10)
             self.assertNotIn("| GOV-001 |", text)
             self.assertNotIn("| GGS-001 |", text)
+            self.assertNotIn("| CPL-001 |", text)
+            self.assertNotIn("| GPL-001 |", text)
 
     def test_canonical_package_imports_and_cli_wrappers_parity(self):
         from core import agent_context, cli, orchestrator, run, scope, snapshot

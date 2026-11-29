@@ -64,7 +64,7 @@ class PolicyFixture(unittest.TestCase):
 
 class RoutingTests(PolicyFixture):
     def test_compact_indexes_preserve_complete_atomic_inventory(self):
-        for component, count in (("C", 104), ("GO", 148)):
+        for component, count in (("C", 112), ("GO", 156)):
             parsed = policy.parse_standard((self.root / policy.STANDARDS[component]).read_bytes(), component)
             self.assertEqual(len(parsed), count)
             self.assertTrue(all(hashlib.sha256(r["text"].encode()).hexdigest() == r["rule_sha256"]
@@ -74,7 +74,7 @@ class RoutingTests(PolicyFixture):
         selection = self.select(["firmware/components/sx1276_driver/radio.c"])
         self.assertEqual(set(selection["standards"]), {"C"})
         self.assertTrue({"GOV-001", "GOV-008", "RTOS-003", "RAD-001"} <= set(selection["selected_ids"]))
-        self.assertLess(len(selection["rules"]), 104)
+        self.assertLess(len(selection["rules"]), 112)
         self.assertNotIn("DB-002", selection["selected_ids"])
         self.assertNotIn((self.root / policy.STANDARDS["C"]).read_text(), selection["agent_input"])
 
@@ -82,7 +82,7 @@ class RoutingTests(PolicyFixture):
         selection = self.select(["backend-go/internal/storage/queries.go"])
         self.assertEqual(set(selection["standards"]), {"GO"})
         self.assertTrue({"SE-002", "SE-003", "DB-002", "DB-004"} <= set(selection["selected_ids"]))
-        self.assertLess(len(selection["rules"]), 148)
+        self.assertLess(len(selection["rules"]), 156)
         self.assertNotIn("RTOS-003", selection["selected_ids"])
 
     def test_cross_stack_union_and_docs_without_unrelated_rules(self):
@@ -151,7 +151,7 @@ class RoutingTests(PolicyFixture):
             with self.subTest(path=path):
                 selection = self.select([path], requested_ids=[])
                 self.assertTrue(required <= set(selection["selected_ids"]))
-                self.assertLess(len(selection["selected_ids"]), 104)
+                self.assertLess(len(selection["selected_ids"]), 112)
                 self.assertEqual(set(selection["standards"]), {"C"})
 
     def test_generic_go_source_and_dependency_rules_cannot_be_omitted(self):
@@ -162,7 +162,7 @@ class RoutingTests(PolicyFixture):
             with self.subTest(path=path):
                 selection = self.select([path], requested_ids=[])
                 self.assertTrue(required <= set(selection["selected_ids"]))
-                self.assertLess(len(selection["selected_ids"]), 148)
+                self.assertLess(len(selection["selected_ids"]), 156)
                 self.assertEqual(set(selection["standards"]), {"GO"})
 
     def test_go_test_file_automatically_routes_ts_001_without_requested_id(self):
@@ -182,7 +182,7 @@ class RoutingTests(PolicyFixture):
             "docs/verification/harness-e2e-standards-routing-report.md",
         ]
         before = self.select(allowed_139, requested_ids=[])
-        self.assertEqual(len(before["selected_ids"]), 116)
+        self.assertEqual(len(before["selected_ids"]), 132)
         self.assertIn("TS-001", before["selected_ids"])
         row_before = next(r for r in before["rules"] if r["rule_id"] == "TS-001")
         self.assertEqual(row_before["rule_sha256"], "3b27ac8dc671640e8381544a2f19ffe594999ee7f44b758bfd1620dc06d03c37")
@@ -192,7 +192,7 @@ class RoutingTests(PolicyFixture):
         self.commit()
         self.base = git(self.root, "rev-parse", "HEAD~1")
         after = self.select(allowed_139, requested_ids=[])
-        self.assertEqual(len(after["selected_ids"]), 116)
+        self.assertEqual(len(after["selected_ids"]), 132)
         self.assertIn("TS-001", after["selected_ids"])
         row_after = next(r for r in after["rules"] if r["rule_id"] == "TS-001")
         self.assertEqual(row_after["rule_sha256"], "3b27ac8dc671640e8381544a2f19ffe594999ee7f44b758bfd1620dc06d03c37")
@@ -239,7 +239,7 @@ class RoutingTests(PolicyFixture):
                 self.write(path, source)
                 selection = self.select([path], requested_ids=[])
                 self.assertTrue({"MEM-003", "ERR-002", "QA-004"} <= set(selection["selected_ids"]))
-                self.assertLess(len(selection["selected_ids"]), 104)
+                self.assertLess(len(selection["selected_ids"]), 112)
                 if "xSemaphoreTake" in source:
                     self.assertIn("RTOS-002", selection["selected_ids"])
 
@@ -311,7 +311,7 @@ class RoutingTests(PolicyFixture):
 
     def test_go_index_cross_references_are_not_duplicate_atomic_rules(self):
         data = (self.root / policy.STANDARDS["GO"]).read_bytes()
-        self.assertEqual(len(policy.parse_standard(data, "GO")), 148)
+        self.assertEqual(len(policy.parse_standard(data, "GO")), 156)
         altered = data.replace(b"| GGS-002 |", b"| GGS-001 |", 1)
         with self.assertRaises(policy.StandardsError):
             policy.parse_standard(altered, "GO")
@@ -441,7 +441,7 @@ class RoutingTests(PolicyFixture):
         self.assertIn("Never expose credentials.", result["agent_input"])
         self.assertIn("RTOS-003", result["standards"]["selected_ids"])
         self.assertNotIn("GO", result["standards"]["standards"])
-        self.assertLess(len(result["standards"]["rules"]), 104)
+        self.assertLess(len(result["standards"]["rules"]), 112)
 
     def test_composition_root_main_wires_without_pulling_unrelated_packages(self):
         """Issue #267 AC-1: Composition root wiring does not pull untouched packages into selection."""
@@ -478,9 +478,9 @@ class RoutingTests(PolicyFixture):
         selected_ids = set(selection["selected_ids"])
         groups = {r.split("-")[0] for r in selected_ids}
 
-        # AC-1: Bounded count < 128, strictly < 100% of standard (148)
+        # AC-1: Bounded count < 128, strictly < 100% of standard (156)
         self.assertLess(len(selected_ids), 128)
-        self.assertLess(len(selected_ids), 148)
+        self.assertLess(len(selected_ids), 156)
         # Untouched packages (storage/DB, mqtt/MQ, scheduler/SC) are NOT pulled in
         self.assertNotIn("DB", groups)
         self.assertNotIn("MQ", groups)
@@ -520,7 +520,7 @@ class RoutingTests(PolicyFixture):
         groups = {r.split("-")[0] for r in selected_ids}
 
         self.assertLess(len(selected_ids), 128)
-        self.assertLess(len(selected_ids), 148)
+        self.assertLess(len(selected_ids), 156)
         self.assertNotIn("DB", groups)
         self.assertNotIn("MQ", groups)
         self.assertNotIn("SC", groups)
@@ -1325,8 +1325,8 @@ class PartitioningAndSelectionV2Tests(PolicyFixture):
     def test_whole_catalog_prohibition_preserved_per_component(self):
         raw_c = (self.root / policy.STANDARDS["C"]).read_bytes()
         rows_c = policy.parse_standard(raw_c, "C")
-        self.assertEqual(len(rows_c), 104)
-        # Selecting all 104 rules of C fails whole-catalog prohibition
+        self.assertEqual(len(rows_c), 112)
+        # Selecting all 112 rules of C fails whole-catalog prohibition
         self.write("firmware/test.c", "int val;\n")
         # Attempting to select all rules triggers "Entire standard selection is forbidden"
         with patch.object(policy, "BASELINE", {"C": set(rows_c.keys()), "GO": set()}):
@@ -1373,6 +1373,104 @@ class PartitioningAndSelectionV2Tests(PolicyFixture):
         # Retains MQTT and CT rules via transitive import without pruning
         self.assertTrue(any(r.startswith("MQ-") for r in selection["selected_ids"]))
         self.assertTrue(any(r.startswith("CT-") for r in selection["selected_ids"]))
+
+
+class PlacementUnificationTests(PolicyFixture):
+    """Issue #453 AC-4: pre-edit placement selection, reselect, isolation, and fail-closed guards."""
+
+    def test_unrecognized_generic_c_component_selects_cpl_before_edits_and_reselects_diff(self):
+        allowed = [
+            "firmware/sensor_node/components/node_battery_mon/include/node_battery_mon.h",
+            "firmware/sensor_node/components/node_battery_mon/src/node_battery_mon.c",
+            "firmware/sensor_node/components/node_battery_mon/CMakeLists.txt",
+        ]
+        before = self.select(allowed, requested_ids=[])
+        self.assertEqual(set(before["standards"]), {"C"})
+        expected_cpl = {f"CPL-{n:03}" for n in range(1, 9)}
+        self.assertTrue(expected_cpl <= set(before["selected_ids"]))
+        self.assertTrue({"GOV-001", "MEM-001", "ERR-001", "RTOS-003", "QA-001"} <= set(before["selected_ids"]))
+        self.assertFalse(any(r.startswith(("GPL-", "GGS-", "DB-")) for r in before["selected_ids"]))
+        self.assertLess(len(before["selected_ids"]), 112)
+
+        # Shared generic component path also receives CPL rules before edits
+        shared = self.select(["firmware/components/custom_crc_helper/helper.c"], requested_ids=[])
+        self.assertEqual(set(shared["standards"]), {"C"})
+        self.assertTrue(expected_cpl <= set(shared["selected_ids"]))
+
+        # Write actual implementation adding esp_timer callback usage
+        self.write(allowed[0], "#pragma once\nvoid node_battery_mon_init(void);\n")
+        self.write(allowed[1], '#include "node_battery_mon.h"\nvoid node_battery_mon_init(void) { esp_timer_start_once(); }\n')
+        self.write(allowed[2], 'idf_component_register(SRCS "src/node_battery_mon.c" INCLUDE_DIRS "include")\n')
+        with self.assertRaises(policy.StandardsError):
+            policy.verify_selection(self.root, before)
+        after = self.select(allowed, requested_ids=[])
+        self.assertTrue(expected_cpl <= set(after["selected_ids"]))
+        self.assertTrue({"C-004", "C-005", "C-006", "C-018", "RTOS-004", "RTOS-005"} <= set(after["selected_ids"]))
+
+    def test_unrecognized_generic_go_package_selects_gpl_before_edits_and_reselects_diff(self):
+        allowed = [
+            "backend-go/internal/devicehealth/service.go",
+            "backend-go/internal/devicehealth/service_test.go",
+        ]
+        before = self.select(allowed, requested_ids=[])
+        self.assertEqual(set(before["standards"]), {"GO"})
+        expected_gpl = {f"GPL-{n:03}" for n in range(1, 9)}
+        self.assertTrue(expected_gpl <= set(before["selected_ids"]))
+        self.assertTrue({"GB-001", "GGS-001", "GO-001", "QG-001", "AI-001", "TS-001"} <= set(before["selected_ids"]))
+        self.assertFalse(any(r.startswith(("CPL-", "RTOS-", "DB-", "MQ-", "SC-")) for r in before["selected_ids"]))
+        self.assertLess(len(before["selected_ids"]), 156)
+
+        self.write(
+            allowed[0],
+            'package devicehealth\nimport (\n\t"context"\n\t"database/sql"\n)\n'
+            'func Count(ctx context.Context, db *sql.DB) error {\n'
+            '\t_, err := db.QueryContext(ctx, "SELECT 1")\n\treturn err\n}\n',
+        )
+        self.write(allowed[1], "package devicehealth\nfunc TestCount() {}\n")
+        with self.assertRaises(policy.StandardsError):
+            policy.verify_selection(self.root, before)
+        after = self.select(allowed, requested_ids=[])
+        self.assertTrue(expected_gpl <= set(after["selected_ids"]))
+        self.assertIn("DB-002", after["selected_ids"])
+
+    def test_mixed_domain_docs_isolation_and_stable_technical_recall(self):
+        mixed = self.select(
+            ["firmware/components/custom_mod/mod.c", "backend-go/internal/custompkg/svc.go"],
+            requested_ids=[],
+        )
+        self.assertEqual(set(mixed["standards"]), {"C", "GO"})
+        self.assertIn("CPL-001", mixed["selected_ids"])
+        self.assertIn("GPL-001", mixed["selected_ids"])
+        self.assertIn("RTOS-003", mixed["selected_ids"])
+        self.assertIn("SE-002", mixed["selected_ids"])
+
+        docs = self.select(["docs/harness/standards-migration.md", "README.md"], requested_ids=[])
+        self.assertEqual(docs["selected_ids"], [])
+        self.assertEqual(docs["agent_input"], "")
+
+    def test_unknown_retired_ids_and_stale_standard_hashes_reject(self):
+        for bad_id in ("NOPE-001", "REF-001", "CG-001", "GO-BE-002", "GO-SAFE-001", "GO-API-003", "GO-LORA-002"):
+            with self.subTest(bad_id=bad_id), self.assertRaises(policy.StandardsError):
+                self.select(["backend-go/internal/plain/plain.go"], requested_ids=[bad_id])
+
+        from verification import pr_review_policy
+        self.assertIn("CPL", pr_review_policy.KNOWN_RULE_PREFIXES)
+        self.assertIn("GPL", pr_review_policy.KNOWN_RULE_PREFIXES)
+        for non_catalog in ("REF", "CG", "GO-BE", "GO-SAFE"):
+            self.assertNotIn(non_catalog, pr_review_policy.KNOWN_RULE_PREFIXES)
+
+        # Stale standard hash / modified standard fails closed
+        selection = self.select(["backend-go/internal/plain/plain.go"], requested_ids=[])
+        go_std = self.root / policy.STANDARDS["GO"]
+        original = go_std.read_bytes()
+        go_std.write_bytes(original + b"\n<!-- stale edit -->\n")
+        with self.assertRaises(policy.StandardsError):
+            self.select(["backend-go/internal/plain/plain.go"], requested_ids=[])
+        go_std.write_bytes(original)
+        tampered = copy.deepcopy(selection)
+        tampered["standards"]["GO"]["sha256"] = "0" * 64
+        with self.assertRaises(policy.StandardsError):
+            policy.verify_selection(self.root, tampered)
 
 
 if __name__ == "__main__":

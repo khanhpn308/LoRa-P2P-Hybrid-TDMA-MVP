@@ -7,10 +7,10 @@
 | Surface | Canonical Path | Responsibility |
 |---|---|---|
 | **Global Router** | [`AGENTS.md`](../../AGENTS.md) | Compact global invariants, G0 context gate, domain routing |
-| **Agent Roles** | [`.agents/agents/`](../../.agents/agents/harness-coordinator.md) | `harness-coordinator.md`, `worker.md`, `auditor.md` (`Fresh-Independent-Auditor`), `c-structural-refactor.md`, `gocars-refactor/agent.md` |
+| **Agent Roles** | [`.agents/agents/`](../../.agents/agents/harness-coordinator.md) | `harness-coordinator.md` (normal Issues, PR review, & Graph-First structural refactoring), `worker.md`, `auditor.md` (`Fresh-Independent-Auditor`) |
 | **Skills Extension Point** | [`.agents/skills/README.md`](../../.agents/skills/README.md) | Version-pinned repo skill extension policy (no third-party skills activated) |
-| **Normative Standards** | [`docs/standards/`](../standards/coding-standards.md) | `firmware/C_CODING_STANDARD_V2.md`, `firmware/c-clean-code-refactoring-standard.md`, `backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md`, `backend-go/GOCARS.md`, `coding-standards.md` |
-| **Harness SOPs & Reports** | [`docs/harness/`](ADVANCED_PACK.md) | Active SOPs (`harness-fast-lane.md`, `harness-quality-gates.md`, `harness-pr-review.md`, `harness-onboarding.md`, `harness-mcp-onboarding.md`), `provider-decision.md`, `AI_TASK_START_PROTOCOL.md`, `ccars-graph-first-adoption.md`, `gocars-agy-workflow.md`, `HARNESS_SPEC.md`, `HARNESS_MASTER_PLAN.md`, `ADVANCED_PACK.md`, `EXPERIMENT_LOG.md`, `OVERHEAD_EVALUATION.md`, `PATTERN_ASSESSMENT.md`, `FINAL_ACCEPTANCE_REPORT.md`, `archive/`, `phase-01/` |
+| **Normative Standards** | [`docs/standards/`](../standards/coding-standards.md) | Sole canonical standards: `firmware/C_CODING_STANDARD_V2.md` (technical + `CPL-001..008` + `§0.1`), `backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md` (technical + `GPL-001..008` + `§0.1`), `coding-standards.md` |
+| **Harness SOPs & Reports** | [`docs/harness/`](ADVANCED_PACK.md) | Active SOPs (`harness-fast-lane.md`, `harness-quality-gates.md`, `harness-pr-review.md`, `harness-onboarding.md`, `harness-mcp-onboarding.md`), `standards-migration.md` (`#453` ID crosswalk & deleted-file baseline), `provider-decision.md`, `AI_TASK_START_PROTOCOL.md`, `HARNESS_SPEC.md`, `HARNESS_MASTER_PLAN.md`, `ADVANCED_PACK.md`, `EXPERIMENT_LOG.md`, `OVERHEAD_EVALUATION.md`, `PATTERN_ASSESSMENT.md`, `FINAL_ACCEPTANCE_REPORT.md`, `archive/`, `phase-01/` |
 | **Runtime — Core** | [`scripts/agent_harness/core/`](../../scripts/agent_harness/core/orchestrator.py) | `agent_context.py`, `scope.py`, `snapshot.py`, `process.py`, `runtime_boundary.py`, `orchestrator.py`, `run.py`, `cli.py`, `auto_issue.py` |
 | **Runtime — State** | [`scripts/agent_harness/state/`](../../scripts/agent_harness/state/feature_state.py) | `journal.py` (SQLite `Journal`), `feature_state.py`, `worktrees.py` |
 | **Runtime — Verification** | [`scripts/agent_harness/verification/`](../../scripts/agent_harness/verification/quality_gates.py) | `standards_policy.py`, `dependency_checks.py`, `quality_gates.py`, `check.py`, `pr_review_policy.py`, `pr_review.py`, `advanced_pack.py`, `verify.py`, `host_gate.py`, `draft_preview.py` |
@@ -25,13 +25,11 @@
 - `.agent-harness/security/provider-decision.md` → [`docs/harness/provider-decision.md`](provider-decision.md)
 
 ### 2.2 Standards & Harness SOPs (`docs/development/` → `docs/standards/` & `docs/harness/`)
-- `docs/development/firmware/C_CODING_STANDARD_V2.md` → [`docs/standards/firmware/C_CODING_STANDARD_V2.md`](../standards/firmware/C_CODING_STANDARD_V2.md) *(SHA-256 unchanged)*
-- `docs/development/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md` → [`docs/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md`](../standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md) *(SHA-256 unchanged)*
-- `docs/development/c-clean-code-refactoring-standard.md` → [`docs/standards/firmware/c-clean-code-refactoring-standard.md`](../standards/firmware/c-clean-code-refactoring-standard.md)
-- `docs/development/backend-go/GOCARS.md` → [`docs/standards/backend-go/GOCARS.md`](../standards/backend-go/GOCARS.md)
+- `docs/development/firmware/C_CODING_STANDARD_V2.md` → [`docs/standards/firmware/C_CODING_STANDARD_V2.md`](../standards/firmware/C_CODING_STANDARD_V2.md) *(SHA-256 unchanged during `#452` move; unified with `CPL-001..008` & `§0.1` in `#453`)*
+- `docs/development/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md` → [`docs/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md`](../standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md) *(SHA-256 unchanged during `#452` move; unified with `GPL-001..008` & `§0.1` in `#453`)*
+- `docs/development/c-clean-code-refactoring-standard.md`, `docs/development/backend-go/GOCARS.md`, `docs/development/ccars-graph-first-adoption.md`, `docs/development/backend-go/gocars-agy-workflow.md` → relocated in `#452`, then **removed in `#453`** after consolidating placement/refactoring obligations into the two canonical standards, `harness-coordinator.md`, and `harness-fast-lane.md` (recoverable from Git history at `214d85f`; see [`standards-migration.md`](standards-migration.md))
 - `docs/development/coding-standards.md` → [`docs/standards/coding-standards.md`](../standards/coding-standards.md)
-- `docs/development/{harness-fast-lane,harness-quality-gates,harness-pr-review,harness-onboarding,harness-mcp-onboarding,ccars-graph-first-adoption,AI_TASK_START_PROTOCOL}.md` → `docs/harness/`
-- `docs/development/backend-go/gocars-agy-workflow.md` → [`docs/harness/gocars-agy-workflow.md`](gocars-agy-workflow.md)
+- `docs/development/{harness-fast-lane,harness-quality-gates,harness-pr-review,harness-onboarding,harness-mcp-onboarding,AI_TASK_START_PROTOCOL}.md` → `docs/harness/`
 - `docs/development/{agent-harness-firmware,agent-harness-p1,agy-native-coordinator-sop,agy-supervised-pilot,harness-automatic-issue}.md` → `docs/harness/archive/`
 
 ### 2.3 Intentional Compatibility Wrappers & Retained Paths
