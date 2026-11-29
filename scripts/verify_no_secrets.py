@@ -6,9 +6,9 @@ Scope and limitations:
   credential paths, unmerged/non-regular/symlink/submodule index entries,
   private-key markers, GitHub/AWS token signatures, and literal
   POSTGRES_PASSWORD, MQTT_PASSWORD, password, api_key, or access_token values.
-- Signature/placeholder/path scan only: accepts empty/whitespace values and $,
-  REPLACE_, or < placeholder prefixes, and requires quoted string literals for
-  password/api_key/access_token fields.
+- Signature/placeholder/path scan only: accepts empty/whitespace values, $,
+  REPLACE_, or < placeholder prefixes, call expressions, and colon-delimited
+  code/type annotations while rejecting unquoted credential assignments.
 - Does not scan untracked/gitignored files, full Git history, or arbitrary
   high-entropy strings; not a guarantee of general secret detection.
 """
@@ -22,10 +22,14 @@ from pathlib import Path, PurePosixPath
 MAX_BYTES = 8_000_000
 MAX_TOTAL = 64_000_000
 PRIVATE_KEY = re.compile(rb"(?m)^[ \t]*-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")
+_KEY_NAMES = rb"(?:POSTGRES_PASSWORD|MQTT_PASSWORD|password|api_key|access_token)"
 CREDENTIAL = re.compile(
-    rb'''(?im)^[ \t]*(?:(?:POSTGRES_PASSWORD|MQTT_PASSWORD)[ \t]*=[ \t]*([^\s#]+)|["']?(?:POSTGRES_PASSWORD|MQTT_PASSWORD|password|api_key|access_token)["']?[ \t]*[:=][ \t]*(?:"([^"\r\n]+)"|'([^'\r\n]+)'))'''
+    rb"(?im)^[ \t]*(?:\"" + _KEY_NAMES + rb"\"|'" + _KEY_NAMES + rb"'|" + _KEY_NAMES
+    + rb")[ \t]*([:=])[ \t]*(?:\"([^\"\r\n]*)\"|'([^'\r\n]*)'|([^\"'\s#][^\s#]*))"
 )
 TOKEN = re.compile(rb"(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{20,}|AKIA[A-Z0-9]{16}")
+CODE_CALL = re.compile(rb"^[A-Za-z_][A-Za-z0-9_.]*\(")
+TS_TYPE_WORDS = frozenset((b"string", b"number", b"boolean", b"unknown", b"any", b"void", b"never"))
 
 
 def git(*args):
@@ -48,9 +52,19 @@ def contains_secret(data):
     if PRIVATE_KEY.search(data) or TOKEN.search(data):
         return True
     for match in CREDENTIAL.finditer(data):
-        value = (match[1] or match[2] or match[3]).strip(b'''"' ''')
-        if value and not value.startswith((b"$", b"REPLACE_", b"<")):
-            return True
+        sep = match[1]
+        if match[2] is not None or match[3] is not None:
+            raw_val = match[2] if match[2] is not None else match[3]
+            value = raw_val.strip(b" \t")
+            if value and not value.startswith((b"$", b"REPLACE_", b"<")):
+                return True
+            continue
+        value = match[4].strip(b" \t")
+        if not value or value.startswith((b"$", b"REPLACE_", b"<")) or CODE_CALL.match(value):
+            continue
+        if sep == b":" and (value.endswith((b",", b";")) or value.lower() in TS_TYPE_WORDS):
+            continue
+        return True
     return False
 
 

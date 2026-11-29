@@ -60,9 +60,14 @@ REGISTRY = {
 MAX_BYTES = 8_000_000
 MAX_TOTAL = 64_000_000
 PRIVATE_KEY = re.compile(rb"(?m)^[ \t]*-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")
+_KEY_NAMES = rb"(?:POSTGRES_PASSWORD|MQTT_PASSWORD|password|api_key|access_token)"
 PASSWORD = re.compile(
-    rb'''(?im)^[ \t]*(?:(?:POSTGRES_PASSWORD|MQTT_PASSWORD)[ \t]*=[ \t]*([^\s#]+)|["']?(?:POSTGRES_PASSWORD|MQTT_PASSWORD|password|api_key|access_token)["']?[ \t]*[:=][ \t]*(?:"([^"\r\n]+)"|'([^'\r\n]+)'))''')
+    rb"(?im)^[ \t]*(?:\"" + _KEY_NAMES + rb"\"|'" + _KEY_NAMES + rb"'|" + _KEY_NAMES
+    + rb")[ \t]*([:=])[ \t]*(?:\"([^\"\r\n]*)\"|'([^'\r\n]*)'|([^\"'\s#][^\s#]*))"
+)
 TOKEN = re.compile(rb"(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{20,}|AKIA[A-Z0-9]{16}")
+CODE_CALL = re.compile(rb"^[A-Za-z_][A-Za-z0-9_.]*\(")
+TS_TYPE_WORDS = frozenset((b"string", b"number", b"boolean", b"unknown", b"any", b"void", b"never"))
 ACL_ERROR = re.compile(
     r"(?im)^.*(?:warning:.*(?:acl|owner|permission|group|root)|chown:|read-only file system|permission denied|"
     r"unable to open (?:acl|config)|error opening acl|acl.*(?:world.readable|invalid|incorrect|not owned|not.*(?:owner|group))|"
@@ -126,16 +131,26 @@ def forbidden(name):
 def secret_line(data):
     """Return 1-based line of a private-key, token, or literal credential match, else None.
 
-    Signature/placeholder scan only; accepts $, REPLACE_, and < placeholder prefixes
-    and requires quoted string literals for password/api_key/access_token fields.
+    Signature/placeholder scan only; accepts empty/whitespace values, $, REPLACE_, and <
+    placeholder prefixes, call expressions, and colon-delimited code/type annotations.
     """
     match = PRIVATE_KEY.search(data) or TOKEN.search(data)
     if match:
         return data[:match.start()].count(b"\n") + 1
     for match in PASSWORD.finditer(data):
-        value = (match[1] or match[2] or match[3]).strip(b'''"' ''')
-        if value and not value.startswith((b"$", b"REPLACE_", b"<")):
-            return data[:match.start()].count(b"\n") + 1
+        sep = match[1]
+        if match[2] is not None or match[3] is not None:
+            raw_val = match[2] if match[2] is not None else match[3]
+            value = raw_val.strip(b" \t")
+            if value and not value.startswith((b"$", b"REPLACE_", b"<")):
+                return data[:match.start()].count(b"\n") + 1
+            continue
+        value = match[4].strip(b" \t")
+        if not value or value.startswith((b"$", b"REPLACE_", b"<")) or CODE_CALL.match(value):
+            continue
+        if sep == b":" and (value.endswith((b",", b";")) or value.lower() in TS_TYPE_WORDS):
+            continue
+        return data[:match.start()].count(b"\n") + 1
     return None
 
 

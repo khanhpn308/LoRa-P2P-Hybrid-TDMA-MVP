@@ -91,8 +91,10 @@ class SecretScanTests(unittest.TestCase):
         )
         self.stage("login.tsx", "  password: password.trim(),\n")
         self.stage("users.tsx", "  password: newPassword,\n")
-        self.stage("api.ts", "  password: string;\n")
-        self.stage("scanner.py", 'PASSWORD = re.compile(rb"password")\n')
+        self.stage("api.ts", "  password: string;\n  password: string\n")
+        self.stage("scanner.py", 'PASSWORD = re.compile(\n    rb"password",\n)\n')
+        self.stage("generate.py", '    "POSTGRES_PASSWORD": secrets.token_hex(24)\n')
+        self.stage("compose.yaml", "      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set}\n")
         self.stage(
             "tests/integration.test.ts",
             '  access_token: "REPLACE_WITH_TEST_ACCESS_TOKEN",\n'
@@ -110,6 +112,14 @@ class SecretScanTests(unittest.TestCase):
             ('  access_token: "synthetic-access-token",\n', "synthetic-access-token"),
             ("  api_key: 'synthetic-api-key',\n", "synthetic-api-key"),
             ('  password: "it\'s-a-synthetic-secret",\n', "it's-a-synthetic-secret"),
+            ('  password: "string",\n', '"string"'),
+            ("password=synthetic-unquoted-password\n", "synthetic-unquoted-password"),
+            ("password=synthetic,123\n", "synthetic,123"),
+            ("api_key=synthetic-unquoted-key\n", "synthetic-unquoted-key"),
+            ("access_token=synthetic-unquoted-token\n", "synthetic-unquoted-token"),
+            ("POSTGRES_PASSWORD: synthetic-yaml-pg-pw\n", "synthetic-yaml-pg-pw"),
+            ("MQTT_PASSWORD: synthetic-yaml-mqtt-pw\n", "synthetic-yaml-mqtt-pw"),
+            ("password: synthetic-yaml-password\n", "synthetic-yaml-password"),
             ("MQTT_PASSWORD=synthetic-mqtt-pw\n", "synthetic-mqtt-pw"),
             (f'  token = "{ghp_token}"\n', ghp_token),
             (f'  aws = "{aws_key}"\n', aws_key),
