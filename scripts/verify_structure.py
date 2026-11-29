@@ -30,8 +30,8 @@ for path in required:
 
 if (root / "scripts/agent_harness/advanced_pack.py").is_file():
     for path in (
-        "docs/harness/ADVANCED_PACK.md",
-        "docs/QUALITY_SCORE.md",
+        "docs/agent_harness/governance/ADVANCED_PACK.md",
+        "docs/agent_harness/verification/QUALITY_SCORE.md",
         "docs/generated/db-schema.md",
     ):
         exists = (root / path).is_file()

@@ -1,4 +1,4 @@
-"""Parity and structural layout tests for Issue #452 consolidation."""
+"""Parity and structural layout tests for Issue #452/#453/#456 consolidation."""
 from __future__ import annotations
 
 import hashlib
@@ -22,18 +22,29 @@ class LayoutConsolidationParityTests(unittest.TestCase):
         for obsolete in (
             ".agents/agents/c-structural-refactor.md",
             ".agents/agents/gocars-refactor",
-            "docs/standards/firmware/c-clean-code-refactoring-standard.md",
-            "docs/standards/backend-go/GOCARS.md",
-            "docs/harness/ccars-graph-first-adoption.md",
-            "docs/harness/gocars-agy-workflow.md",
+            "docs/harness",
+            "docs/standards",
+            "docs/references/harness-engineering",
+            "docs/QUALITY_SCORE.md",
+            "docs/development/firmware/C_CODING_STANDARD_V2.md",
+            "docs/development/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md",
+            "docs/development/coding-standards.md",
+            "docs/development/firmware/ESP32_LORA_ENGINEERING_PLAYBOOK.md",
+            "docs/development/firmware/ESP32_SKILL_GAP_ANALYSIS_PLAN.md",
+            "docs/development/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V1.0.md",
+            "docs/audits/firmware/C_STANDARD_SOURCE_TRACEABILITY.md",
+            "docs/audits/firmware/UPSTREAM_SKILL_AUDIT_ISSUE_102.md",
+            "docs/adr/0005-verified-bounded-mandatory-rule-partitions.md",
+            "docs/verification/agent-conformance-scenarios.md",
+            "docs/verification/harness-pr-review-acceptance.md",
         ):
-            self.assertFalse((REPO_ROOT / obsolete).exists(), f"Obsolete file still exists: {obsolete}")
+            self.assertFalse((REPO_ROOT / obsolete).exists(), f"Obsolete path still exists: {obsolete}")
         self.assertEqual(
-            sorted(p.name for p in (REPO_ROOT / "docs/standards/firmware").glob("*.md")),
+            sorted(p.name for p in (REPO_ROOT / "docs/agent_harness/standards/firmware").glob("*.md")),
             ["C_CODING_STANDARD_V2.md"],
         )
         self.assertEqual(
-            sorted(p.name for p in (REPO_ROOT / "docs/standards/backend-go").glob("*.md")),
+            sorted(p.name for p in (REPO_ROOT / "docs/agent_harness/standards/backend-go").glob("*.md")),
             ["GO_BACKEND_ENGINEERING_STANDARD_V2.md"],
         )
         for rel in (
@@ -41,14 +52,27 @@ class LayoutConsolidationParityTests(unittest.TestCase):
             ".agents/agents/worker.md",
             ".agents/agents/auditor.md",
             ".agents/skills/README.md",
-            "docs/harness/README.md",
-            "docs/harness/standards-migration.md",
-            "docs/harness/provider-decision.md",
-            "docs/harness/harness-fast-lane.md",
-            "docs/harness/harness-quality-gates.md",
-            "docs/standards/coding-standards.md",
-            "docs/standards/firmware/C_CODING_STANDARD_V2.md",
-            "docs/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md",
+            "docs/README.md",
+            "docs/agent_harness/README.md",
+            "docs/agent_harness/standards/standards-migration.md",
+            "docs/agent_harness/standards/coding-standards.md",
+            "docs/agent_harness/standards/firmware/C_CODING_STANDARD_V2.md",
+            "docs/agent_harness/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md",
+            "docs/agent_harness/governance/provider-decision.md",
+            "docs/agent_harness/governance/ADVANCED_PACK.md",
+            "docs/agent_harness/governance/HARNESS_SPEC.md",
+            "docs/agent_harness/governance/HARNESS_MASTER_PLAN.md",
+            "docs/agent_harness/governance/PATTERN_ASSESSMENT.md",
+            "docs/agent_harness/governance/adr/0005-verified-bounded-mandatory-rule-partitions.md",
+            "docs/agent_harness/workflows/harness-fast-lane.md",
+            "docs/agent_harness/workflows/harness-quality-gates.md",
+            "docs/agent_harness/knowledge/firmware/ESP32_LORA_ENGINEERING_PLAYBOOK.md",
+            "docs/agent_harness/knowledge/firmware/ESP32_SKILL_GAP_ANALYSIS_PLAN.md",
+            "docs/agent_harness/references/harness-engineering/REFERENCE_INDEX.md",
+            "docs/agent_harness/verification/QUALITY_SCORE.md",
+            "docs/agent_harness/state/features/schema.json",
+            "docs/agent_harness/archive/phase-01/EVIDENCE_MANIFEST.json",
+            "docs/agent_harness/archive/standards/GO_BACKEND_ENGINEERING_STANDARD_V1.0.md",
         ):
             path = REPO_ROOT / rel
             self.assertTrue(path.is_file(), f"Missing canonical file: {rel}")
@@ -61,31 +85,18 @@ class LayoutConsolidationParityTests(unittest.TestCase):
     def test_normative_standards_hashes_and_pointer_non_duplication(self):
         from verification import standards_policy
 
-        c_std = (REPO_ROOT / "docs/standards/firmware/C_CODING_STANDARD_V2.md").read_bytes()
-        go_std = (REPO_ROOT / "docs/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md").read_bytes()
+        c_std = (REPO_ROOT / "docs/agent_harness/standards/firmware/C_CODING_STANDARD_V2.md").read_bytes()
+        go_std = (REPO_ROOT / "docs/agent_harness/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md").read_bytes()
         self.assertEqual(
             hashlib.sha256(c_std).hexdigest(),
-            "732e65e646483b56cb8f1a2bf8693354bc915ea1f2d905b52b53dcd539668f90",
+            "23e1daf7225522ae6619ce051fdff048fc3c6c01910e566d0251bc11df711609",
         )
         self.assertEqual(
             hashlib.sha256(go_std).hexdigest(),
-            "506b78c4f16f885687e5af32ad642955e2362971859a731f01df6b68ecb4d222",
+            "4d961a22ec6d2f5b8147c284972370324092c6c1124bbace933fc969dccd969d",
         )
         self.assertEqual(len(standards_policy.parse_standard(c_std, "C")), 112)
         self.assertEqual(len(standards_policy.parse_standard(go_std, "GO")), 156)
-
-        # Retained pointers in docs/development/ must contain zero active rule tables
-        for ptr in (
-            "docs/development/firmware/C_CODING_STANDARD_V2.md",
-            "docs/development/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md",
-            "docs/development/coding-standards.md",
-        ):
-            text = (REPO_ROOT / ptr).read_text(encoding="utf-8")
-            self.assertLessEqual(len(text.splitlines()), 10)
-            self.assertNotIn("| GOV-001 |", text)
-            self.assertNotIn("| GGS-001 |", text)
-            self.assertNotIn("| CPL-001 |", text)
-            self.assertNotIn("| GPL-001 |", text)
 
     def test_canonical_package_imports_and_cli_wrappers_parity(self):
         from core import agent_context, cli, orchestrator, run, scope, snapshot
@@ -105,11 +116,11 @@ class LayoutConsolidationParityTests(unittest.TestCase):
         self.assertEqual(
             standards_policy.STANDARDS,
             {
-                "C": "docs/standards/firmware/C_CODING_STANDARD_V2.md",
-                "GO": "docs/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md",
+                "C": "docs/agent_harness/standards/firmware/C_CODING_STANDARD_V2.md",
+                "GO": "docs/agent_harness/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md",
             },
         )
-        self.assertIn("docs/standards/firmware/C_CODING_STANDARD_V2.md", snapshot.REFERENCES)
+        self.assertIn("docs/agent_harness/standards/firmware/C_CODING_STANDARD_V2.md", snapshot.REFERENCES)
         for mod in (
             agent_context, cli, orchestrator, run, scope, snapshot,
             improvement, overhead, observability, feature_state, journal,
@@ -151,9 +162,9 @@ class LayoutConsolidationParityTests(unittest.TestCase):
             subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
             for rel in (
                 "AGENTS.md",
-                "docs/standards/firmware/C_CODING_STANDARD_V2.md",
-                "docs/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md",
-                "docs/harness/README.md",
+                "docs/agent_harness/standards/firmware/C_CODING_STANDARD_V2.md",
+                "docs/agent_harness/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md",
+                "docs/agent_harness/README.md",
             ):
                 dst = repo / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
@@ -177,7 +188,7 @@ class LayoutConsolidationParityTests(unittest.TestCase):
             self.assertFalse(any(r.startswith(("RTOS-", "MEM-", "RAD-")) for r in go_sel["selected_ids"]))
 
             docs_sel = standards_policy.select_rules(
-                repo, ["docs/harness/README.md"], base="HEAD"
+                repo, ["docs/agent_harness/README.md"], base="HEAD"
             )
             self.assertEqual(docs_sel["selected_ids"], [])
 
@@ -192,10 +203,35 @@ class LayoutConsolidationParityTests(unittest.TestCase):
             ".agents/**",
             "scripts/agent_harness/**",
             "tests/agent_harness/**",
+            "docs/agent_harness/**",
             "docs/harness/**",
             "docs/standards/**",
+            "docs/references/harness-engineering/**",
+            "docs/QUALITY_SCORE.md",
+            "docs/development/coding-standards.md",
+            "docs/development/firmware/C_CODING_STANDARD_V2.md",
+            "docs/development/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md",
         ):
             self.assertIn(required, paths)
+
+        from verification import check as check_mod
+        planned = [s.check_id for s in check_mod.plan_checks(["scripts/agent_harness/verification/advanced_pack.py"], profile="quick")]
+        self.assertIn("advanced-pack-freshness", planned)
+        for retired_harness in (
+            "docs/harness/README.md",
+            "docs/standards/coding-standards.md",
+            "docs/development/harness-fast-lane.md",
+            "docs/development/harness-quality-gates.md",
+            "docs/development/harness-pr-review.md",
+        ):
+            self.assertIn(
+                "harness-compile",
+                [s.check_id for s in check_mod.plan_checks([retired_harness], profile="quick")],
+            )
+        self.assertIn(
+            "advanced-pack-freshness",
+            [s.check_id for s in check_mod.plan_checks(["docs/QUALITY_SCORE.md"], profile="quick")],
+        )
 
 
 if __name__ == "__main__":

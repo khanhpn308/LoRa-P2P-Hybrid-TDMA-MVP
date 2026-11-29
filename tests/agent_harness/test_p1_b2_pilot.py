@@ -249,7 +249,7 @@ class ArchivedRunbookStaticTests(unittest.TestCase):
     def runbook_text():
         return (
             pathlib.Path(__file__).resolve().parents[2]
-            / "docs" / "harness" / "archive" / "agy-supervised-pilot.md"
+            / "docs" / "agent_harness" / "archive" / "agy-supervised-pilot.md"
         ).read_text(encoding="utf-8")
 
     def test_receipt_validator_python_is_syntactically_valid(self):

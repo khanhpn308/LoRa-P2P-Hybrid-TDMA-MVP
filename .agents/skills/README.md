@@ -1,6 +1,6 @@
 # Repository Skills Extension Point
 
-**Status:** Extension point only — **no third-party skills are installed or automatically activated** (`AGENTS.md §5`, [ESP32_SKILL_GAP_ANALYSIS_PLAN.md](../../docs/development/firmware/ESP32_SKILL_GAP_ANALYSIS_PLAN.md)).
+**Status:** Extension point only — **no third-party skills are installed or automatically activated** (`AGENTS.md §5`, [ESP32_SKILL_GAP_ANALYSIS_PLAN.md](../../docs/agent_harness/knowledge/firmware/ESP32_SKILL_GAP_ANALYSIS_PLAN.md)).
 
 ## Governance & Policy
 

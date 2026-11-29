@@ -1353,7 +1353,7 @@ def session_start(
             if control_run is not None:
                 control_rounds = journal.list_control_rounds(control_run["run_id"])
 
-    default_export = root / "docs" / "harness" / "features" / f"issue-{issue}.json"
+    default_export = root / "docs" / "agent_harness" / "state" / "features" / f"issue-{issue}.json"
     source_file = feature_file if feature_file is not None else (default_export if default_export.is_file() else None)
     if stored_doc is None and source_file is not None:
         raw_doc = load_feature_doc(source_file)

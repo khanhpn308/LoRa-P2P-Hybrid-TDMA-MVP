@@ -1876,10 +1876,10 @@ def inspect_pr_feature_state(
     changed_feature_paths = [
         f.get("filename", "")
         for f in pr_data.get("files", [])
-        if re.fullmatch(r"docs/harness/features/issue-[1-9][0-9]*\.json", f.get("filename", ""))
+        if re.fullmatch(r"docs/agent_harness/state/features/issue-[1-9][0-9]*\.json", f.get("filename", ""))
     ]
     if not changed_feature_paths and linked_issue and linked_issue.get("number"):
-        candidate_rel = f"docs/harness/features/issue-{linked_issue['number']}.json"
+        candidate_rel = f"docs/agent_harness/state/features/issue-{linked_issue['number']}.json"
         if (candidate_repo / candidate_rel).is_file():
             changed_feature_paths = [candidate_rel]
     if not changed_feature_paths:

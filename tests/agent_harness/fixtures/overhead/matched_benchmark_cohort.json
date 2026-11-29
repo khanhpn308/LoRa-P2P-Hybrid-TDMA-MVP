@@ -3,7 +3,7 @@
   "benchmark_id": "P08E-COHORT-MATCHED-V1",
   "mode": "CONTROLLED_FIXTURE",
   "repetitions": 3,
-  "p01_protocol_ref": "docs/harness/phase-01/HARNESS_BASELINE_REPORT.md#7-wp-f--benchmark-protocol--metric-specifications-harness_specmd-73--od-06",
+  "p01_protocol_ref": "docs/agent_harness/archive/phase-01/HARNESS_BASELINE_REPORT.md#7-wp-f--benchmark-protocol--metric-specifications-harness_specmd-73--od-06",
   "real_productivity_gain_claimed": false,
   "live_provider_evaluation": "NOT_VERIFIED",
   "human_review_bandwidth_measured": false,

@@ -8,10 +8,9 @@
 # Repository governance and architecture
 /.github/ @khanhpn308
 /.agents/ @khanhpn308
+/docs/agent_harness/ @khanhpn308
 /docs/architecture/ @khanhpn308
 /docs/development/ @khanhpn308
-/docs/harness/ @khanhpn308
-/docs/standards/ @khanhpn308
 /docs/requirements/ @khanhpn308
 /docs/verification/ @khanhpn308
 

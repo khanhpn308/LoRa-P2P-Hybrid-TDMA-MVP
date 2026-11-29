@@ -2263,7 +2263,7 @@ class PRReviewCLITests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
-            feat_dir = repo / "docs" / "harness" / "features"
+            feat_dir = repo / "docs" / "agent_harness" / "state" / "features"
             feat_dir.mkdir(parents=True)
             doc = fs.create_feature_doc(
                 429,
@@ -2330,7 +2330,7 @@ class PRReviewCLITests(unittest.TestCase):
 
             pr_data = {
                 "head_sha": "2" * 40,
-                "files": [{"filename": "docs/harness/features/issue-429.json"}],
+                "files": [{"filename": "docs/agent_harness/state/features/issue-429.json"}],
             }
             summary = pr_review.inspect_pr_feature_state(repo, pr_data, {"number": 429})
             self.assertEqual(summary["status"], "VALID")

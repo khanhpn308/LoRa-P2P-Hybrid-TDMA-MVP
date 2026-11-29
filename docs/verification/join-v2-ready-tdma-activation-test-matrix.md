@@ -3,7 +3,7 @@
 **Document ID:** `DOC-JOIN-V2-READY-ACT-002`
 **Status:** `DRAFT_FOR_OWNER_REVIEW` · `IMPLEMENTATION_READY=NO` · `G2=NOT_VERIFIED`
 **Parent / Tracking:** Issue #136, Umbrella #125, G2 Compatibility #127.
-**Related Documents:** [Activation Design](join-v2-ready-tdma-activation-design.md), [Acceptance Gates](acceptance-gates.md), [Harness Quality Gates](../development/harness-quality-gates.md).
+**Related Documents:** [Activation Design](join-v2-ready-tdma-activation-design.md), [Acceptance Gates](acceptance-gates.md), [Harness Quality Gates](../agent_harness/workflows/harness-quality-gates.md).
 
 ---
 

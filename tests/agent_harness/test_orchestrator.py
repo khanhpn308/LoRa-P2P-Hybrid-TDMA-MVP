@@ -188,6 +188,21 @@ class OrchestratorControlPlaneTests(unittest.TestCase):
                 },
                 require_protected_approval=True,
             )
+        for protected_scope in (
+            "docs/agent_harness/",
+            "docs/agent_harness/workflows/harness-fast-lane.md",
+            "docs/harness/README.md",
+            "docs/standards/coding-standards.md",
+        ):
+            with self.subTest(protected_scope=protected_scope):
+                with self.assertRaises(orchestrator.AdmissionError):
+                    self._admit(
+                        issue_data={
+                            "state": "OPEN",
+                            "body": f"## Target Directories (allowed paths)\n- `{protected_scope}`\n",
+                        },
+                        require_protected_approval=True,
+                    )
 
         # Dirty AGENTS.md blocks G0
         (self.repo / "AGENTS.md").write_text("tampered\n", encoding="utf-8")

@@ -623,8 +623,8 @@ def verify_advanced_pack(repo: pathlib.Path) -> dict[str, Any]:
     repo_root = repo.resolve(strict=True)
     failures: list[str] = []
 
-    adv_path = repo_root / "docs" / "harness" / "ADVANCED_PACK.md"
-    qs_path = repo_root / "docs" / "QUALITY_SCORE.md"
+    adv_path = repo_root / "docs" / "agent_harness" / "governance" / "ADVANCED_PACK.md"
+    qs_path = repo_root / "docs" / "agent_harness" / "verification" / "QUALITY_SCORE.md"
     db_path = repo_root / "docs" / "generated" / "db-schema.md"
 
     for p in (adv_path, qs_path, db_path):
@@ -667,7 +667,7 @@ def verify_advanced_pack(repo: pathlib.Path) -> dict[str, Any]:
     if db_check["status"] != "PASS":
         failures.append(f"DB schema freshness failed: {db_check['reason']}")
 
-    exp_log_path = repo_root / "docs" / "harness" / "EXPERIMENT_LOG.md"
+    exp_log_path = repo_root / "docs" / "agent_harness" / "verification" / "EXPERIMENT_LOG.md"
     _reject_symlink(exp_log_path, exp_log_path.name)
     if exp_log_path.is_file():
         exp_text = exp_log_path.read_text(encoding="utf-8")
@@ -676,7 +676,7 @@ def verify_advanced_pack(repo: pathlib.Path) -> dict[str, Any]:
                 failures.append(f"EXPERIMENT_LOG.md missing required marker: {required_exp_marker}")
         failures.extend(validate_markdown_links(repo_root, exp_log_path))
 
-    overhead_path = repo_root / "docs" / "harness" / "OVERHEAD_EVALUATION.md"
+    overhead_path = repo_root / "docs" / "agent_harness" / "verification" / "OVERHEAD_EVALUATION.md"
     _reject_symlink(overhead_path, overhead_path.name)
     if overhead_path.is_file():
         ovh_text = overhead_path.read_text(encoding="utf-8")

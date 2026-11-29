@@ -69,7 +69,7 @@ class CheckMatrixAndExecutionTests(unittest.TestCase):
         self.assertIn("firmware-gateway-build", fw_checks)
         self.assertNotIn("go-test", fw_checks)
 
-        adv_checks = [s.check_id for s in check_mod.plan_checks(["docs/QUALITY_SCORE.md"], profile="quick")]
+        adv_checks = [s.check_id for s in check_mod.plan_checks(["docs/agent_harness/verification/QUALITY_SCORE.md"], profile="quick")]
         self.assertEqual(adv_checks, ["verify-structure", "advanced-pack-freshness"])
 
         mig_checks = [s.check_id for s in check_mod.plan_checks(["backend-go/migrations/000010_demo.up.sql"], profile="quick")]

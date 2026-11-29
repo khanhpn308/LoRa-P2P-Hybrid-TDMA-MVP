@@ -3,7 +3,7 @@
 > **Document Status:** `VERIFIED_FOR_REVIEW` / `AUDIT_READY`  
 > **Source Issue:** [#13](https://github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/issues/13)  
 > **Wave:** Wave 2 · **Project Gate:** `G3: Embedded`  
-> **Governing Standards:** [C Coding Standard v2](../../docs/development/firmware/C_CODING_STANDARD_V2.md) (Owner #137)  
+> **Governing Standards:** [C Coding Standard v2](../agent_harness/standards/firmware/C_CODING_STANDARD_V2.md) (Owner #137)
 > **Architecture Authorities:** [ADR-0001](../../docs/adr/0001-hybrid-tdma.md), [ADR-0003](../../docs/adr/0003-esp-idf-v6-1.md), [ADR-0004](../../docs/adr/0004-theoretical-timing-guard-budget.md), [PR #198](https://github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/pull/198), [PR #200](../../docs/architecture/backlog-rebaseline-ledger.md), [PR #212](https://github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/pull/212)
 
 ---

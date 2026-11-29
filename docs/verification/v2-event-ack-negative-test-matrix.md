@@ -3,7 +3,7 @@
 **Document ID:** `DOC-VERIF-V2-EVENT-ACK-002`
 **Status:** `DRAFT_FOR_OWNER_REVIEW` · `IMPLEMENTATION_READY=NO` · `G2=NOT_VERIFIED`
 **Parent / Tracking:** Issue #177 (Agent 1), Umbrella #125, Child Architecture #126, Integration Gate #127.
-**Related Documents:** [Compatibility Review & Protocol Invariants](v2-event-ack-compatibility-review.md), [Acceptance Gates](acceptance-gates.md), [Harness Quality Gates](../development/harness-quality-gates.md), [RF Timing Methodology](rf-timing-methodology-and-harness.md), [Join V2 Test Matrix](join-v2-ready-tdma-activation-test-matrix.md).
+**Related Documents:** [Compatibility Review & Protocol Invariants](v2-event-ack-compatibility-review.md), [Acceptance Gates](acceptance-gates.md), [Harness Quality Gates](../agent_harness/workflows/harness-quality-gates.md), [RF Timing Methodology](rf-timing-methodology-and-harness.md), [Join V2 Test Matrix](join-v2-ready-tdma-activation-test-matrix.md).
 
 ---
 

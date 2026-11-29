@@ -23,28 +23,13 @@ except ImportError:
     from verification import standards_policy
 
 # Control paths take precedence over the ordinary Markdown fast path.
+# Retired legacy Harness paths remain protected so duplicate reintroduction cannot bypass gates.
 POLICY_FILES = {
     ".github/copilot-instructions.md",
-    "docs/harness/harness-fast-lane.md",
-    "docs/harness/harness-quality-gates.md",
-    "docs/harness/harness-pr-review.md",
-    "docs/harness/harness-onboarding.md",
-    "docs/harness/harness-mcp-onboarding.md",
-    "docs/harness/provider-decision.md",
-    "docs/harness/standards-migration.md",
-    "docs/harness/ai_task_start_protocol.md",
-    "docs/harness/ccars-graph-first-adoption.md",
-    "docs/harness/gocars-agy-workflow.md",
-    "docs/harness/archive/agent-harness-firmware.md",
-    "docs/harness/archive/agent-harness-p1.md",
-    "docs/harness/archive/agy-native-coordinator-sop.md",
-    "docs/harness/archive/agy-supervised-pilot.md",
-    "docs/harness/archive/harness-automatic-issue.md",
-    "docs/standards/firmware/c-clean-code-refactoring-standard.md",
-    "docs/standards/firmware/c_coding_standard_v2.md",
-    "docs/standards/backend-go/go_backend_engineering_standard_v2.md",
-    "docs/standards/backend-go/gocars.md",
-    "docs/standards/coding-standards.md",
+    "docs/quality_score.md",
+    "docs/development/coding-standards.md",
+    "docs/development/firmware/c_coding_standard_v2.md",
+    "docs/development/backend-go/go_backend_engineering_standard_v2.md",
     "docs/development/harness-fast-lane.md",
     "docs/development/harness-quality-gates.md",
     "docs/development/ai_task_start_protocol.md",
@@ -52,11 +37,11 @@ POLICY_FILES = {
     "docs/development/agy-supervised-pilot.md",
     "docs/development/c-clean-code-refactoring-standard.md",
     "docs/development/ccars-graph-first-adoption.md",
-    "docs/development/firmware/c_coding_standard_v2.md",
-    "docs/development/backend-go/go_backend_engineering_standard_v2.md",
 }
 POLICY_PREFIXES = (".agents/", ".agent-harness/", ".codex/",
-                   ".github/instructions/", "scripts/agent_harness/")
+                   ".github/instructions/", "scripts/agent_harness/",
+                   "docs/agent_harness/", "docs/harness/", "docs/standards/",
+                   "docs/references/harness-engineering/")
 
 REGISTRY = {
     "SECRET-SCAN": ("P0", "all"),

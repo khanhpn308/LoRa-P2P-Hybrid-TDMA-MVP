@@ -212,7 +212,7 @@ class FeatureStateUnitTests(unittest.TestCase):
     def test_schema_file_exists_and_matches_exported_top_level_keys(self):
         schema_path = (
             pathlib.Path(__file__).resolve().parents[2]
-            / "docs" / "harness" / "features" / "schema.json"
+            / "docs" / "agent_harness" / "state" / "features" / "schema.json"
         )
         schema = json.loads(schema_path.read_text(encoding="utf-8"))
         doc = self._new_doc()

@@ -3,7 +3,7 @@
 **Document ID:** `DOC-VERIF-V2-MAINT-BCN-HEALTH-002`
 **Status:** `DRAFT_FOR_OWNER_REVIEW` · `IMPLEMENTATION_READY=NO` · `G2=NOT_VERIFIED`
 **Parent Tracking:** Issue #178 (Agent 2 Work Package), Parent Issue #127, Umbrella Issue #125, Architecture Child Issue #126.
-**Related Documents:** [Compatibility Dossier](v2-maintenance-beacon-health-compatibility.md), [Acceptance Gates](acceptance-gates.md), [Harness Quality Gates](../development/harness-quality-gates.md), [Post-Join Activation Test Matrix](join-v2-ready-tdma-activation-test-matrix.md), [RF Timing Methodology](rf-timing-methodology-and-harness.md).
+**Related Documents:** [Compatibility Dossier](v2-maintenance-beacon-health-compatibility.md), [Acceptance Gates](acceptance-gates.md), [Harness Quality Gates](../agent_harness/workflows/harness-quality-gates.md), [Post-Join Activation Test Matrix](join-v2-ready-tdma-activation-test-matrix.md), [RF Timing Methodology](rf-timing-methodology-and-harness.md).
 
 ---
 

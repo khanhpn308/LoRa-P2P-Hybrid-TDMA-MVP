@@ -292,7 +292,7 @@ def eval_pr02_architecture_contract(
     """PR-02 ARCHITECTURE/CONTRACT: Approved ADR, versioned contracts/ compatibility."""
     files = list(changed_files)
     contract_paths = [f for f in files if f.startswith("contracts/")]
-    adr_paths = [f for f in files if f.startswith("docs/adr/")]
+    adr_paths = [f for f in files if f.startswith(("docs/adr/", "docs/agent_harness/governance/adr/"))]
     arch_paths = [f for f in files if f.startswith("docs/architecture/") or f.startswith("docs/requirements/")]
 
     touched = contract_paths + adr_paths + arch_paths
