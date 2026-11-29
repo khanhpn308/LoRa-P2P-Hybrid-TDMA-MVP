@@ -177,7 +177,7 @@ def secret_line(data, path=None):
 # Wildcard directory exemptions, keyword exemptions, missing repository context, unreadable
 # files, and hash mismatches all fail closed to full infra+mqtt routing.
 STANDALONE_TOOLING_INTEGRATION_TESTS = {
-    "tests/integration/test_verify_no_secrets.py": "baeff27e2a0a89b7b05265bdbe5d87f09954cbb235dce904c75b5bfd7d2ffd2c",
+    "tests/integration/test_verify_no_secrets.py": "bcb1b3c9e87b3927182c35874b42ebd36c8e826f2c76fea2fc3fb805e3e76703",
 }
 
 
