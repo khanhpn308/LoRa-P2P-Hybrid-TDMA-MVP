@@ -1,3 +1,4 @@
+import gc
 import hashlib
 import json
 import os
@@ -6,7 +7,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+import warnings
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "scripts" / "agent_harness"))
@@ -335,6 +338,7 @@ class TestOverheadEvaluation(unittest.TestCase):
             # 2. Two concurrent threads calling default admit_run (no max_active_global arg) on different Issues
             barrier = threading.Barrier(2)
             outcomes: list[tuple[str, str]] = []
+            unexpected_errors: list[tuple[int, str, str]] = []
             lock = threading.Lock()
 
             def _worker(repo: pathlib.Path, base_sha: str, issue: int, ev_sub: str) -> None:
@@ -366,23 +370,186 @@ class TestOverheadEvaluation(unittest.TestCase):
                 except (StateConflict, orchestrator.AdmissionError) as exc:
                     with lock:
                         outcomes.append(("REJECTED", str(exc)))
+                except BaseException as exc:
+                    with lock:
+                        unexpected_errors.append((issue, type(exc).__name__, str(exc)))
 
-            t1 = threading.Thread(target=_worker, args=(repo1, base1, 44595, "run1"))
-            t2 = threading.Thread(target=_worker, args=(repo2, base2, 44596, "run2"))
-            t1.start()
-            t2.start()
-            t1.join(timeout=30)
-            t2.join(timeout=30)
+            with warnings.catch_warnings(record=True) as caught_warnings:
+                warnings.simplefilter("always", ResourceWarning)
+                t1 = threading.Thread(target=_worker, args=(repo1, base1, 44595, "run1"))
+                t2 = threading.Thread(target=_worker, args=(repo2, base2, 44596, "run2"))
+                t1.start()
+                t2.start()
+                t1.join(timeout=30)
+                t2.join(timeout=30)
+                self.assertFalse(t1.is_alive())
+                self.assertFalse(t2.is_alive())
+                gc.collect()
 
+            self.assertEqual(unexpected_errors, [])
+            resource_warnings = [w for w in caught_warnings if issubclass(w.category, ResourceWarning)]
+            self.assertEqual(resource_warnings, [], [str(w.message) for w in resource_warnings])
             self.assertEqual(len(outcomes), 2)
             admitted_list = [o for o in outcomes if o[0] == "ADMITTED"]
             rejected_list = [o for o in outcomes if o[0] == "REJECTED"]
             self.assertEqual(len(admitted_list), 1, outcomes)
             self.assertEqual(len(rejected_list), 1, outcomes)
+            self.assertEqual(j_path.stat().st_mode & 0o777, 0o600)
             with Journal(j_path) as journal:
                 active = journal.active_control_runs()
                 self.assertEqual(len(active), 1)
                 self.assertEqual(active[0]["run_id"], admitted_list[0][1])
+                self.assertEqual(journal.db.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
+                self.assertEqual(journal.db.execute("PRAGMA synchronous").fetchone()[0], 2)
+                self.assertEqual(journal.db.execute("PRAGMA busy_timeout").fetchone()[0], 15000)
+                self.assertEqual(journal.db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+
+    def test_repeated_concurrent_admissions_fresh_existing_and_cross_process(self) -> None:
+        stub_task = {
+            "task_id": "CONCURRENT-WIP1-REPEAT",
+            "workload_spec": {
+                "target_file": "docs/routing_note.md",
+                "initial_content": "# WIP=1 Repeated Concurrency Test\n",
+                "check_script": "import sys\nsys.exit(0)\n",
+            },
+        }
+        with tempfile.TemporaryDirectory(prefix="p08e-concurrent-repeat-") as tmp:
+            tmp_p = pathlib.Path(tmp)
+            repo1, base1 = overhead._init_disposable_task_repo(tmp_p, "r1", stub_task, 44601)
+            repo2, base2 = overhead._init_disposable_task_repo(tmp_p, "r2", stub_task, 44602)
+
+            for pre_init in (False, True):
+                for rep in range(3):
+                    j_path = tmp_p / f"journal-{pre_init}-{rep}.sqlite"
+                    ev_dir = tmp_p / f"ev-{pre_init}-{rep}"
+                    if pre_init:
+                        with Journal(j_path):
+                            pass
+                    barrier = threading.Barrier(2)
+                    outcomes: list[tuple[str, str]] = []
+                    unexpected_errors: list[tuple[int, str, str]] = []
+                    lock = threading.Lock()
+
+                    def _worker(repo: pathlib.Path, base_sha: str, issue: int, ev_sub: str) -> None:
+                        barrier.wait(timeout=10)
+                        try:
+                            res = orchestrator.admit_run(
+                                repo=repo,
+                                issue=issue,
+                                journal_path=j_path,
+                                base_sha=base_sha,
+                                issue_data={
+                                    "state": "OPEN",
+                                    "title": f"Concurrent {issue}",
+                                    "body": "## Target Directories (allowed paths)\n- `docs/routing_note.md`\n",
+                                },
+                                approval={"status": "FIXTURE_APPROVED", "approved_by": "p08e-wip-test"},
+                                policy=orchestrator.build_run_policy(approved_by="p08e-wip-test"),
+                                check_profile="quick",
+                                maker_provider="fixture",
+                                checker_provider="fixture",
+                                capability_overrides={"fixture_maker": True, "fixture_checker": True},
+                                require_isolated_worktree=False,
+                                require_protected_approval=False,
+                                allow_fixture_mode=True,
+                                evidence_dir=ev_dir / ev_sub,
+                            )
+                            with lock:
+                                outcomes.append(("ADMITTED", res["run"]["run_id"]))
+                        except (StateConflict, orchestrator.AdmissionError) as exc:
+                            with lock:
+                                outcomes.append(("REJECTED", str(exc)))
+                        except BaseException as exc:
+                            with lock:
+                                unexpected_errors.append((issue, type(exc).__name__, str(exc)))
+
+                    with warnings.catch_warnings(record=True) as caught_warnings:
+                        warnings.simplefilter("always", ResourceWarning)
+                        t1 = threading.Thread(target=_worker, args=(repo1, base1, 44601, "run1"))
+                        t2 = threading.Thread(target=_worker, args=(repo2, base2, 44602, "run2"))
+                        t1.start()
+                        t2.start()
+                        t1.join(timeout=30)
+                        t2.join(timeout=30)
+                        self.assertFalse(t1.is_alive())
+                        self.assertFalse(t2.is_alive())
+                        gc.collect()
+
+                    self.assertEqual(unexpected_errors, [], (pre_init, rep, unexpected_errors))
+                    resource_warnings = [w for w in caught_warnings if issubclass(w.category, ResourceWarning)]
+                    self.assertEqual(resource_warnings, [], [str(w.message) for w in resource_warnings])
+                    admitted = [o for o in outcomes if o[0] == "ADMITTED"]
+                    rejected = [o for o in outcomes if o[0] == "REJECTED"]
+                    self.assertEqual(len(admitted), 1, (pre_init, rep, outcomes))
+                    self.assertEqual(len(rejected), 1, (pre_init, rep, outcomes))
+                    with Journal(j_path) as journal:
+                        active = journal.active_control_runs()
+                        self.assertEqual(len(active), 1)
+                        self.assertEqual(active[0]["run_id"], admitted[0][1])
+                        self.assertEqual(journal.db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+
+            # Cross-process concurrent admit_run on a fresh shared database
+            proc_j = tmp_p / "journal-cross-proc.sqlite"
+            proc_ev = tmp_p / "ev-cross-proc"
+            start_at = time.time() + 0.35
+            child_script = (
+                "import json, pathlib, sys, time\n"
+                f"sys.path.insert(0, {str(REPO_ROOT / 'scripts' / 'agent_harness')!r})\n"
+                "from core import orchestrator\n"
+                "from state.journal import StateConflict\n"
+                "repo = pathlib.Path(sys.argv[1])\n"
+                "base_sha = sys.argv[2]\n"
+                "issue = int(sys.argv[3])\n"
+                "j_path = pathlib.Path(sys.argv[4])\n"
+                "ev_dir = pathlib.Path(sys.argv[5])\n"
+                "start_at = float(sys.argv[6])\n"
+                "while time.time() < start_at:\n"
+                "    time.sleep(0.005)\n"
+                "try:\n"
+                "    res = orchestrator.admit_run(\n"
+                "        repo=repo, issue=issue, journal_path=j_path, base_sha=base_sha,\n"
+                "        issue_data={'state': 'OPEN', 'title': f'Proc {issue}', 'body': '## Target Directories (allowed paths)\\n- `docs/routing_note.md`\\n'},\n"
+                "        approval={'status': 'FIXTURE_APPROVED', 'approved_by': 'p08e-wip-test'},\n"
+                "        policy=orchestrator.build_run_policy(approved_by='p08e-wip-test'),\n"
+                "        check_profile='quick', maker_provider='fixture', checker_provider='fixture',\n"
+                "        capability_overrides={'fixture_maker': True, 'fixture_checker': True},\n"
+                "        require_isolated_worktree=False, require_protected_approval=False,\n"
+                "        allow_fixture_mode=True, evidence_dir=ev_dir,\n"
+                "    )\n"
+                "    print(json.dumps({'status': 'ADMITTED', 'run_id': res['run']['run_id']}))\n"
+                "except (StateConflict, orchestrator.AdmissionError) as exc:\n"
+                "    print(json.dumps({'status': 'REJECTED', 'error': str(exc)}))\n"
+            )
+            env = dict(os.environ)
+            env["PYTHONWARNINGS"] = "error::ResourceWarning"
+            p1 = subprocess.Popen(
+                [sys.executable, "-c", child_script, str(repo1), base1, "44601", str(proc_j), str(proc_ev / "p1"), str(start_at)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            p2 = subprocess.Popen(
+                [sys.executable, "-c", child_script, str(repo2), base2, "44602", str(proc_j), str(proc_ev / "p2"), str(start_at)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            out1, err1 = p1.communicate(timeout=30)
+            out2, err2 = p2.communicate(timeout=30)
+            self.assertEqual(p1.returncode, 0, (out1, err1))
+            self.assertEqual(p2.returncode, 0, (out2, err2))
+            proc_outcomes = [json.loads(out1.strip()), json.loads(out2.strip())]
+            admitted_procs = [o for o in proc_outcomes if o["status"] == "ADMITTED"]
+            rejected_procs = [o for o in proc_outcomes if o["status"] == "REJECTED"]
+            self.assertEqual(len(admitted_procs), 1, proc_outcomes)
+            self.assertEqual(len(rejected_procs), 1, proc_outcomes)
+            with Journal(proc_j) as journal:
+                active = journal.active_control_runs()
+                self.assertEqual(len(active), 1)
+                self.assertEqual(active[0]["run_id"], admitted_procs[0]["run_id"])
+                self.assertEqual(journal.db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
 
 
 if __name__ == "__main__":

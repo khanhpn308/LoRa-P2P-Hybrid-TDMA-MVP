@@ -5,20 +5,31 @@ SQLite is local Host state, NOT the application's PostgreSQL database.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
+import errno
+import fcntl
 import hashlib
 import hmac
 import json
 import os
 import re
 import sqlite3
+import threading
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 MAX_SIGNAL_ROWS = 500
 MAX_QUERY_LIMIT = 200
 MAX_FINDING_CHARS = 1000
 MAX_EXCERPT_CHARS = 4000
+
+_SQLITE_BUSY_TIMEOUT_MS = 15000
+_INIT_LOCK_TIMEOUT_S = 15.0
+_INIT_LOCK_POLL_INTERVAL_S = 0.01
+_INIT_THREAD_LOCKS_GUARD = threading.Lock()
+_INIT_THREAD_LOCKS: dict[str, threading.Lock] = {}
 
 _PRIVATE_KEY_BLOCK_RE = re.compile(
     r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|$)"
@@ -360,19 +371,86 @@ class StateConflict(RuntimeError):
     """State did not match a compare-and-swap request."""
 
 
-class Journal:
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if self.path.parent.is_symlink() or self.path.is_symlink():
-            raise StateConflict("SQLite journal may not be a symlink")
-        self.db = sqlite3.connect(str(path), timeout=15, isolation_level=None)
-        self.path.chmod(0o600)  # Host-only state even under a permissive caller umask
-        self.db.row_factory = sqlite3.Row
-        self.db.execute("PRAGMA busy_timeout=15000")
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("PRAGMA synchronous=FULL")
-        self.db.executescript("""
+def _get_init_thread_lock(path: Path) -> threading.Lock:
+    key = str(path.resolve(strict=False))
+    with _INIT_THREAD_LOCKS_GUARD:
+        lock = _INIT_THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _INIT_THREAD_LOCKS[key] = lock
+        return lock
+
+
+def _is_sqlite_lock_error(exc: sqlite3.OperationalError) -> bool:
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
+def _close_connection_quietly(conn: sqlite3.Connection | None) -> None:
+    if conn is None:
+        return
+    try:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+    except sqlite3.Error:
+        pass
+    try:
+        conn.close()
+    except sqlite3.Error:
+        pass
+
+
+@contextmanager
+def _acquire_init_locks(path: Path, timeout_s: float) -> Iterator[float]:
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or timeout_s <= 0:
+        raise StateConflict("Journal init timeout must be a positive number")
+    deadline = time.monotonic() + float(timeout_s)
+    thread_lock = _get_init_thread_lock(path)
+    remaining = max(0.0, deadline - time.monotonic())
+    if not thread_lock.acquire(timeout=remaining):
+        raise sqlite3.OperationalError("database is locked: journal init thread lock timed out")
+    try:
+        lock_path = path.with_name(f"{path.name}.init.lock")
+        if lock_path.is_symlink():
+            raise StateConflict("SQLite journal init lock may not be a symlink")
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            lock_fd = os.open(str(lock_path), flags, 0o600)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise StateConflict("SQLite journal init lock may not be a symlink") from exc
+            raise
+        try:
+            os.fchmod(lock_fd, 0o600)
+            while True:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if exc.errno == errno.EINTR:
+                        continue
+                    if exc.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                        raise
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise sqlite3.OperationalError(
+                            "database is locked: journal initialization lock timed out"
+                        ) from exc
+                    time.sleep(min(_INIT_LOCK_POLL_INTERVAL_S, remaining))
+            try:
+                yield deadline
+            finally:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+        finally:
+            os.close(lock_fd)
+    finally:
+        thread_lock.release()
+
+
+_SCHEMA_SQL = """
             CREATE TABLE IF NOT EXISTS jobs (
                 run_id TEXT PRIMARY KEY,
                 issue INTEGER NOT NULL CHECK(issue > 0),
@@ -659,9 +737,62 @@ class Journal:
             );
             CREATE INDEX IF NOT EXISTS idx_overhead_trials_benchmark
               ON overhead_trials(benchmark_id, task_id, variant, repetition);
-        """)
+"""
+
+
+class Journal:
+    def __init__(self, path: Path, *, init_timeout: float = _INIT_LOCK_TIMEOUT_S) -> None:
+        self.path = path
+        if self.path.parent.is_symlink() or self.path.is_symlink():
+            raise StateConflict("SQLite journal may not be a symlink")
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if self.path.parent.is_symlink() or self.path.is_symlink():
+            raise StateConflict("SQLite journal may not be a symlink")
+        self.db: sqlite3.Connection
+        with _acquire_init_locks(self.path, init_timeout) as deadline:
+            while True:
+                if self.path.parent.is_symlink() or self.path.is_symlink():
+                    raise StateConflict("SQLite journal may not be a symlink")
+                remaining = max(0.001, deadline - time.monotonic())
+                conn: sqlite3.Connection | None = None
+                try:
+                    conn = sqlite3.connect(str(path), timeout=remaining, isolation_level=None)
+                    self.path.chmod(0o600)  # Host-only state even under a permissive caller umask
+                    conn.row_factory = sqlite3.Row
+                    busy_ms = max(1, min(_SQLITE_BUSY_TIMEOUT_MS, int(remaining * 1000)))
+                    conn.execute(f"PRAGMA busy_timeout={busy_ms}")
+                    mode_row = conn.execute("PRAGMA journal_mode").fetchone()
+                    current_mode = str(mode_row[0]).lower() if mode_row else ""
+                    if current_mode != "wal":
+                        new_row = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                        new_mode = str(new_row[0]).lower() if new_row else ""
+                        if new_mode != "wal":
+                            raise StateConflict(
+                                f"SQLite journal requires WAL mode, got {new_mode!r}"
+                            )
+                    conn.execute("PRAGMA synchronous=FULL")
+                    conn.executescript(_SCHEMA_SQL)
+                    self._ensure_schema_migrations(conn)
+                    conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
+                    self.db = conn
+                    conn = None
+                    break
+                except sqlite3.OperationalError as exc:
+                    _close_connection_quietly(conn)
+                    if not _is_sqlite_lock_error(exc):
+                        raise
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise
+                    time.sleep(min(_INIT_LOCK_POLL_INTERVAL_S, remaining))
+                except BaseException:
+                    _close_connection_quietly(conn)
+                    raise
+
+    @staticmethod
+    def _ensure_schema_migrations(conn: sqlite3.Connection) -> None:
         existing_ctrl_cols = {
-            r["name"] for r in self.db.execute("PRAGMA table_info(control_runs)").fetchall()
+            r["name"] for r in conn.execute("PRAGMA table_info(control_runs)").fetchall()
         }
         for col_name in (
             "streak_candidate_sha256",
@@ -681,35 +812,36 @@ class Journal:
             "blocker",
         ):
             if col_name not in existing_ctrl_cols:
-                self.db.execute(
+                conn.execute(
                     f"ALTER TABLE control_runs ADD COLUMN {col_name} TEXT NOT NULL DEFAULT ''"
                 )
         if "frozen_plan_json" not in existing_ctrl_cols:
-            self.db.execute(
+            conn.execute(
                 "ALTER TABLE control_runs ADD COLUMN frozen_plan_json TEXT NOT NULL DEFAULT '{}'"
             )
         if "completed_ops_json" not in existing_ctrl_cols:
-            self.db.execute(
+            conn.execute(
                 "ALTER TABLE control_runs ADD COLUMN completed_ops_json TEXT NOT NULL DEFAULT '[]'"
             )
         if "lease_owner_pid" not in existing_ctrl_cols:
-            self.db.execute(
+            conn.execute(
                 "ALTER TABLE control_runs ADD COLUMN lease_owner_pid INTEGER"
             )
         if "in_flight_round" not in existing_ctrl_cols:
-            self.db.execute(
+            conn.execute(
                 "ALTER TABLE control_runs ADD COLUMN in_flight_round INTEGER NOT NULL DEFAULT 0"
             )
         existing_round_cols = {
-            r["name"] for r in self.db.execute("PRAGMA table_info(control_rounds)").fetchall()
+            r["name"] for r in conn.execute("PRAGMA table_info(control_rounds)").fetchall()
         }
         if "evidence_refs_json" not in existing_round_cols:
-            self.db.execute(
+            conn.execute(
                 "ALTER TABLE control_rounds ADD COLUMN evidence_refs_json TEXT NOT NULL DEFAULT '{}'"
             )
 
     def close(self) -> None:
-        self.db.close()
+        if getattr(self, "db", None) is not None:
+            self.db.close()
 
     def __enter__(self) -> "Journal":
         return self

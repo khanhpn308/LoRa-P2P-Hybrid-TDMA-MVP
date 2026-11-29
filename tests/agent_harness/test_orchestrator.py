@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import gc
 import hashlib
 import io
 import json
@@ -10,11 +11,14 @@ import os
 import pathlib
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+import warnings
 from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "scripts" / "agent_harness"))
@@ -2469,6 +2473,217 @@ time.sleep(60)
         ):
             with self.assertRaises(orchestrator.RoleAccessDenied):
                 orchestrator.authorize_role_action(role, action)
+
+    def test_journal_concurrent_init_fresh_and_existing_cross_thread_and_process(self):
+        for pre_init in (False, True):
+            for rep in range(10):
+                db_path = self.base_dir / f"concurrent-init-{pre_init}-{rep}.sqlite"
+                if pre_init:
+                    with Journal(db_path):
+                        pass
+                barrier = threading.Barrier(4)
+                errors: list[tuple[int, str, str]] = []
+                lock = threading.Lock()
+
+                def _open_journal(idx: int) -> None:
+                    barrier.wait(timeout=10)
+                    try:
+                        with Journal(db_path) as j:
+                            mode = j.db.execute("PRAGMA journal_mode").fetchone()[0]
+                            if str(mode).lower() != "wal":
+                                raise AssertionError(f"Expected WAL mode, got {mode!r}")
+                    except BaseException as exc:
+                        with lock:
+                            errors.append((idx, type(exc).__name__, str(exc)))
+
+                with warnings.catch_warnings(record=True) as caught_warnings:
+                    warnings.simplefilter("always", ResourceWarning)
+                    threads = [threading.Thread(target=_open_journal, args=(i,)) for i in range(4)]
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join(timeout=15)
+                        self.assertFalse(t.is_alive())
+                    gc.collect()
+
+                self.assertEqual(errors, [], (pre_init, rep, errors))
+                rws = [w for w in caught_warnings if issubclass(w.category, ResourceWarning)]
+                self.assertEqual(rws, [], [str(w.message) for w in rws])
+                self.assertEqual(db_path.stat().st_mode & 0o777, 0o600)
+                with Journal(db_path) as j:
+                    self.assertEqual(j.db.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
+                    self.assertEqual(j.db.execute("PRAGMA synchronous").fetchone()[0], 2)
+                    self.assertEqual(j.db.execute("PRAGMA busy_timeout").fetchone()[0], 15000)
+                    self.assertEqual(j.db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+
+        # Separate OS processes simultaneously initializing a fresh shared Journal and racing create_control_run
+        proc_db = self.base_dir / "cross-proc-journal.sqlite"
+        start_at = time.time() + 0.3
+        harness_dir = str(pathlib.Path(__file__).resolve().parents[2] / "scripts" / "agent_harness")
+        child_code = (
+            "import json, pathlib, sys, time\n"
+            f"sys.path.insert(0, {harness_dir!r})\n"
+            "from state.journal import Journal, StateConflict\n"
+            "db_path = pathlib.Path(sys.argv[1])\n"
+            "issue = int(sys.argv[2])\n"
+            "run_id = sys.argv[3]\n"
+            "start_at = float(sys.argv[4])\n"
+            "while time.time() < start_at:\n"
+            "    time.sleep(0.005)\n"
+            "with Journal(db_path) as j:\n"
+            "    try:\n"
+            "        j.create_control_run(\n"
+            "            run_id=run_id, issue=issue, source_sha='a'*40, base_sha='a'*40,\n"
+            "            candidate_sha256='b'*64, branch=f'feature/{issue}-proc',\n"
+            "            worktree=f'/tmp/wt-{issue}', agents_sha256='c'*64,\n"
+            "            selection_sha256='d'*64, check_plan_sha256='e'*64,\n"
+            "            policy_sha256='f'*64, policy={'wip_limit': 1, 'sequential_only': True},\n"
+            "            admission={'issue': issue, 'scope': ['docs/a.md']},\n"
+            "        )\n"
+            "        print(json.dumps({'status': 'ADMITTED', 'run_id': run_id}))\n"
+            "    except StateConflict as exc:\n"
+            "        print(json.dumps({'status': 'REJECTED', 'error': str(exc)}))\n"
+        )
+        env = dict(os.environ)
+        env["PYTHONWARNINGS"] = "error::ResourceWarning"
+        p1 = subprocess.Popen(
+            [sys.executable, "-c", child_code, str(proc_db), "4641", "proc-run-1", str(start_at)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        p2 = subprocess.Popen(
+            [sys.executable, "-c", child_code, str(proc_db), "4642", "proc-run-2", str(start_at)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        out1, err1 = p1.communicate(timeout=20)
+        out2, err2 = p2.communicate(timeout=20)
+        self.assertEqual(p1.returncode, 0, (out1, err1))
+        self.assertEqual(p2.returncode, 0, (out2, err2))
+        outcomes = [json.loads(out1.strip()), json.loads(out2.strip())]
+        self.assertEqual(len([o for o in outcomes if o["status"] == "ADMITTED"]), 1, outcomes)
+        self.assertEqual(len([o for o in outcomes if o["status"] == "REJECTED"]), 1, outcomes)
+        with Journal(proc_db) as j:
+            self.assertEqual(len(j.active_control_runs()), 1)
+            self.assertEqual(j.db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+
+    def test_journal_init_bounded_contention_cleanup_and_error_propagation(self):
+        from state import journal as journal_mod
+
+        # 1. Persistent init-lock contention from another process fails boundedly without hanging
+        lock_contended_db = self.base_dir / "init-lock-contended.sqlite"
+        lock_file = lock_contended_db.with_name(f"{lock_contended_db.name}.init.lock")
+        lock_file.parent.mkdir(parents=True, exist_ok=True)
+        with subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import fcntl, os, sys, time\n"
+                    "fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)\n"
+                    "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+                    "print('LOCKED', flush=True)\n"
+                    "time.sleep(2.0)\n"
+                ),
+                str(lock_file),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as holder:
+            try:
+                assert holder.stdout is not None
+                ready = holder.stdout.readline().strip()
+                self.assertEqual(ready, "LOCKED")
+                t0 = time.monotonic()
+                with warnings.catch_warnings(record=True) as caught_warnings:
+                    warnings.simplefilter("always", ResourceWarning)
+                    with self.assertRaises(sqlite3.OperationalError):
+                        Journal(lock_contended_db, init_timeout=0.15)
+                    gc.collect()
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 1.5)
+                rws = [w for w in caught_warnings if issubclass(w.category, ResourceWarning)]
+                self.assertEqual(rws, [], [str(w.message) for w in rws])
+            finally:
+                holder.terminate()
+                holder.wait(timeout=5)
+
+        # 2. Persistent SQLite EXCLUSIVE contention closes partial connection cleanly & fails boundedly
+        sql_contended_db = self.base_dir / "sqlite-exclusive-contended.sqlite"
+        blocker = sqlite3.connect(str(sql_contended_db), isolation_level=None)
+        try:
+            blocker.execute("BEGIN EXCLUSIVE")
+            t0 = time.monotonic()
+            with warnings.catch_warnings(record=True) as caught_warnings:
+                warnings.simplefilter("always", ResourceWarning)
+                with self.assertRaises(sqlite3.OperationalError):
+                    Journal(sql_contended_db, init_timeout=0.15)
+                gc.collect()
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.5)
+            rws = [w for w in caught_warnings if issubclass(w.category, ResourceWarning)]
+            self.assertEqual(rws, [], [str(w.message) for w in rws])
+        finally:
+            blocker.execute("ROLLBACK")
+            blocker.close()
+
+        # 3. Unrelated database error (corrupt DB) propagates immediately without retrying & closes conn
+        corrupt_db = self.base_dir / "corrupt.sqlite"
+        corrupt_db.write_bytes(b"this is definitely not a valid sqlite database\n")
+        t0 = time.monotonic()
+        with warnings.catch_warnings(record=True) as caught_warnings:
+            warnings.simplefilter("always", ResourceWarning)
+            with self.assertRaises(sqlite3.DatabaseError):
+                Journal(corrupt_db, init_timeout=2.0)
+            gc.collect()
+        self.assertLess(time.monotonic() - t0, 0.5)
+        rws = [w for w in caught_warnings if issubclass(w.category, ResourceWarning)]
+        self.assertEqual(rws, [], [str(w.message) for w in rws])
+
+        # 4. Refusal to fall back from WAL mode closes partial connection and raises StateConflict
+        wal_refused_db = self.base_dir / "wal-refused.sqlite"
+        real_connect = sqlite3.connect
+        closed_flags: list[bool] = []
+
+        class _NoWalConnProxy:
+            def __init__(self, inner: sqlite3.Connection) -> None:
+                self._inner = inner
+
+            def __getattr__(self, name: str):
+                return getattr(self._inner, name)
+
+            def execute(self, sql: str, *args, **kwargs):
+                if sql.strip().upper().startswith("PRAGMA JOURNAL_MODE"):
+                    class _FakeCursor:
+                        def fetchone(self_inner):
+                            return ("delete",)
+                    return _FakeCursor()
+                return self._inner.execute(sql, *args, **kwargs)
+
+            def close(self) -> None:
+                closed_flags.append(True)
+                self._inner.close()
+
+        def _proxied_connect(*args, **kwargs):
+            return _NoWalConnProxy(real_connect(*args, **kwargs))
+
+        with patch.object(journal_mod.sqlite3, "connect", side_effect=_proxied_connect):
+            with self.assertRaises(StateConflict):
+                Journal(wal_refused_db, init_timeout=0.5)
+        self.assertEqual(closed_flags, [True])
+
+        # 5. Symlink init lock is rejected fail-closed
+        symlink_db = self.base_dir / "sym-lock-target.sqlite"
+        target_real = self.base_dir / "real-lock-target"
+        target_real.write_text("x", encoding="utf-8")
+        symlink_db.with_name(f"{symlink_db.name}.init.lock").symlink_to(target_real)
+        with self.assertRaises(StateConflict):
+            Journal(symlink_db, init_timeout=0.5)
 
 
 if __name__ == "__main__":
