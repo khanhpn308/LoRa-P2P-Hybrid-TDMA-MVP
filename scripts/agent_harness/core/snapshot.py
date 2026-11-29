@@ -6,7 +6,7 @@ from pathlib import Path
 
 REFERENCES = (
     "AGENTS.md",
-    "docs/standards/firmware/C_CODING_STANDARD_V2.md",
+    "docs/agent_harness/standards/firmware/C_CODING_STANDARD_V2.md",
     "docs/adr/0004-pure-cad-csma-ca-mac.md",
     "docs/architecture/system-overview.md",
     "docs/verification/acceptance-gates.md",

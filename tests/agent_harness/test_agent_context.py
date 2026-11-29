@@ -90,10 +90,10 @@ class AgentContextTests(unittest.TestCase):
 
     def test_cli_with_partitioned_selection_preserves_all_partitions_in_agent_input(self):
         # Create standards directory in temp root
-        std_path = self.root / "docs/standards/firmware/C_CODING_STANDARD_V2.md"
+        std_path = self.root / "docs/agent_harness/standards/firmware/C_CODING_STANDARD_V2.md"
         std_path.parent.mkdir(parents=True, exist_ok=True)
         # Copy standard from actual repo
-        actual_std = Path(__file__).resolve().parents[2] / "docs/standards/firmware/C_CODING_STANDARD_V2.md"
+        actual_std = Path(__file__).resolve().parents[2] / "docs/agent_harness/standards/firmware/C_CODING_STANDARD_V2.md"
         std_path.write_bytes(actual_std.read_bytes())
         git(self.root, "add", "docs/")
         git(self.root, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "test: add standard")

@@ -254,8 +254,8 @@ def collect(repo: Path = ROOT, profile: str = "core",
                            "NOT_VERIFIED: use --check-auth to validate online"))
 
     for path in ("AGENTS.md",
-                 "docs/harness/harness-fast-lane.md",
-                 "docs/harness/harness-quality-gates.md",
+                 "docs/agent_harness/workflows/harness-fast-lane.md",
+                 "docs/agent_harness/workflows/harness-quality-gates.md",
                  ".agents/agents/harness-coordinator.md"):
         add("config:" + path, (repo / path).is_file(), True,
             "Repository configuration present", "Missing repository configuration",

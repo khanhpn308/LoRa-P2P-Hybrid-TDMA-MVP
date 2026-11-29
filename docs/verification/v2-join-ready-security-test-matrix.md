@@ -8,7 +8,7 @@
 - [V2 Post-Join Activation Test Matrix (Issue #136)](join-v2-ready-tdma-activation-test-matrix.md)
 - [V2 Maintenance SF & Health Test Matrix (Issue #178)](v2-maintenance-beacon-health-test-matrix.md)
 - [V2 Event DATA & ACK Test Matrix (Issue #177)](v2-event-ack-negative-test-matrix.md)
-- [Harness Quality Gates Reference](../development/harness-quality-gates.md)
+- [Harness Quality Gates Reference](../agent_harness/workflows/harness-quality-gates.md)
 - [Acceptance Gates Reference](acceptance-gates.md)
 
 ---

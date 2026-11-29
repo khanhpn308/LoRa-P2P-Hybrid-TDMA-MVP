@@ -20,8 +20,8 @@ except ImportError:
     from core.scope import violations
 
 STANDARDS = {
-    "C": "docs/standards/firmware/C_CODING_STANDARD_V2.md",
-    "GO": "docs/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md",
+    "C": "docs/agent_harness/standards/firmware/C_CODING_STANDARD_V2.md",
+    "GO": "docs/agent_harness/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md",
 }
 GROUPS = {
     "C": {"CPL": 8, "GOV": 10, "C": 20, "MEM": 8, "ERR": 7, "RTOS": 10, "ARCH": 7,

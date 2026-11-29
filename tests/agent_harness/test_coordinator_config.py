@@ -150,7 +150,7 @@ class HarnessCoordinatorConfigTests(unittest.TestCase):
 
     def test_consolidated_structural_refactor_graph_first_policy_preserved(self):
         coord = self.coordinator_path.read_text(encoding="utf-8")
-        fast_lane = (self.repo_root / "docs" / "harness" / "harness-fast-lane.md").read_text(encoding="utf-8")
+        fast_lane = (self.repo_root / "docs" / "agent_harness" / "workflows" / "harness-fast-lane.md").read_text(encoding="utf-8")
         for content in (coord, fast_lane):
             for marker in ("CodeGraph", "BLOCKED_CODEGRAPH", "PLAN_ONLY", "AUDIT_ONLY",
                            "codegraph_explore", "CPL-001..008", "GPL-001..008"):
@@ -167,19 +167,36 @@ class HarnessCoordinatorConfigTests(unittest.TestCase):
             ".agents/agents/harness-coordinator.md",
             ".agents/agents/worker.md",
             ".agents/agents/auditor.md",
+            "docs/README.md",
             "docs/adr/README.md",
             "docs/hardware/sx1276/README.md",
-            "docs/standards/coding-standards.md",
-            "docs/standards/firmware/C_CODING_STANDARD_V2.md",
-            "docs/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md",
-            "docs/harness/README.md",
-            "docs/harness/ADVANCED_PACK.md",
-            "docs/harness/standards-migration.md",
-            "docs/harness/harness-fast-lane.md",
-            "docs/harness/harness-quality-gates.md",
-            "docs/QUALITY_SCORE.md",
-            "docs/harness/archive/agy-native-coordinator-sop.md",
-            "docs/harness/AI_TASK_START_PROTOCOL.md",
+            "docs/agent_harness/README.md",
+            "docs/agent_harness/standards/coding-standards.md",
+            "docs/agent_harness/standards/firmware/C_CODING_STANDARD_V2.md",
+            "docs/agent_harness/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md",
+            "docs/agent_harness/standards/standards-migration.md",
+            "docs/agent_harness/governance/ADVANCED_PACK.md",
+            "docs/agent_harness/governance/HARNESS_SPEC.md",
+            "docs/agent_harness/governance/HARNESS_MASTER_PLAN.md",
+            "docs/agent_harness/governance/PATTERN_ASSESSMENT.md",
+            "docs/agent_harness/governance/provider-decision.md",
+            "docs/agent_harness/governance/adr/0005-verified-bounded-mandatory-rule-partitions.md",
+            "docs/agent_harness/workflows/harness-fast-lane.md",
+            "docs/agent_harness/workflows/harness-quality-gates.md",
+            "docs/agent_harness/workflows/harness-pr-review.md",
+            "docs/agent_harness/workflows/harness-onboarding.md",
+            "docs/agent_harness/workflows/harness-mcp-onboarding.md",
+            "docs/agent_harness/workflows/AI_TASK_START_PROTOCOL.md",
+            "docs/agent_harness/knowledge/firmware/ESP32_LORA_ENGINEERING_PLAYBOOK.md",
+            "docs/agent_harness/knowledge/firmware/ESP32_SKILL_GAP_ANALYSIS_PLAN.md",
+            "docs/agent_harness/references/harness-engineering/README.md",
+            "docs/agent_harness/references/harness-engineering/REFERENCE_INDEX.md",
+            "docs/agent_harness/verification/QUALITY_SCORE.md",
+            "docs/agent_harness/verification/EXPERIMENT_LOG.md",
+            "docs/agent_harness/verification/OVERHEAD_EVALUATION.md",
+            "docs/agent_harness/verification/FINAL_ACCEPTANCE_REPORT.md",
+            "docs/agent_harness/verification/agent-conformance-scenarios.md",
+            "docs/agent_harness/verification/harness-pr-review-acceptance.md",
         )
         for rel in active_docs:
             doc_path = self.repo_root / rel
@@ -203,20 +220,20 @@ class HarnessCoordinatorConfigTests(unittest.TestCase):
     def test_p04_session_continuity_documented_and_schema_valid(self):
         import json
         coord = self.coordinator_path.read_text(encoding="utf-8")
-        fast_lane = (self.repo_root / "docs" / "harness" / "harness-fast-lane.md").read_text(encoding="utf-8")
+        fast_lane = (self.repo_root / "docs" / "agent_harness" / "workflows" / "harness-fast-lane.md").read_text(encoding="utf-8")
         for marker in ("feature_state.py session-start", "feature_state.py checkpoint", "WIP=1"):
             self.assertIn(marker, coord)
         for marker in ("feature_state.py session-start", "feature_state.py checkpoint", "WIP=1"):
             self.assertIn(marker, fast_lane)
-        schema_path = self.repo_root / "docs" / "harness" / "features" / "schema.json"
+        schema_path = self.repo_root / "docs" / "agent_harness" / "state" / "features" / "schema.json"
         schema = json.loads(schema_path.read_text(encoding="utf-8"))
         self.assertEqual(schema["properties"]["schema_version"]["const"], "1.0")
 
     def test_p07_advanced_pack_routing_and_links_valid(self):
         coord = self.coordinator_path.read_text(encoding="utf-8")
-        fast_lane = (self.repo_root / "docs" / "harness" / "harness-fast-lane.md").read_text(encoding="utf-8")
-        qg = (self.repo_root / "docs" / "harness" / "harness-quality-gates.md").read_text(encoding="utf-8")
-        pr = (self.repo_root / "docs" / "harness" / "harness-pr-review.md").read_text(encoding="utf-8")
+        fast_lane = (self.repo_root / "docs" / "agent_harness" / "workflows" / "harness-fast-lane.md").read_text(encoding="utf-8")
+        qg = (self.repo_root / "docs" / "agent_harness" / "workflows" / "harness-quality-gates.md").read_text(encoding="utf-8")
+        pr = (self.repo_root / "docs" / "agent_harness" / "workflows" / "harness-pr-review.md").read_text(encoding="utf-8")
         self.assertIn("advanced_pack.py verify", coord)
         self.assertIn("QUALITY_SCORE.md", fast_lane)
         self.assertIn("ADVANCED_PACK.md", fast_lane)

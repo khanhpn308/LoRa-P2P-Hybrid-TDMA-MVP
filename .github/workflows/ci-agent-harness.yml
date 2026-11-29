@@ -11,9 +11,7 @@ on:
       - "scripts/harness_mcp_setup.py"
       - "scripts/verify_structure.py"
       - "tests/agent_harness/**"
-      - "docs/harness/**"
-      - "docs/standards/**"
-      - "docs/QUALITY_SCORE.md"
+      - "docs/agent_harness/**"
       - ".github/workflows/ci-agent-harness.yml"
   workflow_dispatch:
 

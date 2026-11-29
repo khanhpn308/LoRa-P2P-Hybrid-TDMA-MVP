@@ -68,18 +68,21 @@ def _has_harness_impact(paths: list[str]) -> bool:
         low = p.lower()
         if (
             low == "agents.md"
-            or low.startswith(("scripts/agent_harness/", "tests/agent_harness/", ".agents/", ".agent-harness/", ".github/workflows/", "docs/standards/"))
+            or low.startswith((
+                "scripts/agent_harness/",
+                "tests/agent_harness/",
+                ".agents/",
+                ".agent-harness/",
+                ".github/workflows/",
+                "docs/agent_harness/standards/",
+                "docs/agent_harness/workflows/",
+                "docs/agent_harness/knowledge/",
+                "docs/agent_harness/state/",
+            ))
             or low in (
-                "docs/harness/harness-quality-gates.md",
-                "docs/harness/harness-pr-review.md",
-                "docs/harness/harness-fast-lane.md",
-                "docs/harness/harness-onboarding.md",
-                "docs/harness/harness-mcp-onboarding.md",
-                "docs/harness/provider-decision.md",
-                "docs/harness/readme.md",
-                "docs/development/harness-quality-gates.md",
-                "docs/development/harness-pr-review.md",
-                "docs/development/harness-fast-lane.md",
+                "docs/agent_harness/governance/provider-decision.md",
+                "docs/agent_harness/governance/adr/0005-verified-bounded-mandatory-rule-partitions.md",
+                "docs/agent_harness/readme.md",
             )
             or low in ("scripts/verify_structure.py", "scripts/harness_doctor.py", "scripts/harness_mcp_setup.py")
         ):
@@ -101,11 +104,13 @@ def _has_advanced_pack_impact(paths: list[str]) -> bool:
         if (
             low
             in (
-                "docs/harness/advanced_pack.md",
-                "docs/quality_score.md",
+                "docs/agent_harness/governance/advanced_pack.md",
+                "docs/agent_harness/verification/quality_score.md",
                 "docs/generated/db-schema.md",
-                "docs/harness/harness_spec.md",
-                "docs/harness/harness_master_plan.md",
+                "docs/agent_harness/governance/harness_spec.md",
+                "docs/agent_harness/governance/harness_master_plan.md",
+                "docs/agent_harness/verification/experiment_log.md",
+                "docs/agent_harness/verification/overhead_evaluation.md",
                 "scripts/agent_harness/advanced_pack.py",
                 "tests/agent_harness/test_advanced_pack.py",
                 "backend-go/dockerfile",

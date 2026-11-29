@@ -46,9 +46,9 @@ class AdvancedPackRepoTests(unittest.TestCase):
         self.assertTrue(info["ops_guide_mentions_golang_migrate"])
 
     def test_repo_experiment_log_surface_present_and_linked(self):
-        exp_log = REPO_ROOT / "docs" / "harness" / "EXPERIMENT_LOG.md"
+        exp_log = REPO_ROOT / "docs" / "agent_harness" / "verification" / "EXPERIMENT_LOG.md"
         self.assertTrue(exp_log.is_file())
-        adv_text = (REPO_ROOT / "docs" / "harness" / "ADVANCED_PACK.md").read_text(encoding="utf-8")
+        adv_text = (REPO_ROOT / "docs" / "agent_harness" / "governance" / "ADVANCED_PACK.md").read_text(encoding="utf-8")
         self.assertIn("EXPERIMENT_LOG.md", adv_text)
         self.assertEqual(ap.validate_markdown_links(REPO_ROOT, exp_log), [])
 
@@ -74,16 +74,17 @@ class AdvancedPackNegativeAndFixtureTests(unittest.TestCase):
             encoding="utf-8",
         )
         (self.repo / "docs" / "generated").mkdir(parents=True)
-        (self.repo / "docs" / "harness").mkdir(parents=True)
+        (self.repo / "docs" / "agent_harness" / "governance").mkdir(parents=True)
+        (self.repo / "docs" / "agent_harness" / "verification").mkdir(parents=True)
         ap.generate_db_schema(self.repo, self.repo / "docs" / "generated" / "db-schema.md")
 
         # Minimal valid ADVANCED_PACK.md and QUALITY_SCORE.md
-        markers = "\n".join(f"- {label}: [db-schema.md](../generated/db-schema.md)" for _, label in ap.REQUIRED_SPEC_SURFACES)
-        (self.repo / "docs" / "harness" / "ADVANCED_PACK.md").write_text(
+        markers = "\n".join(f"- {label}: [db-schema.md](../../generated/db-schema.md)" for _, label in ap.REQUIRED_SPEC_SURFACES)
+        (self.repo / "docs" / "agent_harness" / "governance" / "ADVANCED_PACK.md").write_text(
             f"# Advanced Pack\nP08 P09 SUPERSEDED NOT_VERIFIED ADR-0004\n{markers}\n",
             encoding="utf-8",
         )
-        (self.repo / "docs" / "QUALITY_SCORE.md").write_text(
+        (self.repo / "docs" / "agent_harness" / "verification" / "QUALITY_SCORE.md").write_text(
             "# Quality Score\n"
             "Scale: A B C D NOT_VERIFIED\n"
             "No score overrides a hard gate.\n"
@@ -148,7 +149,7 @@ class AdvancedPackNegativeAndFixtureTests(unittest.TestCase):
         self.assertIn("stale", stale_shallow["reason"])
 
     def test_broken_link_and_missing_surface_rejected(self):
-        adv = self.repo / "docs" / "harness" / "ADVANCED_PACK.md"
+        adv = self.repo / "docs" / "agent_harness" / "governance" / "ADVANCED_PACK.md"
         adv.write_text(adv.read_text(encoding="utf-8") + "\n[Missing](does-not-exist.md)\n", encoding="utf-8")
         res = ap.verify_advanced_pack(self.repo)
         self.assertEqual(res["status"], "FAIL")
@@ -161,7 +162,7 @@ class AdvancedPackNegativeAndFixtureTests(unittest.TestCase):
         self.assertTrue(any("missing SPEC §5.2 surface" in f for f in res_missing["failures"]))
 
     def test_symlink_schema_path_rejected(self):
-        target = self.repo / "docs" / "QUALITY_SCORE.md"
+        target = self.repo / "docs" / "agent_harness" / "verification" / "QUALITY_SCORE.md"
         link = self.repo / "docs" / "generated" / "db-schema.md"
         link.unlink()
         link.symlink_to(target)

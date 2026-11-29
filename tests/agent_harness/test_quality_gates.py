@@ -201,22 +201,26 @@ class GitTests(unittest.TestCase):
             self.assertEqual(self.rule(name)["status"], "NOT_RUN")
 
     def test_standards_policy_documents_require_tooling_and_security(self):
-        for name in ("docs/standards/firmware/C_CODING_STANDARD_V2.md",
-                     "docs/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md"):
+        for name in ("docs/agent_harness/standards/firmware/C_CODING_STANDARD_V2.md",
+                     "docs/agent_harness/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md"):
             self.assertEqual(gates.route([name]), {"all", "tooling", "security"})
 
     def test_harness_control_paths_require_tooling_and_security(self):
         controls = (
             "AGENTS.md", "firmware/AGENTS.md", ".github/copilot-instructions.md",
             ".github/instructions/backend.instructions.md", ".agents/agents/harness-coordinator.md",
-            "docs/standards/firmware/C_CODING_STANDARD_V2.md",
-            "docs/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md",
-            "docs/harness/standards-migration.md",
+            "docs/agent_harness/standards/firmware/C_CODING_STANDARD_V2.md",
+            "docs/agent_harness/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md",
+            "docs/agent_harness/standards/standards-migration.md",
             ".agents/skills/example/SKILL.md", ".agents/agents/worker.md", ".agents/agents/auditor.md",
-            "docs/harness/provider-decision.md", ".codex/config.toml",
-            "docs/harness/harness-fast-lane.md", "docs/harness/harness-quality-gates.md",
-            "docs/harness/AI_TASK_START_PROTOCOL.md", "docs/harness/archive/agent-harness-firmware.md",
-            "docs/harness/archive/agy-supervised-pilot.md", "scripts/agent_harness/core/scope.py",
+            "docs/agent_harness/governance/provider-decision.md", ".codex/config.toml",
+            "docs/agent_harness/workflows/harness-fast-lane.md", "docs/agent_harness/workflows/harness-quality-gates.md",
+            "docs/agent_harness/workflows/AI_TASK_START_PROTOCOL.md", "docs/agent_harness/archive/agent-harness-firmware.md",
+            "docs/agent_harness/archive/agy-supervised-pilot.md", "docs/agent_harness/README.md",
+            "docs/agent_harness/governance/adr/0005-verified-bounded-mandatory-rule-partitions.md",
+            "docs/agent_harness/knowledge/firmware/ESP32_LORA_ENGINEERING_PLAYBOOK.md",
+            "docs/agent_harness/verification/QUALITY_SCORE.md",
+            "scripts/agent_harness/core/scope.py",
             "scripts/agent_harness/experiments/pilot.py",
         )
         for name in controls:
@@ -268,10 +272,11 @@ class GitTests(unittest.TestCase):
     def test_control_only_cli_blocks_without_required_receipts(self):
         controls = ("AGENTS.md", ".agents/agents/harness-coordinator.md",
                     ".agents/agents/auditor.md", ".github/copilot-instructions.md",
-                    "docs/harness/harness-fast-lane.md", "docs/harness/harness-quality-gates.md",
-                    "docs/harness/standards-migration.md",
-                    "docs/standards/firmware/C_CODING_STANDARD_V2.md",
-                    "docs/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md")
+                    "docs/agent_harness/workflows/harness-fast-lane.md",
+                    "docs/agent_harness/workflows/harness-quality-gates.md",
+                    "docs/agent_harness/standards/standards-migration.md",
+                    "docs/agent_harness/standards/firmware/C_CODING_STANDARD_V2.md",
+                    "docs/agent_harness/standards/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md")
         for name in controls:
             self.write(name, "Baseline policy\n")
         self.git("add", ".")
@@ -532,7 +537,7 @@ class StandardsCheckV2Tests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         gates.git(self.root, "init", "-q")
-        std_rel = "docs/standards/firmware/C_CODING_STANDARD_V2.md"
+        std_rel = "docs/agent_harness/standards/firmware/C_CODING_STANDARD_V2.md"
         actual_std = Path(__file__).resolve().parents[2] / std_rel
         self.write(std_rel, actual_std.read_text(encoding="utf-8"))
         self.write("firmware/test.c", "int val = 42;\n")

@@ -1444,7 +1444,7 @@ class PlacementUnificationTests(PolicyFixture):
         self.assertIn("RTOS-003", mixed["selected_ids"])
         self.assertIn("SE-002", mixed["selected_ids"])
 
-        docs = self.select(["docs/harness/standards-migration.md", "README.md"], requested_ids=[])
+        docs = self.select(["docs/agent_harness/standards/standards-migration.md", "README.md"], requested_ids=[])
         self.assertEqual(docs["selected_ids"], [])
         self.assertEqual(docs["agent_input"], "")
 
