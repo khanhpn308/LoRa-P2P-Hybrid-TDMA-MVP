@@ -217,7 +217,13 @@ class LayoutConsolidationParityTests(unittest.TestCase):
         from verification import check as check_mod
         planned = [s.check_id for s in check_mod.plan_checks(["scripts/agent_harness/verification/advanced_pack.py"], profile="quick")]
         self.assertIn("advanced-pack-freshness", planned)
-        for retired_harness in ("docs/harness/README.md", "docs/standards/coding-standards.md"):
+        for retired_harness in (
+            "docs/harness/README.md",
+            "docs/standards/coding-standards.md",
+            "docs/development/harness-fast-lane.md",
+            "docs/development/harness-quality-gates.md",
+            "docs/development/harness-pr-review.md",
+        ):
             self.assertIn(
                 "harness-compile",
                 [s.check_id for s in check_mod.plan_checks([retired_harness], profile="quick")],
