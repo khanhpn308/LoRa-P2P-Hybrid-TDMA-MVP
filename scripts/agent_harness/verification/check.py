@@ -112,6 +112,7 @@ def _has_advanced_pack_impact(paths: list[str]) -> bool:
                 "docs/agent_harness/verification/experiment_log.md",
                 "docs/agent_harness/verification/overhead_evaluation.md",
                 "scripts/agent_harness/advanced_pack.py",
+                "scripts/agent_harness/verification/advanced_pack.py",
                 "tests/agent_harness/test_advanced_pack.py",
                 "backend-go/dockerfile",
             )

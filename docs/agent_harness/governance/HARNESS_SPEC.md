@@ -225,7 +225,7 @@ Các đường dẫn dưới đây là logical target theo giáo trình, không 
 | `loop-state.md` or generated equivalent | Per-run round, findings, receipts, next action | Existing SQLite journal + durable per-Issue handoff |
 | Experiment log / results table | Hypotheses, baseline/candidate, metrics, decision, revision | Versioned experiment plan and evidence; exact path OD-10 |
 
-`docs/harness/` holds Harness spec/plan; product architecture remains distinct. `.agent-harness/`, `.agents/`, `scripts/agent_harness/`, `tests/agent_harness/` are existing candidates for role instructions, provider profiles, executable controls and regression tests; do not rename/move before dependency audit.
+`docs/agent_harness/` holds active Harness specs, plans, workflows, standards, knowledge, references, verification, state, and archives (`HARNESS_SPEC.md` and `HARNESS_MASTER_PLAN.md` live under `docs/agent_harness/governance/`, relocated from `docs/harness/` in `#456`); product architecture remains distinct. `.agents/`, `scripts/agent_harness/`, `tests/agent_harness/` hold role instructions, executable controls, and regression tests; do not rename/move before dependency audit.
 
 ## 6. Lifecycle and ownership contracts
 

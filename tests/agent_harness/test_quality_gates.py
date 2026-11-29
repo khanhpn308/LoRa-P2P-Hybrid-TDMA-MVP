@@ -220,6 +220,13 @@ class GitTests(unittest.TestCase):
             "docs/agent_harness/governance/adr/0005-verified-bounded-mandatory-rule-partitions.md",
             "docs/agent_harness/knowledge/firmware/ESP32_LORA_ENGINEERING_PLAYBOOK.md",
             "docs/agent_harness/verification/QUALITY_SCORE.md",
+            "docs/harness/README.md",
+            "docs/standards/firmware/C_CODING_STANDARD_V2.md",
+            "docs/references/harness-engineering/README.md",
+            "docs/QUALITY_SCORE.md",
+            "docs/development/coding-standards.md",
+            "docs/development/firmware/C_CODING_STANDARD_V2.md",
+            "docs/development/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md",
             "scripts/agent_harness/core/scope.py",
             "scripts/agent_harness/experiments/pilot.py",
         )

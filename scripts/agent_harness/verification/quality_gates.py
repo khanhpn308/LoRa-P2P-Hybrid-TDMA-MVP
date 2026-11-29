@@ -23,12 +23,18 @@ except ImportError:
     from verification import standards_policy
 
 # Control paths take precedence over the ordinary Markdown fast path.
+# Retired legacy Harness paths remain protected so duplicate reintroduction cannot bypass gates.
 POLICY_FILES = {
     ".github/copilot-instructions.md",
+    "docs/quality_score.md",
+    "docs/development/coding-standards.md",
+    "docs/development/firmware/c_coding_standard_v2.md",
+    "docs/development/backend-go/go_backend_engineering_standard_v2.md",
 }
 POLICY_PREFIXES = (".agents/", ".agent-harness/", ".codex/",
                    ".github/instructions/", "scripts/agent_harness/",
-                   "docs/agent_harness/")
+                   "docs/agent_harness/", "docs/harness/", "docs/standards/",
+                   "docs/references/harness-engineering/")
 
 REGISTRY = {
     "SECRET-SCAN": ("P0", "all"),

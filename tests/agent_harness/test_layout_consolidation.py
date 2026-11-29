@@ -204,8 +204,16 @@ class LayoutConsolidationParityTests(unittest.TestCase):
             "scripts/agent_harness/**",
             "tests/agent_harness/**",
             "docs/agent_harness/**",
+            "docs/harness/**",
+            "docs/standards/**",
+            "docs/references/harness-engineering/**",
+            "docs/QUALITY_SCORE.md",
         ):
             self.assertIn(required, paths)
+
+        from verification import check as check_mod
+        planned = [s.check_id for s in check_mod.plan_checks(["scripts/agent_harness/verification/advanced_pack.py"], profile="quick")]
+        self.assertIn("advanced-pack-freshness", planned)
 
 
 if __name__ == "__main__":

@@ -62,8 +62,9 @@ SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 PROTECTED_PATH_PREFIXES = (
     "contracts/",
     "docs/adr/",
-    "docs/agent_harness/governance/",
-    "docs/agent_harness/standards/",
+    "docs/agent_harness/",
+    "docs/harness/",
+    "docs/standards/",
     "firmware/components/sx1276_driver/",
     ".agent-harness/",
     ".agents/",

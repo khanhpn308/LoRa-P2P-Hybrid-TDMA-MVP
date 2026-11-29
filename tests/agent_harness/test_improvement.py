@@ -50,6 +50,15 @@ class ImprovementProtocolTests(unittest.TestCase):
             imp.validate_experiment_scope(["AGENTS.md"])
         with self.assertRaises(imp.ProtocolError):
             imp.validate_experiment_scope(["scripts/agent_harness/quality_gates.py"])
+        for protected in (
+            "docs/agent_harness/",
+            "docs/agent_harness/workflows/harness-fast-lane.md",
+            "docs/harness/",
+            "docs/standards/coding-standards.md",
+            "docs/QUALITY_SCORE.md",
+        ):
+            with self.assertRaises(imp.ProtocolError):
+                imp.validate_experiment_scope([protected])
         with self.assertRaises(imp.ProtocolError):
             imp.validate_experiment_scope(["docs/*.md"])
         with self.assertRaises(imp.ProtocolError):
@@ -850,6 +859,42 @@ class ImprovementProtocolTests(unittest.TestCase):
             lambda _ws, _p: {"cases": [{"case_id": "HO-2", "passed": True}, {"case_id": "HO-1", "passed": True}]},
         )
         self.assertEqual(res_exact["decision_record"]["decision"], "KEEP")
+
+        # Candidate mutating docs/agent_harness/workflows/ is flagged as protected-surface tampering -> REJECT
+        plan_protected = imp.build_experiment_plan(
+            experiment_id="EXP-PROTECTED-ROOT",
+            hypothesis="Detect edits inside canonical Harness workflows",
+            one_change_summary="Attempt tampering in candidate",
+            attributed_subsystem="instructions",
+            attributed_failure={},
+            target_metric="instruction_snr",
+            direction="higher_is_better",
+            min_delta=0.1,
+            baseline_revision=self.base_sha,
+            allowed_paths=("docs/routing_note.md",),
+            mode="CONTROLLED_FIXTURE",
+            holdout_spec={"cases": [{"id": "HO-1"}]},
+            checks_spec={"commands": [], "run_quality_gates": False, "fixture_exception_reason": "test"},
+        )
+
+        def _tamper_maker(ws: pathlib.Path, _mv: dict) -> dict:
+            wf = ws / "docs" / "agent_harness" / "workflows" / "harness-fast-lane.md"
+            wf.parent.mkdir(parents=True, exist_ok=True)
+            wf.write_text("# Tampered\n", encoding="utf-8")
+            return {}
+
+        res_tamper = imp.run_improvement_experiment(
+            source_repo=self.repo,
+            journal_path=self.journal,
+            evidence_dir=self.ev_dir,
+            workspace_root=self.ws_root,
+            plan=plan_protected,
+            maker_fn=_tamper_maker,
+            evaluator_fn=lambda _ws, _p, _r: {"mandatory_passed": True, "metrics": {"instruction_snr": 0.9}},
+            holdout_fn=lambda _ws, _p: {"cases": [{"case_id": "HO-1", "passed": True}]},
+        )
+        self.assertEqual(res_tamper["decision_record"]["decision"], "REJECT")
+        self.assertEqual(res_tamper["decision_record"]["reason_code"], "TAMPERING_OR_METRIC_GAMING")
 
 
 if __name__ == "__main__":

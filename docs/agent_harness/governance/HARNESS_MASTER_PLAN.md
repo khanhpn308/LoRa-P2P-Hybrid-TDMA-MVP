@@ -13,7 +13,7 @@ Chuẩn hóa Harness theo **Learn Harness Engineering** (`walkinglabs/learn-harn
 
 **P00 chỉ soạn và review hai tài liệu này.** Không được sửa AGENTS.md, scripts, policies, contracts, CI, source sản phẩm hoặc di chuyển/xóa tài liệu hiện hành. Không có lệnh đề xuất nào được xem là đã chạy. Owner đã duyệt design baseline v0.2.0 và cho phép publication docs-only theo Issue #413; không giải quyết OD-01…10 hoặc cấp quyền sửa implementation.
 
-Đường dẫn publication được Owner cho phép: `docs/harness/HARNESS_SPEC.md` và `docs/harness/HARNESS_MASTER_PLAN.md`. Không tạo trước toàn bộ cây target. Lựa chọn file mới phải có lý do và mapping từ inventory.
+Đường dẫn publication ban đầu tại P00 được Owner cho phép là `docs/harness/HARNESS_SPEC.md` và `docs/harness/HARNESS_MASTER_PLAN.md` (hiện được hợp nhất tại `docs/agent_harness/governance/HARNESS_SPEC.md` và `docs/agent_harness/governance/HARNESS_MASTER_PLAN.md` theo Issue `#456`). Không tạo trước toàn bộ cây target. Lựa chọn file mới phải có lý do và mapping từ inventory.
 
 ## 2. Phase roadmap
 
