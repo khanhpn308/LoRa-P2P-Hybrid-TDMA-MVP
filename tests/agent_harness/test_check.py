@@ -349,6 +349,93 @@ class CheckMatrixAndExecutionTests(unittest.TestCase):
             self.assertEqual(summary["status"], "FAIL")
             self.assertEqual(summary["results"][0]["exit_code"], 124)
 
+    def test_standalone_scanner_integration_test_routing_and_execution(self):
+        scanner_test_rel = "tests/integration/test_verify_no_secrets.py"
+        scanner_impl_rel = "scripts/verify_no_secrets.py"
+        expected_cmd = [
+            "python3", "-m", "unittest", "discover", "-s", "tests/integration",
+            "-p", "test_verify_no_secrets.py", "-v",
+        ]
+
+        # Path-only planning across software & integration profiles selects scanner test, not Docker suite.
+        for paths in (
+            [scanner_test_rel],
+            [scanner_impl_rel],
+            [scanner_impl_rel, scanner_test_rel],
+        ):
+            for prof in ("software", "integration"):
+                with self.subTest(paths=paths, profile=prof):
+                    specs = check_mod.plan_checks(paths, profile=prof)
+                    by_id = {s.check_id: s for s in specs}
+                    self.assertIn("verify-structure", by_id)
+                    self.assertIn("scanner-integration-test", by_id)
+                    self.assertEqual(by_id["scanner-integration-test"].command, expected_cmd)
+                    self.assertEqual(by_id["scanner-integration-test"].gate_rule_id, "SECURITY-CHECK")
+                    self.assertEqual(by_id["scanner-integration-test"].prerequisite, "")
+                    self.assertNotIn("integration-suite", by_id)
+
+        # Mixed infra/MQTT/unknown integration paths retain integration-suite (docker_infra) in integration profile.
+        for mixed in (
+            [scanner_test_rel, "deploy/compose.yaml"],
+            [scanner_test_rel, ".env.local"],
+            [scanner_test_rel, "contracts/mqtt/topics.md"],
+            [scanner_test_rel, "config/mosquitto.conf"],
+            [scanner_test_rel, "tests/integration/test_local_infra.py"],
+            [scanner_test_rel, "tests/integration/test_infra_security.py"],
+            [scanner_test_rel, "tests/integration/test_unknown.py"],
+            ["tests/integration/test_verify_no_secrets_extra.py"],
+            ["tests/integration/sub/test_verify_no_secrets.py"],
+        ):
+            with self.subTest(mixed=mixed):
+                specs = check_mod.plan_checks(mixed, profile="integration")
+                by_id = {s.check_id: s for s in specs}
+                self.assertIn("integration-suite", by_id)
+                self.assertEqual(by_id["integration-suite"].prerequisite, "docker_infra")
+
+        # Real execution with standalone scanner test in integration profile passes without Docker.
+        self._write(
+            scanner_impl_rel,
+            "def ok():\n    return True\n",
+        )
+        self._write(
+            scanner_test_rel,
+            "import unittest\n\nclass StandaloneTest(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n",
+        )
+        ev_dir = self.root / "ev_scanner_only"
+        res = check_mod.run_checks(
+            self.repo,
+            base_sha=self.base,
+            profile="integration",
+            evidence_dir=ev_dir,
+        )
+        self.assertEqual(res["status"], "PASS", res)
+        self.assertEqual(res["exit_code"], 0)
+        self.assertEqual(res["quality_gates"]["auto_check"], "AUTO_CHECK_PASS")
+        self.assertEqual(res["quality_gates"]["risks"], ["all", "security", "tooling"])
+        executed_ids = {r["check_id"] for r in res["results"]}
+        self.assertEqual(executed_ids, {"verify-structure", "scanner-integration-test"})
+
+        # Modifying test_verify_no_secrets.py to introduce infra/MQTT dependency fails closed to integration-suite + docker_infra.
+        self._write(
+            scanner_test_rel,
+            "import subprocess, unittest\n\nclass TamperedTest(unittest.TestCase):\n    def test_docker(self):\n        subprocess.run(['docker', 'ps'])\n",
+        )
+        tampered_specs = check_mod.plan_checks([scanner_test_rel], profile="integration", repo=self.repo)
+        self.assertIn("integration-suite", {s.check_id for s in tampered_specs})
+        ev_tampered = self.root / "ev_scanner_tampered"
+        with patch("verification.check.shutil.which", return_value=None):
+            res_tampered = check_mod.run_checks(
+                self.repo,
+                base_sha=self.base,
+                profile="integration",
+                evidence_dir=ev_tampered,
+            )
+        self.assertEqual(res_tampered["status"], "NOT_VERIFIED")
+        self.assertEqual(res_tampered["exit_code"], 2)
+        self.assertEqual(res_tampered["quality_gates"]["auto_check"], "BLOCKED")
+        self.assertTrue({"infra", "mqtt"}.issubset(set(res_tampered["quality_gates"]["risks"])))
+        self.assertIn("integration-suite", {r["check_id"] for r in res_tampered["results"]})
+
 
 if __name__ == "__main__":
     unittest.main()

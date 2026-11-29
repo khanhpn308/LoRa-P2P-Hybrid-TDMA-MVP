@@ -29,12 +29,28 @@ if __package__ in (None, ""):
 try:
     from .dependency_checks import domains_for_paths
     from ..observability.observability import contains_secret, ingest_checks_summary, redact_text
-    from .quality_gates import digest, evaluate as evaluate_quality_gates, inventory, route, secret_line
+    from .quality_gates import (
+        STANDALONE_TOOLING_INTEGRATION_TESTS,
+        digest,
+        evaluate as evaluate_quality_gates,
+        inventory,
+        is_standalone_tooling_integration_test,
+        route,
+        secret_line,
+    )
     from ..core.scope import parse_allowed_paths
 except ImportError:
     from verification.dependency_checks import domains_for_paths
     from observability.observability import contains_secret, ingest_checks_summary, redact_text
-    from verification.quality_gates import digest, evaluate as evaluate_quality_gates, inventory, route, secret_line
+    from verification.quality_gates import (
+        STANDALONE_TOOLING_INTEGRATION_TESTS,
+        digest,
+        evaluate as evaluate_quality_gates,
+        inventory,
+        is_standalone_tooling_integration_test,
+        route,
+        secret_line,
+    )
     from core.scope import parse_allowed_paths
 
 PROFILES = ("quick", "software", "integration", "bench")
@@ -137,6 +153,7 @@ def plan_checks(
     *,
     profile: str = "software",
     include_harness_behavior_smoke: bool = True,
+    repo: pathlib.Path | None = None,
 ) -> list[CheckSpec]:
     """Compute deterministic required checks from paths + profile via the OD-03 matrix."""
     if profile not in PROFILES:
@@ -164,12 +181,26 @@ def plan_checks(
 
     harness_hit = _has_harness_impact(norm_paths)
     advanced_pack_hit = _has_advanced_pack_impact(norm_paths)
+    scanner_hit = any(
+        p.lower() == "scripts/verify_no_secrets.py"
+        or p.lower() in STANDALONE_TOOLING_INTEGRATION_TESTS
+        for p in norm_paths
+    )
     fw_hit = _has_domain(norm_paths, "firmware/", ("tests/unit/",)) or _has_domain(norm_paths, "tests/unit/")
     go_hit = _has_domain(norm_paths, "backend-go/", (".go-version",))
     cli_hit = _has_domain(norm_paths, "clients/")
     ctr_hit = _has_domain(norm_paths, "contracts/", ("tests/contract/",)) or _has_domain(norm_paths, "tests/contract/")
-    integ_hit = _has_domain(norm_paths, "deploy/") or _has_domain(norm_paths, "tests/integration/") or any(
-        p.lower().startswith(".env") or "compose" in p.lower() for p in norm_paths
+    routed_risks = route(norm_paths, repo=repo)
+    non_standalone_integ_hit = any(
+        p.lower().startswith("tests/integration/")
+        and not is_standalone_tooling_integration_test(p, repo=repo)
+        for p in norm_paths
+    )
+    integ_hit = (
+        "infra" in routed_risks
+        or _has_domain(norm_paths, "deploy/")
+        or non_standalone_integ_hit
+        or any(p.lower().startswith(".env") or "compose" in p.lower() for p in norm_paths)
     )
     hil_hit = _has_domain(norm_paths, "tests/hil/") or _has_domain(norm_paths, "hardware/")
 
@@ -183,6 +214,29 @@ def plan_checks(
                 cwd_rel=".",
                 gate_rule_id="TOOLING-CHECK",
                 description="Verify Advanced Pack SPEC §5.2 links, QUALITY_SCORE, and DB schema freshness",
+            )
+        )
+
+    if scanner_hit:
+        add(
+            CheckSpec(
+                check_id="scanner-integration-test",
+                domain="tooling",
+                level="software",
+                command=[
+                    "python3",
+                    "-m",
+                    "unittest",
+                    "discover",
+                    "-s",
+                    "tests/integration",
+                    "-p",
+                    "test_verify_no_secrets.py",
+                    "-v",
+                ],
+                cwd_rel=".",
+                gate_rule_id="SECURITY-CHECK",
+                description="Standalone secret scanner regression suite (no Docker required)",
             )
         )
 
@@ -462,7 +516,7 @@ def freeze_checks(
 ) -> dict[str, Any]:
     """Freeze required check definitions from approved scope before edits."""
     root = repo.resolve(strict=True)
-    specs = plan_checks(list(allowed_paths), profile=profile)
+    specs = plan_checks(list(allowed_paths), profile=profile, repo=root)
     plan_payload = {
         "schema_version": "1.0",
         "base_sha": base_sha,
@@ -653,7 +707,7 @@ def run_checks(
         created_temp_ev = False
 
     source, secrets = inventory(repo_root, base_sha)
-    diff_specs = plan_checks(source["changed_paths"], profile=profile)
+    diff_specs = plan_checks(source["changed_paths"], profile=profile, repo=repo_root)
     spec_by_id: dict[str, CheckSpec] = {s.check_id: s for s in diff_specs}
 
     if frozen_plan_path is not None:

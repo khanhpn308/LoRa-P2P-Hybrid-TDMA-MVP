@@ -341,6 +341,83 @@ class GitTests(unittest.TestCase):
         self.assertEqual(gates.route(["tests/agent_harness/fixtures/quality_gates/acl-warning.log"]),
                          {"all", "tooling", "security"})
 
+    def test_standalone_scanner_integration_test_routes_to_tooling_and_security_only(self):
+        repo_root = Path(__file__).resolve().parents[2]
+        scanner_test = "tests/integration/test_verify_no_secrets.py"
+        self.assertTrue(gates.is_standalone_tooling_integration_test(scanner_test, repo=repo_root))
+        self.assertEqual(gates.route([scanner_test]), {"all", "tooling", "security"})
+        self.assertEqual(gates.route([scanner_test], repo=repo_root), {"all", "tooling", "security"})
+        self.assertEqual(
+            gates.route(["scripts/verify_no_secrets.py", scanner_test], repo=repo_root),
+            {"all", "tooling", "security"},
+        )
+
+        # Unclassified tests/integration paths, similar filenames, and mixed infra/MQTT changes retain infra+mqtt.
+        for path, expected in (
+            ("tests/integration/test_local_infra.py", {"all", "infra", "mqtt"}),
+            ("tests/integration/test_infra_security.py", {"all", "infra", "mqtt", "security"}),
+            ("tests/integration/test_unknown_integration.py", {"all", "infra", "mqtt"}),
+            ("tests/integration/test_verify_no_secrets_extra.py", {"all", "infra", "mqtt", "security"}),
+            ("tests/integration/sub/test_verify_no_secrets.py", {"all", "infra", "mqtt", "security"}),
+            ("tests/integration/mqtt_session_key/test_mqtt_session_key_integration.py", {"all", "infra", "mqtt"}),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(gates.route([path]), expected)
+
+        for infra_path in (
+            "deploy/compose.yaml",
+            "compose.yaml",
+            ".env.staging",
+            "contracts/mqtt/topics.md",
+            "config/mosquitto.conf",
+            "certs/tls.conf",
+            "deploy/mosquitto.acl",
+            "tests/integration/test_local_infra.py",
+            "tests/integration/test_unknown_integration.py",
+        ):
+            with self.subTest(mixed=infra_path):
+                risks = gates.route([scanner_test, infra_path], repo=repo_root)
+                self.assertTrue({"infra", "mqtt"}.issubset(risks))
+
+    def test_standalone_scanner_test_fail_closes_when_infra_deps_or_ambiguity_introduced(self):
+        scanner_test = "tests/integration/test_verify_no_secrets.py"
+        real_src = (Path(__file__).resolve().parents[2] / scanner_test).read_text(encoding="utf-8")
+        self.write(scanner_test, real_src)
+        self.git("add", scanner_test)
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "scanner test baseline")
+        base = self.git("rev-parse", "HEAD").decode().strip()
+
+        # Legitimate standalone update passes evaluate() with TOOLING-CHECK + SECURITY-CHECK only.
+        self.write(scanner_test, real_src + "\n# harmless standalone test comment\n")
+        clean_report = gates.evaluate(self.root, base)
+        self.assertEqual(clean_report["risks"], ["all", "security", "tooling"])
+        for gate_id in ("INFRA-CHECK", "SEC-KEY-MOUNT", "MQTT-ACL-PERM", "NET-LOOPBACK", "TLS-AUTH/ACL-NEGATIVE"):
+            self.assertEqual(next(r for r in clean_report["results"] if r["rule_id"] == gate_id)["status"], "NOT_RUN")
+
+        # Tampering to introduce infra/MQTT dependencies, dynamic imports, or syntax ambiguity fails closed.
+        tampered_variants = (
+            "import socket\nimport unittest\n",
+            "import unittest\nimport paho.mqtt.client\n",
+            "import subprocess\nimport unittest\nsubprocess.run(['docker', 'ps'])\n",
+            "import subprocess, sys, unittest\nsubprocess.run([sys.executable, '-c', 'import socket'])\n",
+            "import unittest\nBROKER = 'eclipse-mosquitto'\n",
+            "import unittest\nPATH = 'deploy/compose.yaml'\n",
+            "import importlib, unittest\nimportlib.import_module('ssl')\n",
+            "def broken(:\n",
+        )
+        for idx, body in enumerate(tampered_variants):
+            with self.subTest(variant=idx):
+                self.write(scanner_test, body)
+                report = gates.evaluate(self.root, base)
+                self.assertTrue({"infra", "mqtt", "tooling", "security"}.issubset(set(report["risks"])))
+                self.assertEqual(report["auto_check"], "BLOCKED")
+
+        # Deleted/missing standalone test also fails closed rather than bypassing.
+        (self.root / scanner_test).unlink()
+        missing_report = gates.evaluate(self.root, base)
+        self.assertTrue({"infra", "mqtt", "tooling", "security"}.issubset(set(missing_report["risks"])))
+        self.assertEqual(missing_report["auto_check"], "BLOCKED")
+
     def test_hostile_git_fsmonitor_is_never_executed(self):
         with tempfile.TemporaryDirectory() as outside:
             hook = Path(outside) / "monitor.sh"
