@@ -6,12 +6,12 @@
 **Requirements Scope:** `H2-ORC-06`, `H2-ORC-08`, graph portion of `H2-FBK-09`, `OD-08`, and `OD-09`
 
 > [!IMPORTANT]
-> **Authority, Scope & Honest Evidence Boundary (`PENDING_OWNER_APPROVAL`):**
+> **Authority, Scope & Honest Evidence Boundary (`OWNER_APPROVED_CONDITIONAL_DEFERRAL` recorded 2026-11-29):**
 > - **Documentation-only assessment:** No new graph engine, fleet scheduler, Linear integration, provider, product code, CI, G0, scanner, or policy change is introduced or authorized here.
-> - **Not self-approved:** Both conditional deferrals recommended below—(A) Advanced Graph / Dynamic Fan-out and (B) Level 5 Fleet / Parallel Execution / Shared Memory—remain **`PROPOSED_CONDITIONAL_DEFERRAL (PENDING_OWNER_APPROVAL)`** until an explicit Owner decision is recorded. P09 exit requires Owner-approved deferral or a separately authorized verified pilot.
+> - **Owner Disposition Recorded (`#448` / `#449`):** On 2026-11-29, Owner explicitly approved both conditional deferrals ([Issue #448 comment](https://github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/issues/448#issuecomment-7243178700), [PR #449 comment](https://github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/pull/449#issuecomment-7243179209)): (A) Advanced Graph / Dynamic Fan-out (`H2-ORC-06`, graph portion of `H2-FBK-09`) and (B) Level 5 Fleet / Parallel Execution / Shared Memory (`H2-ORC-08`) are **`OWNER_APPROVED_CONDITIONAL_DEFERRAL`**. See [FINAL_ACCEPTANCE_REPORT.md](FINAL_ACCEPTANCE_REPORT.md) for P10 system acceptance (`#450`).
 > - **Core P08 stays mandatory:** Core orchestration (`H2-ORC-01..05`, `H2-ORC-07`, `H2-FBK-09..11`) is **mandatory** and is **never** marked `N/A` (`H2-ORC-06`).
 > - **`WIP=1` enforced:** Sequential `WIP=1` remains enforced on the same Host SQLite `Journal`; no parallel/graph pilot is started unless separately authorized by the Owner.
-> - **Controlled-fixture boundary:** P08-E figures (`P08E-COHORT-MATCHED-V1`) come from deterministic fixtures (`18` runs, `mode: CONTROLLED_FIXTURE`) and are **not** production proof. Live LLM productivity, token/cost metering, human review bandwidth, `#424`/`gofmt` resolution, and the latest P08-E delta audit remain `NOT_VERIFIED`.
+> - **Controlled-fixture boundary:** P08-E figures (`P08E-COHORT-MATCHED-V1`) come from deterministic fixtures (`18` runs, `mode: CONTROLLED_FIXTURE`) and are **not** production proof. Live LLM productivity, token/cost metering, human review bandwidth, `#424`/`gofmt` resolution, and `OD-09` calibration remain `NOT_VERIFIED`.
 
 ---
 
@@ -95,10 +95,10 @@ Per [HARNESS_SPEC.md §6.6](HARNESS_SPEC.md#66-fleet-orchestration-and-meta-impr
 
 ---
 
-## 4. Separate Conditional Deferral Proposals (`PENDING_OWNER_APPROVAL`)
+## 4. Separate Conditional Deferral Dispositions (`OWNER_APPROVED_CONDITIONAL_DEFERRAL`)
 
-### 4.1 Proposal A — Advanced Graph / Dynamic Fan-Out (`H2-ORC-06`, Graph Portion `H2-FBK-09`, `OD-08`)
-- **Recommended Disposition:** **`PROPOSED_CONDITIONAL_DEFERRAL (PENDING_OWNER_APPROVAL)`**
+### 4.1 Disposition A — Advanced Graph / Dynamic Fan-Out (`H2-ORC-06`, Graph Portion `H2-FBK-09`, `OD-08`)
+- **Disposition:** **`OWNER_APPROVED_CONDITIONAL_DEFERRAL`** ([Issue #448 comment](https://github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/issues/448#issuecomment-7243178700), [PR #449 comment](https://github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/pull/449#issuecomment-7243179209), 2026-11-29; originally proposed `PENDING_OWNER_APPROVAL` in `#448`).
 - **Why Current Sequential Coordinator/Host State Machine Suffices:**
   1. `orchestrator.py` (`run_maker_checker_loop`, `transition_state`, `reconcile_run`) + `p1/state.py` (`Journal`) already implement explicit state transitions, conditional outcomes (`ACCEPT` / `REVISE` / `BLOCK`), bounded retries, stale-SHA invalidation, and crash recovery without a graph engine.
   2. Single-slice work in this repository (e.g., ESP32 firmware, contracts, Go backend, Web dashboard, or Harness) flows cleanly through `Maker -> Host Checks -> Fresh Checker -> Post-Audit Integrity -> Draft PR`; routing rules (`scope.py`, `standards_policy.py`, `check.py`) are deterministic lookups rather than multi-branch dynamic agent topologies.
@@ -115,8 +115,8 @@ Per [HARNESS_SPEC.md §6.6](HARNESS_SPEC.md#66-fleet-orchestration-and-meta-impr
   6. **Human Review Capacity Measured:** `human_review_person_min` and `reconciliation_integration_conflict_person_min` empirically measured showing reviewer capacity supports multi-branch fan-in.
   7. **Explicit Owner Authorization:** Dedicated scoped Issue and explicit Owner approval (`approved_by`) without adding external graph engines/Linear by default (`OD-08`).
 
-### 4.2 Proposal B — Level 5 Fleet / Parallel Execution / Shared Memory (`H2-ORC-08`, `OD-09`)
-- **Recommended Disposition:** **`PROPOSED_CONDITIONAL_DEFERRAL (PENDING_OWNER_APPROVAL)`**
+### 4.2 Disposition B — Level 5 Fleet / Parallel Execution / Shared Memory (`H2-ORC-08`, `OD-09`)
+- **Disposition:** **`OWNER_APPROVED_CONDITIONAL_DEFERRAL`** ([Issue #448 comment](https://github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/issues/448#issuecomment-7243178700), [PR #449 comment](https://github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/pull/449#issuecomment-7243179209), 2026-11-29; originally proposed `PENDING_OWNER_APPROVAL` in `#448`).
 - **Why `WIP=1` on the Same Host `Journal` Suffices:**
   1. **Empirical Throughput & Coordination Tax (`P08-E`):** Even at `WIP=1`, multi-round orchestration increased wall time by `+116.67%`, coordination time by `+92.66%`, and context bytes by `+262.57%`, reducing net fixture throughput by `-7.69%` (`22.080 -> 20.382 slices/min`).
   2. **Human Review Bottleneck (`c_review_bandwidth`):** Per [OVERHEAD_EVALUATION.md §3.1](OVERHEAD_EVALUATION.md#31-concurrency-ceiling-model), $c_{\max} = \min(c_{\text{review\_bandwidth}}, c_{\text{net\_throughput}}, c_{\text{safety\_cap}})$. Because `human_review_person_min` and `reconciliation_integration_conflict_person_min` are `NOT_VERIFIED`, expanding `WIP > 1` violates `H2-ORC-07` and risks Comprehension Rot and merge-conflict pileups.
@@ -135,7 +135,7 @@ Per [HARNESS_SPEC.md §6.6](HARNESS_SPEC.md#66-fleet-orchestration-and-meta-impr
 
 ### 4.3 `WIP=1` Lock & P09 Exit Rule
 - **`WIP=1` Remains Locked:** No code or policy in P09 alters `orchestrator.py` (`max_active_global=1`, `sequential_only=True`), `overhead.py` (`recommended_wip_limit=1`), or `feature_state.py` (`WIP=1`) on the shared `Journal`. No pilot runs in P09 unless separately authorized.
-- **P09 Exit Criterion:** P09 exits **only** when the Owner explicitly approves these conditional deferrals (routing directly to **P10 Independent System Acceptance**) OR explicitly authorizes a separate bounded Graph/Fleet pilot Issue.
+- **P09 Exit Criterion:** Met on 2026-11-29 via explicit Owner approval ([Issue #448 comment](https://github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/issues/448#issuecomment-7243178700), [PR #449 comment](https://github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/pull/449#issuecomment-7243179209)); routed to **P10 Independent System Acceptance** ([FINAL_ACCEPTANCE_REPORT.md](FINAL_ACCEPTANCE_REPORT.md), Issue `#450`).
 
 ---
 

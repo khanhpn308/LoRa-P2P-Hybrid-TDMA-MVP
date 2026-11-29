@@ -47,3 +47,13 @@ python3 scripts/agent_harness/improvement.py demo \
 - **Budget & Metering:** Exhausted wall/round budget and `require_token_budget=True` with `NOT_VERIFIED` metering deterministically resolve to `REJECT`.
 - **Unowned / Symlinked Workspace Protection:** `discard_disposable_workspace` refuses cleanup without an exact matching external ownership marker or if any symlink component is present.
 - **Unverified Dimensions (kept `NOT_VERIFIED`):** Live LLM provider evaluation (`REPRESENTATIVE_TASK` multi-model runs), human rubric calibration (`OD-06`/`OD-09`), and live-provider/human-bandwidth overhead evaluation remain `NOT_VERIFIED` pending separate scoped issues. For controlled-fixture matched sequential vs. orchestrated overhead measurements (`P08-E`, `WIP=1` retained), see [OVERHEAD_EVALUATION.md](OVERHEAD_EVALUATION.md).
+
+
+---
+
+## 4. P10 Replay & Next Authorized Improvement Cycle (Issue `#450`)
+
+- **P10 Replay (`7440b9b2fc5c6822c5fab12d98d113a4cf0391b8`, 2026-11-29):** Re-executed `improvement.py demo` cleanly (`EXP-DEMO-KEEP-001` `KEEP` / `FIXTURE_ONLY_NOT_PROMOTABLE`, `EXP-DEMO-REJECT-002` `REJECT`, `EXP-DEMO-GAMING-003` `REJECT` / `TAMPERING_OR_METRIC_GAMING`; all owned disposable workspaces cleaned).
+- **Next Authorized Improvement Owner & Trigger:**
+  - **Owner:** Project Owner (`khanhpn308`).
+  - **Entry Trigger:** Resolve `#424` (`SECRET-SCAN` FP), `rf_tracker.go` `gofmt` drift, and `#427` (`espressif/idf:v6.1` + Go `1.27.3` cache alignment) first; then open a scoped `OD-09`/`OD-10` calibration & representative-task evaluation Issue (`EXP-P10-CAL-01`) with `3–5` Owner-labeled calibration rounds, blind held-out agreement via `pr_review.py --calibrate-rubric`, live multi-model `REPRESENTATIVE_TASK` trials, and `human_review_person_min` capture.

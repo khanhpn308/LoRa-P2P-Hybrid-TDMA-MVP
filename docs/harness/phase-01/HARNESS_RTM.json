@@ -1583,9 +1583,9 @@
       ],
       "source_revision": "fdbc9a5c1266073f84e2d4e841671e75d6690d95",
       "approval_status": "OWNER_APPROVED_DESIGN_BASELINE",
-      "observed_behavior": "Human sign-off policy is encoded in AGENTS.md, CODEOWNERS, and pr_review_policy.py (HIGH/MEDIUM/LOW risk), and Fresh Session Test is specified in HARNESS_SPEC §7.2, but Fresh Session Test and clean-handoff acceptance have not been verified (blocked by missing PROGRESS.md/ARCHITECTURE.md).",
+      "observed_behavior": "Human sign-off policy is encoded in AGENTS.md, CODEOWNERS, and pr_review_policy.py (HIGH/MEDIUM/LOW risk), and Fresh Session Test is specified in HARNESS_SPEC \u00a77.2, but Fresh Session Test and clean-handoff acceptance have not been verified (blocked by missing PROGRESS.md/ARCHITECTURE.md).",
       "verification_method": "STATIC",
-      "command_or_test_id": "inspect CODEOWNERS, pr_review_policy.py, HARNESS_SPEC.md §7.2",
+      "command_or_test_id": "inspect CODEOWNERS, pr_review_policy.py, HARNESS_SPEC.md \u00a77.2",
       "expected": "Fresh-session 5/5 test, clean-handoff acceptance, human approval for sensitive actions.",
       "actual": "Human approval rules defined; Fresh Session Test NOT_VERIFIED and currently blocked by missing ARCHITECTURE.md / PROGRESS.md.",
       "evidence_refs": [
@@ -2174,6 +2174,292 @@
       "human_review_and_reconciliation_person_min",
       "fresh_session_and_full_cycle_p10_audit",
       "owner_disposition_on_p09_deferrals"
+    ]
+  },
+  "p10_evidence_linkage": {
+    "linkage_version": "1.0.0",
+    "note": "Additive P10 final acceptance linkage; all 45 P01-B historical records/hashes, p08_evidence_linkage, and p09_evidence_linkage remain strictly unmodified.",
+    "issue": 450,
+    "baseline_revision": "7440b9b2fc5c6822c5fab12d98d113a4cf0391b8",
+    "linked_report": "docs/harness/FINAL_ACCEPTANCE_REPORT.md",
+    "overall_verdict": "FAIL",
+    "software_controlled_core_verdict": "PASS_SOFTWARE_CONTROLLED_WITH_BLOCKERS",
+    "product_hil_rf_verdict": "NOT_VERIFIED",
+    "owner_p09_decisions": [
+      "https://github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/issues/448#issuecomment-7243178700",
+      "https://github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/pull/449#issuecomment-7243179209"
+    ],
+    "requirements_coverage": [
+      {
+        "id": "H2-INS-01",
+        "level": "V1",
+        "p10_verdict": "PASS",
+        "blocker_or_gap": ""
+      },
+      {
+        "id": "H2-INS-02",
+        "level": "V1",
+        "p10_verdict": "PASS",
+        "blocker_or_gap": "#425 open for follow-up doc cleanup"
+      },
+      {
+        "id": "H2-INS-03",
+        "level": "V1/V2",
+        "p10_verdict": "PASS",
+        "blocker_or_gap": ""
+      },
+      {
+        "id": "H2-INS-04",
+        "level": "V1/V2",
+        "p10_verdict": "PASS",
+        "blocker_or_gap": ""
+      },
+      {
+        "id": "H2-INS-05",
+        "level": "V1/V2",
+        "p10_verdict": "PARTIAL",
+        "blocker_or_gap": "Native CLI G0 instruction-routed unless Host CLI invoked"
+      },
+      {
+        "id": "H2-INS-06",
+        "level": "V1/V2",
+        "p10_verdict": "PASS",
+        "blocker_or_gap": "GO-BE-002 CI gate pending separate Go PR"
+      },
+      {
+        "id": "H2-INS-07",
+        "level": "V1",
+        "p10_verdict": "PASS",
+        "blocker_or_gap": ""
+      },
+      {
+        "id": "H2-TOL-01",
+        "level": "V1/V2",
+        "p10_verdict": "PASS",
+        "blocker_or_gap": "Optional MCP not installed"
+      },
+      {
+        "id": "H2-TOL-02",
+        "level": "V2/V3",
+        "p10_verdict": "FAIL",
+        "blocker_or_gap": "P0: Native Fast Lane Full Access is SUPERVISED_ONLY (no OS sandbox); espressif/idf:v6.1 absent"
+      },
+      {
+        "id": "H2-TOL-03",
+        "level": "V2",
+        "p10_verdict": "PASS",
+        "blocker_or_gap": ""
+      },
+      {
+        "id": "H2-TOL-04",
+        "level": "V2",
+        "p10_verdict": "PASS",
+        "blocker_or_gap": "Native UI process control remains operator-supervised"
+      },
+      {
+        "id": "H2-TOL-05",
+        "level": "V2",
+        "p10_verdict": "PARTIAL",
+        "blocker_or_gap": "Live codex multi-model execution NOT_VERIFIED"
+      },
+      {
+        "id": "H2-ENV-01",
+        "level": "V2",
+        "p10_verdict": "PARTIAL",
+        "blocker_or_gap": "setup_harness.sh --smoke exit=1 due to baseline #424 SECRET-SCAN"
+      },
+      {
+        "id": "H2-ENV-02",
+        "level": "V2",
+        "p10_verdict": "FAIL",
+        "blocker_or_gap": "P1: espressif/idf:v6.1 & golang:1.27.3-alpine absent; host Go 1.27.1 != 1.27.3; #427 OPEN"
+      },
+      {
+        "id": "H2-ENV-03",
+        "level": "V1/V2",
+        "p10_verdict": "PASS",
+        "blocker_or_gap": ""
+      },
+      {
+        "id": "H2-ENV-04",
+        "level": "V1/V2",
+        "p10_verdict": "FAIL",
+        "blocker_or_gap": "P0: #424 SECRET-SCAN FP (6 files) & rf_tracker.go gofmt drift unresolved on main"
+      },
+      {
+        "id": "H2-ENV-05",
+        "level": "V2",
+        "p10_verdict": "PASS",
+        "blocker_or_gap": "Native interactive CLI relies on operator discipline (SUPERVISED_ONLY)"
+      },
+      {
+        "id": "H2-STA-01",
+        "level": "V2",
+        "p10_verdict": "PASS",
+        "blocker_or_gap": ""
+      },
+      {
+        "id": "H2-STA-02",
+        "level": "V2",
+        "p10_verdict": "PASS",
+        "blocker_or_gap": ""
+      },
+      {
+        "id": "H2-STA-03",
+        "level": "V2",
+        "p10_verdict": "PASS",
+        "blocker_or_gap": "In-process proof seal is API guard, not OS sandbox"
+      },
+      {
+        "id": "H2-STA-04",
+        "level": "V1/V2",
+        "p10_verdict": "PASS",
+        "blocker_or_gap": ""
+      },
+      {
+        "id": "H2-STA-05",
+        "level": "V2/V3",
+        "p10_verdict": "PARTIAL",
+        "blocker_or_gap": "Cross-machine recovery NOT_VERIFIED"
+      },
+      {
+        "id": "H2-STA-06",
+        "level": "V2",
+        "p10_verdict": "PASS",
+        "blocker_or_gap": ""
+      },
+      {
+        "id": "H2-FBK-01",
+        "level": "V2",
+        "p10_verdict": "PARTIAL",
+        "blocker_or_gap": "check.py blocked by #424; Actions OWNER_WAIVED; clean-worktree FW/Web builds NOT_RUN"
+      },
+      {
+        "id": "H2-FBK-02",
+        "level": "V2",
+        "p10_verdict": "PARTIAL",
+        "blocker_or_gap": "Receipt authorship unauthenticated under interactive Full Access"
+      },
+      {
+        "id": "H2-FBK-03",
+        "level": "V2",
+        "p10_verdict": "PARTIAL",
+        "blocker_or_gap": "Same-vendor agy auditor limitation"
+      },
+      {
+        "id": "H2-FBK-04",
+        "level": "V2",
+        "p10_verdict": "PASS",
+        "blocker_or_gap": ""
+      },
+      {
+        "id": "H2-FBK-05",
+        "level": "V2/V3",
+        "p10_verdict": "PARTIAL",
+        "blocker_or_gap": "Live PG/MQTT/HIL/RF NOT_VERIFIED"
+      },
+      {
+        "id": "H2-FBK-06",
+        "level": "V2",
+        "p10_verdict": "PASS",
+        "blocker_or_gap": ""
+      },
+      {
+        "id": "H2-FBK-07",
+        "level": "V1/V2",
+        "p10_verdict": "PASS",
+        "blocker_or_gap": "Harness grade preserved at C while #424 open"
+      },
+      {
+        "id": "H2-FBK-08",
+        "level": "V2",
+        "p10_verdict": "PARTIAL",
+        "blocker_or_gap": "Controlled fixtures PASS; live multi-model REPRESENTATIVE_TASK & human bandwidth NOT_VERIFIED"
+      },
+      {
+        "id": "H2-FBK-09",
+        "level": "V2",
+        "p10_verdict": "PASS_CORE_OWNER_DEFERRED_GRAPH",
+        "blocker_or_gap": "Core bounded loop PASS; Graph portion OWNER_APPROVED_CONDITIONAL_DEFERRAL (#448/#449); live tokens NOT_VERIFIED"
+      },
+      {
+        "id": "H2-GOV-01",
+        "level": "V2",
+        "p10_verdict": "PARTIAL",
+        "blocker_or_gap": "Actions OWNER_WAIVED; #424 blocks AUTO_CHECK_PASS"
+      },
+      {
+        "id": "H2-GOV-02",
+        "level": "V1/V2",
+        "p10_verdict": "PASS",
+        "blocker_or_gap": ""
+      },
+      {
+        "id": "H2-GOV-03",
+        "level": "V2",
+        "p10_verdict": "PASS",
+        "blocker_or_gap": ""
+      },
+      {
+        "id": "H2-ORC-01",
+        "level": "V2",
+        "p10_verdict": "PASS",
+        "blocker_or_gap": "Native UI cannot be mechanically forced without Host CLI invocation"
+      },
+      {
+        "id": "H2-ORC-02",
+        "level": "V2",
+        "p10_verdict": "PARTIAL",
+        "blocker_or_gap": "Logical ACLs PASS; OS sandbox absent in Native Fast Lane (H2-TOL-02)"
+      },
+      {
+        "id": "H2-ORC-03",
+        "level": "V2",
+        "p10_verdict": "PARTIAL",
+        "blocker_or_gap": "Controlled fixture >=5-round loop PASS; live multi-model loop NOT_VERIFIED"
+      },
+      {
+        "id": "H2-ORC-04",
+        "level": "V2",
+        "p10_verdict": "FAIL",
+        "blocker_or_gap": "P1: 0 real human-labeled calibration rounds (OD-09) executed (NOT_VERIFIED)"
+      },
+      {
+        "id": "H2-ORC-05",
+        "level": "V2/V3",
+        "p10_verdict": "PARTIAL",
+        "blocker_or_gap": "Local crash recovery PASS; cross-machine recovery NOT_VERIFIED"
+      },
+      {
+        "id": "H2-ORC-06",
+        "level": "V1",
+        "p10_verdict": "OWNER_APPROVED_CONDITIONAL_DEFERRAL",
+        "blocker_or_gap": "Core P08 retained; dynamic graph deferred (#448#issuecomment-7243178700)"
+      },
+      {
+        "id": "H2-ORC-07",
+        "level": "V2",
+        "p10_verdict": "PARTIAL",
+        "blocker_or_gap": "Fixture VCR/WIP=1 PASS; tokens_used, cost_usd, human_review_person_min NOT_VERIFIED"
+      },
+      {
+        "id": "H2-ORC-08",
+        "level": "V1",
+        "p10_verdict": "OWNER_APPROVED_CONDITIONAL_DEFERRAL",
+        "blocker_or_gap": "Level 5 Fleet deferred (#449#issuecomment-7243179209); WIP=1 retained"
+      },
+      {
+        "id": "H2-FBK-10",
+        "level": "V2",
+        "p10_verdict": "PARTIAL",
+        "blocker_or_gap": "Controlled KEEP/REJECT replay PASS; live provider experiment NOT_VERIFIED"
+      },
+      {
+        "id": "H2-FBK-11",
+        "level": "V2",
+        "p10_verdict": "PASS",
+        "blocker_or_gap": "Live multi-model holdout trials NOT_VERIFIED"
+      }
     ]
   }
 }

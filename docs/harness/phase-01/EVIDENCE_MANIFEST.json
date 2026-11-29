@@ -398,7 +398,7 @@
       "utc_timestamp": "2026-11-27T18:35:55Z",
       "exit_code": 0,
       "test_scope": "UNIT_HARNESS",
-      "summary": "Ran 416 tests in 54.210s — OK (exit 0)."
+      "summary": "Ran 416 tests in 54.210s \u2014 OK (exit 0)."
     },
     {
       "evidence_id": "EV-013",
@@ -660,7 +660,7 @@
       "utc_timestamp": "2026-11-27T18:37:26Z",
       "exit_code": 0,
       "test_scope": "CONTRACT_UNIT",
-      "summary": "Ran 15 tests in 0.500s — OK (exit 0)."
+      "summary": "Ran 15 tests in 0.500s \u2014 OK (exit 0)."
     },
     {
       "evidence_id": "EV-021",
@@ -685,7 +685,7 @@
       "utc_timestamp": "2026-11-27T18:37:40Z",
       "exit_code": 0,
       "test_scope": "PRODUCT_UNIT",
-      "summary": "Ran 44 tests in 2.881s — OK (exit 0)."
+      "summary": "Ran 44 tests in 2.881s \u2014 OK (exit 0)."
     },
     {
       "evidence_id": "EV-022",
@@ -958,6 +958,100 @@
         ],
         "summary": "Mapped current implementation to prompt chaining, routing, sequential state machine, orchestrator-workers, evaluator-optimizer, and parallelization; assessed 5 Master Plan criteria (<3/5 for dynamic graph/fleet); separated L4 vs L5 evaluation; preserved core P08 and WIP=1; recommended separate conditional graph/fleet deferrals pending explicit Owner approval."
       }
+    ]
+  },
+  "p10_evidence_linkage": {
+    "linkage_version": "1.0.0",
+    "note": "Additive P10 final acceptance evidence linkage; all 29 P01-B historical records/hashes, p08_evidence_linkage, and p09_evidence_linkage remain strictly unmodified.",
+    "issue": 450,
+    "baseline_revision": "7440b9b2fc5c6822c5fab12d98d113a4cf0391b8",
+    "linked_report": "docs/harness/FINAL_ACCEPTANCE_REPORT.md",
+    "overall_verdict": "FAIL",
+    "p10_records": [
+      {
+        "evidence_id": "EV-P10-001",
+        "name": "g0_agent_context",
+        "command": "python3 scripts/agent_harness/agent_context.py --repo /home/khanh/projects/iot/LoRa-P2P-issue-450",
+        "exit_code": 0,
+        "status": "HOST_CONTEXT_LOADED",
+        "sha256": "0ff7d1c19e46c4bc038a4fce7357a2c8ac7cafbcee90b59cbbea49aa4ed0a7c9"
+      },
+      {
+        "evidence_id": "EV-P10-002",
+        "name": "harness_ci_suite",
+        "command": "python3 -m unittest discover -s tests/agent_harness -v && python3 scripts/verify_structure.py",
+        "exit_code": 0,
+        "status": "PASS",
+        "counts": "540/540 tests OK in 188.710s; verify_structure OK",
+        "sha256": "e698c8c40d9c394974c9291f54fe85da6b6a42f3ac4b70c00640d268831de2d3"
+      },
+      {
+        "evidence_id": "EV-P10-003",
+        "name": "dependency_and_advanced_pack",
+        "command": "python3 scripts/agent_harness/dependency_checks.py --domain all --json && python3 scripts/agent_harness/advanced_pack.py verify --json",
+        "exit_code": 0,
+        "status": "PASS",
+        "sha256": "234459f56375bafeb9041f17abf6aa12c5e0271b835bdcb88745e1510f08e693"
+      },
+      {
+        "evidence_id": "EV-P10-004",
+        "name": "contract_and_unit_suites",
+        "command": "python3 -m unittest discover -s tests/contract -v && python3 -m unittest discover -s tests/unit -v",
+        "exit_code": 0,
+        "status": "PASS",
+        "counts": "15/15 contract OK; 44/44 unit OK",
+        "sha256": "bdc99c99750022b4ba538d63b2162b8a7c22535db339d5019acd1730ee21617c"
+      },
+      {
+        "evidence_id": "EV-P10-005",
+        "name": "baseline_hard_gate_blockers",
+        "command": "python3 scripts/verify_no_secrets.py; python3 scripts/agent_harness/quality_gates.py --base 7440b9b; /usr/local/go/bin/gofmt -d backend-go/internal/presence/rf_tracker.go",
+        "exit_code": 1,
+        "status": "FAIL_BLOCKED",
+        "findings": [
+          "Issue #424 SECRET-SCAN FP (6 tracked files)",
+          "rf_tracker.go:137-145 gofmt drift"
+        ],
+        "sha256": "4b097fc8926edf79844baf4d6b44e8723fce620473132d69e2a1b353a3f37b66"
+      },
+      {
+        "evidence_id": "EV-P10-006",
+        "name": "controlled_negative_battery",
+        "command": "disposable NEG-01..NEG-07 battery (G0 missing/dirty/symlink, scope escape, stale/forged receipt, Maker ACL, unknown Rule ID, runtime isolation vs ACL, budget/WIP=1/cancel)",
+        "exit_code": 0,
+        "status": "PASS",
+        "counts": "7/7 PASS",
+        "sha256": "936d7a494918c31dea851c388138ea3b8e8419c97039acf9918c2f3af470f171"
+      },
+      {
+        "evidence_id": "EV-P10-007",
+        "name": "live_fresh_session_5_of_5",
+        "command": "agy --mode plan --new-project --print-timeout 90s --output-format json + observability.py fresh-session-eval --issue 450 --offline",
+        "exit_code": 0,
+        "status": "PASS",
+        "counts": "5/5; duration_seconds=41.687; total_tokens=41431; cost_usd=NOT_VERIFIED",
+        "sha256": "db4efed7f77be911cbfe7ea9cba51ad2a585bec2de7d8f6a45d8e40d983a6d47"
+      },
+      {
+        "evidence_id": "EV-P10-008",
+        "name": "p10_benchmark_and_od10_replay",
+        "command": "overhead.py benchmark --repetitions 3 && overhead.py queue-demo && improvement.py demo && observability.py golden-journey",
+        "exit_code": 0,
+        "status": "VERIFIED_CONTROLLED_FIXTURE",
+        "overhead_report_sha256": "a449fd5374fbf8f3179302d52654818c2fc3bacc7aa63159b538813ab29d0eea",
+        "sha256": "4445269b1095d0f87cccf746f8610966d37892a562fb35b2df28af9944f84934"
+      }
+    ],
+    "not_verified": [
+      "espressif_idf_v6_1_offline_build",
+      "go_1_27_3_pinned_toolchain_container",
+      "native_fast_lane_os_runtime_sandbox_h2_tol_02",
+      "human_rubric_calibration_od09",
+      "live_representative_task_multi_model_benchmark",
+      "tokens_used_and_cost_usd_cohort_telemetry",
+      "human_review_and_reconciliation_person_min",
+      "cross_machine_recovery",
+      "product_hil_rf_timing_and_live_fullstack_e2e"
     ]
   }
 }
