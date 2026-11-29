@@ -5,7 +5,9 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -445,6 +447,129 @@ class CheckMatrixAndExecutionTests(unittest.TestCase):
         self.assertEqual(res_tampered["quality_gates"]["auto_check"], "BLOCKED")
         self.assertTrue({"infra", "mqtt"}.issubset(set(res_tampered["quality_gates"]["risks"])))
         self.assertIn("integration-suite", {r["check_id"] for r in res_tampered["results"]})
+
+    @staticmethod
+    def _find_go_bin() -> str | None:
+        found = shutil.which("go")
+        if found:
+            return found
+        candidate = pathlib.Path("/usr/local/go/bin/go")
+        return str(candidate) if candidate.is_file() else None
+
+    def test_go_build_command_isolation_and_pin_enforcement(self):
+        specs = check_mod.plan_checks(["backend-go/cmd/server/main.go"], profile="software")
+        by_id = {s.check_id: s for s in specs}
+        self.assertIn("go-build", by_id)
+        go_build = by_id["go-build"]
+        self.assertEqual(go_build.command, ["go", "build", "-o", "/dev/null", "./cmd/server"])
+        self.assertEqual(go_build.cwd_rel, "backend-go")
+        self.assertEqual(go_build.prerequisite, "go_pinned")
+        self.assertEqual(go_build.gate_rule_id, "BACKEND-CHECK")
+
+        frozen_path = self.root / "frozen_go_plan.json"
+        plan = check_mod.freeze_checks(
+            self.repo,
+            allowed_paths=["backend-go/cmd/server/main.go"],
+            base_sha=self.base,
+            profile="software",
+            out_path=frozen_path,
+        )
+        frozen_go_build = next(c for c in plan["checks"] if c["check_id"] == "go-build")
+        self.assertEqual(frozen_go_build["command"], go_build.command)
+        self.assertEqual(frozen_go_build["command_sha256"], go_build.command_sha256())
+
+        go_bin = self._find_go_bin()
+        if go_bin:
+            self._write(".go-version", "9.99.0\n")
+            self._write("backend-go/go.mod", "module example.invalid/demo\n\ngo 9.99.0\n")
+            self._write("backend-go/cmd/server/main.go", "package main\n\nfunc main() {}\n")
+            ev_pin = self.root / "ev_go_pin_mismatch"
+            env_path = f"{pathlib.Path(go_bin).parent}:{os.environ.get('PATH', '')}"
+            with patch.dict(os.environ, {"PATH": env_path}):
+                res_pin = check_mod.run_checks(
+                    self.repo,
+                    base_sha=self.base,
+                    profile="software",
+                    evidence_dir=ev_pin,
+                    frozen_plan_path=frozen_path,
+                    run_quality_gates=False,
+                )
+            self.assertEqual(res_pin["status"], "NOT_VERIFIED")
+            self.assertEqual(res_pin["exit_code"], 2)
+            manifest = json.loads((ev_pin / "manifest.json").read_text(encoding="utf-8"))
+            mc_by_id = {m["check_id"]: m for m in manifest["mandatory_checks"]}
+            self.assertEqual(mc_by_id["go-build"]["status"], "NOT_VERIFIED")
+            self.assertTrue(mc_by_id["go-build"]["prerequisite_missing"])
+            self.assertEqual(mc_by_id["go-build"]["command_sha256"], go_build.command_sha256())
+
+    def test_go_build_execution_leaves_no_in_repo_artifact_and_catches_errors(self):
+        go_bin = self._find_go_bin()
+        if not go_bin:
+            self.skipTest("Go compiler unavailable on host")
+        go_ver = subprocess.run(
+            [go_bin, "env", "GOVERSION"], capture_output=True, text=True, check=True, timeout=15
+        ).stdout.strip().removeprefix("go")
+        self._write(".go-version", f"{go_ver}\n")
+        self._write("backend-go/go.mod", f"module example.invalid/demo\n\ngo {go_ver}\n")
+        self._write("backend-go/cmd/server/main.go", "package main\n\nfunc main() {}\n")
+        _git(self.repo, "add", ".")
+        _git(self.repo, "commit", "-qm", "go baseline")
+        base_go = _git(self.repo, "rev-parse", "HEAD")
+
+        frozen_path = self.root / "frozen_go_exec.json"
+        plan = check_mod.freeze_checks(
+            self.repo,
+            allowed_paths=["backend-go/cmd/server/main.go"],
+            base_sha=base_go,
+            profile="software",
+            out_path=frozen_path,
+        )
+        frozen_cmd_sha = next(c["command_sha256"] for c in plan["checks"] if c["check_id"] == "go-build")
+
+        self._write("backend-go/cmd/server/main.go", "package main\n\nfunc main() { _ = 1 }\n")
+        ev_ok = self.root / "ev_go_ok"
+        env_path = f"{pathlib.Path(go_bin).parent}:{os.environ.get('PATH', '')}"
+        with patch.dict(os.environ, {"PATH": env_path}):
+            res_ok = check_mod.run_checks(
+                self.repo,
+                base_sha=base_go,
+                profile="software",
+                evidence_dir=ev_ok,
+                frozen_plan_path=frozen_path,
+                run_quality_gates=False,
+            )
+        self.assertEqual(res_ok["status"], "PASS", res_ok)
+        self.assertEqual(res_ok["exit_code"], 0)
+        self.assertFalse((self.repo / "backend-go" / "server").exists())
+        self.assertEqual(res_ok["changed_paths"], ["backend-go/cmd/server/main.go"])
+        manifest = json.loads((ev_ok / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["checks"]["BACKEND-CHECK"]["status"], "PASS")
+        go_build_rec = next(
+            r for r in manifest["command_receipts"] if r["observations"]["check_id"] == "go-build"
+        )
+        self.assertEqual(go_build_rec["status"], "PASS")
+        self.assertEqual(go_build_rec["exit_code"], 0)
+        self.assertEqual(go_build_rec["command"], ["go", "build", "-o", "/dev/null", "./cmd/server"])
+        self.assertEqual(go_build_rec["command_sha256"], frozen_cmd_sha)
+        self.assertEqual(go_build_rec["diff_sha256"], res_ok["diff_sha256"])
+
+        self._write("backend-go/cmd/server/main.go", "package main\n\nfunc main() { undefinedSymbol() }\n")
+        ev_bad = self.root / "ev_go_bad"
+        with patch.dict(os.environ, {"PATH": env_path}):
+            res_bad = check_mod.run_checks(
+                self.repo,
+                base_sha=base_go,
+                profile="software",
+                evidence_dir=ev_bad,
+                frozen_plan_path=frozen_path,
+                run_quality_gates=False,
+            )
+        self.assertEqual(res_bad["status"], "FAIL")
+        self.assertEqual(res_bad["exit_code"], 1)
+        self.assertFalse((self.repo / "backend-go" / "server").exists())
+        bad_build = next(r for r in res_bad["results"] if r["check_id"] == "go-build")
+        self.assertEqual(bad_build["status"], "FAIL")
+        self.assertNotEqual(bad_build["exit_code"], 0)
 
 
 if __name__ == "__main__":
