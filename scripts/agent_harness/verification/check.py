@@ -379,10 +379,10 @@ def plan_checks(
                 check_id="go-build",
                 domain="backend-go",
                 level="software",
-                command=["go", "build", "./cmd/server"],
+                command=["go", "build", "-o", "/dev/null", "./cmd/server"],
                 cwd_rel="backend-go",
                 gate_rule_id="BACKEND-CHECK",
-                description="Go server binary build (ci-backend.yml)",
+                description="Go server binary build without in-repo artifact (ci-backend.yml)",
                 prerequisite="go_pinned",
             )
         )
