@@ -137,12 +137,12 @@ func (t *RFTracker) isEpochRetiredLocked(gatewayID, epoch string) bool {
 // recordEpochTransitionLocked records a new active boot epoch and retires the previous one.
 //
 // Authority & Invariants:
-// - RFC 4122 v4 UUIDs are random bitstrings and MUST NOT be assumed to provide chronological ordering.
-// - Chronological ordering across gateway reboots is established strictly by the order in which new epochs
-//   are observed by the backend.
-// - Once a boot epoch is retired by observing a subsequent epoch for that gateway, samples from the retired
-//   epoch are rejected to prevent late QoS1 replays or out-of-order deliveries from rolling back the snapshot.
-// - Bounded FIFO retention (MaxRetiredEpochsPerGateway) prevents unbounded memory growth.
+//   - RFC 4122 v4 UUIDs are random bitstrings and MUST NOT be assumed to provide chronological ordering.
+//   - Chronological ordering across gateway reboots is established strictly by the order in which new epochs
+//     are observed by the backend.
+//   - Once a boot epoch is retired by observing a subsequent epoch for that gateway, samples from the retired
+//     epoch are rejected to prevent late QoS1 replays or out-of-order deliveries from rolling back the snapshot.
+//   - Bounded FIFO retention (MaxRetiredEpochsPerGateway) prevents unbounded memory growth.
 func (t *RFTracker) recordEpochTransitionLocked(gatewayID, newEpoch string) {
 	current, exists := t.currentGatewayEpoch[gatewayID]
 	if !exists {
