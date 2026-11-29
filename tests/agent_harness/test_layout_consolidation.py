@@ -208,12 +208,24 @@ class LayoutConsolidationParityTests(unittest.TestCase):
             "docs/standards/**",
             "docs/references/harness-engineering/**",
             "docs/QUALITY_SCORE.md",
+            "docs/development/coding-standards.md",
+            "docs/development/firmware/C_CODING_STANDARD_V2.md",
+            "docs/development/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md",
         ):
             self.assertIn(required, paths)
 
         from verification import check as check_mod
         planned = [s.check_id for s in check_mod.plan_checks(["scripts/agent_harness/verification/advanced_pack.py"], profile="quick")]
         self.assertIn("advanced-pack-freshness", planned)
+        for retired_harness in ("docs/harness/README.md", "docs/standards/coding-standards.md"):
+            self.assertIn(
+                "harness-compile",
+                [s.check_id for s in check_mod.plan_checks([retired_harness], profile="quick")],
+            )
+        self.assertIn(
+            "advanced-pack-freshness",
+            [s.check_id for s in check_mod.plan_checks(["docs/QUALITY_SCORE.md"], profile="quick")],
+        )
 
 
 if __name__ == "__main__":

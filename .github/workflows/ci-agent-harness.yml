@@ -17,6 +17,9 @@ on:
       - "docs/standards/**"
       - "docs/references/harness-engineering/**"
       - "docs/QUALITY_SCORE.md"
+      - "docs/development/coding-standards.md"
+      - "docs/development/firmware/C_CODING_STANDARD_V2.md"
+      - "docs/development/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md"
       - ".github/workflows/ci-agent-harness.yml"
   workflow_dispatch:
 

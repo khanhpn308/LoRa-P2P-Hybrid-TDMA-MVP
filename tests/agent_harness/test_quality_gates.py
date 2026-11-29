@@ -227,6 +227,13 @@ class GitTests(unittest.TestCase):
             "docs/development/coding-standards.md",
             "docs/development/firmware/C_CODING_STANDARD_V2.md",
             "docs/development/backend-go/GO_BACKEND_ENGINEERING_STANDARD_V2.md",
+            "docs/development/harness-fast-lane.md",
+            "docs/development/harness-quality-gates.md",
+            "docs/development/ai_task_start_protocol.md",
+            "docs/development/agent-harness-firmware.md",
+            "docs/development/agy-supervised-pilot.md",
+            "docs/development/c-clean-code-refactoring-standard.md",
+            "docs/development/ccars-graph-first-adoption.md",
             "scripts/agent_harness/core/scope.py",
             "scripts/agent_harness/experiments/pilot.py",
         )

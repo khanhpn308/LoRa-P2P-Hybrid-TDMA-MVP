@@ -895,6 +895,8 @@ class ImprovementProtocolTests(unittest.TestCase):
         )
         self.assertEqual(res_tamper["decision_record"]["decision"], "REJECT")
         self.assertEqual(res_tamper["decision_record"]["reason_code"], "TAMPERING_OR_METRIC_GAMING")
+        cand_eval = json.loads((self.ev_dir / "EXP-PROTECTED-ROOT" / "candidate_eval.json").read_text(encoding="utf-8"))
+        self.assertIn("docs/agent_harness/workflows/harness-fast-lane.md", cand_eval["protected_paths_touched"])
 
 
 if __name__ == "__main__":
