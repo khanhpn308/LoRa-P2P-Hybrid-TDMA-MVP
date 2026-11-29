@@ -140,7 +140,7 @@ def build_role_capabilities(
         {
             "role": "host_verifier",
             "owner": "Trusted Host Deterministic Gates",
-            "invocation": "scripts/agent_harness/{agent_context.py,quality_gates.py,pr_review.py,scope.py}",
+            "invocation": "scripts/agent_harness/{core/agent_context.py,core/scope.py,verification/quality_gates.py,verification/pr_review.py}",
             "prerequisites": ["Python >= 3.10", "git", "clean git filter config"],
             "permissions": {"read": "candidate + external evidence dir", "write": "external evidence dir only", "network": "gh read-only in pr_review.py", "credentials": "gh user session only"},
             "isolation_mode": "host_deterministic_fail_closed",
@@ -158,7 +158,7 @@ def build_role_capabilities(
         {
             "role": "build_boundary",
             "owner": "Host Firmware Build Sandbox",
-            "invocation": "scripts/agent_harness/toolchains/resolver.py / p1/runtime_boundary.py",
+            "invocation": "scripts/agent_harness/toolchains/resolver.py / core/runtime_boundary.py",
             "prerequisites": ["Docker engine", "espressif/idf:v6.1 image", "firmware managed_components cache"],
             "permissions": {"read": "worktree bind mount", "write": "worktree build dir + tmpfs /tmp", "network": "none (--network=none)", "credentials": "none (--cap-drop=ALL, --read-only)"},
             "isolation_mode": "docker_network_none_readonly_cap_drop",
@@ -167,7 +167,7 @@ def build_role_capabilities(
         {
             "role": "mcp_readonly_bridge",
             "owner": "Optional Read-Only MCP Host Bridge",
-            "invocation": "scripts/agent_harness/mcp_server.py (opt-in via --install-mcp)",
+            "invocation": "scripts/agent_harness/adapters/mcp_server.py (opt-in via --install-mcp)",
             "prerequisites": ["mcp==2.3.0 in ~/.local/share/lora-harness/mcp-venv"],
             "permissions": {"read": "preflight/status/verify_candidate", "write": "NONE (read-only P1 bridge)", "network": "gh read-only in preflight", "credentials": "none"},
             "isolation_mode": "read_only_3_tools_no_write",
@@ -254,8 +254,8 @@ def collect(repo: Path = ROOT, profile: str = "core",
                            "NOT_VERIFIED: use --check-auth to validate online"))
 
     for path in ("AGENTS.md",
-                 "docs/development/harness-fast-lane.md",
-                 "docs/development/harness-quality-gates.md",
+                 "docs/harness/harness-fast-lane.md",
+                 "docs/harness/harness-quality-gates.md",
                  ".agents/agents/harness-coordinator.md"):
         add("config:" + path, (repo / path).is_file(), True,
             "Repository configuration present", "Missing repository configuration",
@@ -454,9 +454,9 @@ def run_smoke_checks(repo: Path, profile: str) -> dict:
     """Execute read-only, non-destructive baseline smoke checks (no auto-install/network)."""
     repo = repo.resolve()
     smoke_commands: list[tuple[str, list[str]]] = [
-        ("g0_agent_context", [sys.executable, str(ROOT / "scripts/agent_harness/agent_context.py"), "--repo", str(repo)]),
+        ("g0_agent_context", [sys.executable, str(ROOT / "scripts/agent_harness/core/agent_context.py"), "--repo", str(repo)]),
         ("verify_structure", [sys.executable, str(repo / "scripts/verify_structure.py")]),
-        ("quality_gates_head", [sys.executable, str(ROOT / "scripts/agent_harness/quality_gates.py"), "--repo", str(repo), "--base", "HEAD"]),
+        ("quality_gates_head", [sys.executable, str(ROOT / "scripts/agent_harness/verification/quality_gates.py"), "--repo", str(repo), "--base", "HEAD"]),
     ]
     if profile in ("firmware", "all"):
         smoke_commands.append((

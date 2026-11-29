@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "scripts" / "agent_harness"))
-from p1.state import Journal, StateConflict
+from state.journal import Journal, StateConflict
 
 
 class JournalTests(unittest.TestCase):
@@ -180,7 +180,7 @@ class JournalTests(unittest.TestCase):
                 )
 
             # Journal MUST reject PENDING -> PASSING even with a HostVerificationProof
-            from p1.state import issue_host_proof
+            from state.journal import issue_host_proof
             proof_u2 = issue_host_proof(
                 issue=429,
                 unit_id="U2",
@@ -297,7 +297,7 @@ class JournalTests(unittest.TestCase):
                     "verification_sha256": "a" * 64,
                 },
             }
-            from p1.state import verify_host_proof
+            from state.journal import verify_host_proof
             with self.assertRaises(StateConflict):
                 verify_host_proof(proof_missing_td, issue=429, unit=unit_u1)
 

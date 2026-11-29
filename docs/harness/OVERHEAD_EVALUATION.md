@@ -2,7 +2,7 @@
 
 **Issue:** [#445](https://github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/issues/445) (`[Harness V2][P08-E]`) · **Baseline Revision:** `077233fc39f2f38de51e680593c1175c0e174c68`
 **Authoritative Spec & Plan:** [HARNESS_SPEC.md §6.6, §7.3](HARNESS_SPEC.md#73-measurement-and-grading) · [HARNESS_MASTER_PLAN.md §11](HARNESS_MASTER_PLAN.md#11-p08--orchestrator-multi-round-maker-checker--improvement-pilot) · [HARNESS_BASELINE_REPORT.md §7 (OD-06)](phase-01/HARNESS_BASELINE_REPORT.md#7-wp-f--benchmark-protocol--metric-specifications-harness_specmd-73--od-06)
-**Implementation & Fixtures:** [`scripts/agent_harness/overhead.py`](../../scripts/agent_harness/overhead.py) · [`scripts/agent_harness/orchestrator.py`](../../scripts/agent_harness/orchestrator.py) · [`scripts/agent_harness/p1/state.py`](../../scripts/agent_harness/p1/state.py) · [`scripts/agent_harness/p1/cli.py`](../../scripts/agent_harness/p1/cli.py) · [`matched_benchmark_cohort.json`](../../tests/agent_harness/fixtures/overhead/matched_benchmark_cohort.json) · [`test_overhead.py`](../../tests/agent_harness/test_overhead.py)
+**Implementation & Fixtures:** [`scripts/agent_harness/experiments/overhead.py`](../../scripts/agent_harness/experiments/overhead.py) · [`scripts/agent_harness/core/orchestrator.py`](../../scripts/agent_harness/core/orchestrator.py) · [`scripts/agent_harness/state/journal.py`](../../scripts/agent_harness/state/journal.py) · [`scripts/agent_harness/core/cli.py`](../../scripts/agent_harness/core/cli.py) · [`matched_benchmark_cohort.json`](../../tests/agent_harness/fixtures/overhead/matched_benchmark_cohort.json) · [`test_overhead.py`](../../tests/agent_harness/test_overhead.py)
 
 > [!IMPORTANT]
 > **Honest Scope & Evidence Boundary (`CONTROLLED_FIXTURE` Only):**
@@ -96,7 +96,7 @@ where $c_{\text{review\_bandwidth}} = \left\lfloor \frac{\text{reviewer\_capacit
 
 ### 3.2 Bounded Queue & Lease Verification (`demonstrate_bounded_queue`)
 
-Verified against [`admit_run(..., max_active_global=1)`](../../scripts/agent_harness/orchestrator.py) and `Journal.active_control_runs()` in [`p1/state.py`](../../scripts/agent_harness/p1/state.py):
+Verified against [`admit_run(..., max_active_global=1)`](../../scripts/agent_harness/core/orchestrator.py) and `Journal.active_control_runs()` in [`state/journal.py`](../../scripts/agent_harness/state/journal.py):
 - Active Issue `#44591` admitted (`WIP=1`).
 - Concurrent admission of Issue `#44592` rejected fail-closed (`AdmissionError: Global WIP/queue limit reached: active=1 >= max_active_global=1`).
 - Requesting `build_run_policy(wip_limit=2, sequential_only=False)` rejected fail-closed (`PolicyError: P08-A enforces sequential WIP=1 only; parallel fleet requires P09 approval`).
@@ -110,7 +110,7 @@ Verified against [`admit_run(..., max_active_global=1)`](../../scripts/agent_har
 
 | Requirement / OD | P08 Slice & PR | Implementation / Evidence Surface | Verification Suite & Linked Receipt | Honest Status (2026-11-28) |
 |---|---|---|---|---|
-| `H2-ORC-01` | P08-A (`#437` / PR `#438`) | [`orchestrator.py`](../../scripts/agent_harness/orchestrator.py) (`admit_run`, `dispatch_role`, `build_run_policy`), [`p1/state.py`](../../scripts/agent_harness/p1/state.py) (`control_runs`), [`p1/cli.py`](../../scripts/agent_harness/p1/cli.py) | `test_orchestrator.py`, `test_p1_state.py` | `VERIFIED_SOFTWARE_CONTROLLED` (live multi-model `NOT_VERIFIED`) |
+| `H2-ORC-01` | P08-A (`#437` / PR `#438`) | [`orchestrator.py`](../../scripts/agent_harness/core/orchestrator.py) (`admit_run`, `dispatch_role`, `build_run_policy`), [`state/journal.py`](../../scripts/agent_harness/state/journal.py) (`control_runs`), [`core/cli.py`](../../scripts/agent_harness/core/cli.py) | `test_orchestrator.py`, `test_p1_state.py` | `VERIFIED_SOFTWARE_CONTROLLED` (live multi-model `NOT_VERIFIED`) |
 | `H2-ORC-02` (integrated) | P05 + P08-A (`#437`) | Role ACL (`authorize_role_action`: `planner`/`orchestrator`/`maker`/`host`/`checker`/`owner`), frozen snapshot read-only check | `test_orchestrator.py` | `VERIFIED_SOFTWARE_CONTROLLED` (`SUPERVISED_ONLY`, no OS sandbox) |
 | `H2-ORC-03` | P08-B (`#439` / PR `#440`) | `run_maker_checker_loop`, `record_round_result`, same-candidate `N`-pass streak, `no_progress_threshold`, `run_pilot_scenarios` (`>=5` rounds) | `test_orchestrator.py`, [`pilot_scenarios.json`](../../tests/agent_harness/fixtures/orchestration/pilot_scenarios.json) | `VERIFIED_CONTROLLED_FIXTURE` (`NOT_VERIFIED` live LLM) |
 | `H2-ORC-04` (integrated) | P05 + P08-B (`#439`) | 6-dimension `0–2` rubric (`build_rubric_report`, `audit.schema.json`, `antigravity.py`), hard-gate non-override | `test_orchestrator.py`, `test_pr_review.py` | `SCHEMA_VERIFIED_CALIBRATION_NOT_VERIFIED` (`OD-09`) |

@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "scripts" / "agent_harness"))
-import dependency_checks as dc
+from verification import dependency_checks as dc
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 

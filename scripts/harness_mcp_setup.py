@@ -17,9 +17,9 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 NAME = "lora_harness"
 SDK_VERSION = "2.3.0"
-SERVER = ROOT / "scripts/agent_harness/mcp_server.py"
-REQUIREMENTS = ROOT / "scripts/agent_harness/mcp-requirements.txt"
-SMOKE = ROOT / "scripts/agent_harness/mcp_smoke.py"
+SERVER = ROOT / "scripts/agent_harness/adapters/mcp_server.py"
+REQUIREMENTS = ROOT / "scripts/agent_harness/adapters/mcp-requirements.txt"
+SMOKE = ROOT / "scripts/agent_harness/adapters/mcp_smoke.py"
 
 
 def venv_path(home: Path) -> Path:

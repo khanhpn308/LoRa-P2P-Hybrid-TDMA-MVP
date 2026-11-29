@@ -8,9 +8,9 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "scripts" / "agent_harness"))
-from p1.state import Journal
-from p1.worktrees import make_plan, prepare
-from p1.pilot import (CheckOutcome, PilotBlocked, PilotLedger,
+from state.journal import Journal
+from state.worktrees import make_plan, prepare
+from experiments.pilot import (CheckOutcome, PilotBlocked, PilotLedger,
                       run_simulated_cycle)
 
 
@@ -230,7 +230,7 @@ class PilotTests(unittest.TestCase):
 class PilotDemoSmokeTests(unittest.TestCase):
     def test_offline_pilot_demo_marks_everything_simulated(self):
         """Exercise the real local demo entrypoint, never a model/provider."""
-        from p1.pilot_demo import demo
+        from experiments.pilot_demo import demo
 
         result = demo()
         self.assertEqual(result["status"], "SIMULATED_AWAIT_HUMAN")
@@ -249,7 +249,7 @@ class ArchivedRunbookStaticTests(unittest.TestCase):
     def runbook_text():
         return (
             pathlib.Path(__file__).resolve().parents[2]
-            / "docs" / "development" / "agy-supervised-pilot.md"
+            / "docs" / "harness" / "archive" / "agy-supervised-pilot.md"
         ).read_text(encoding="utf-8")
 
     def test_receipt_validator_python_is_syntactically_valid(self):

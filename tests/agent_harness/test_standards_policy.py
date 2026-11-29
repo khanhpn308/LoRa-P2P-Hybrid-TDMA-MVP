@@ -20,11 +20,11 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "agent_harness"))
-import standards_policy as policy
-import quality_gates as gates
-from snapshot import REFERENCES
+from verification import standards_policy as policy
+from verification import quality_gates as gates
+from core.snapshot import REFERENCES
 
-spec = importlib.util.spec_from_file_location("supervised_harness", ROOT / "scripts/agent_harness/run.py")
+spec = importlib.util.spec_from_file_location("supervised_harness", ROOT / "scripts/agent_harness/core/run.py")
 harness = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(harness)
 
@@ -1089,8 +1089,8 @@ class SupervisedEntrypointTests(PolicyFixture):
             if not (self.root / name).exists():
                 self.write(name, "Read-only fixture reference.\n")
         self.write("README.md", "before\n")
-        self.write(".agent-harness/worker.md", "Modify only approved fixture paths.\n")
-        self.write(".agent-harness/auditor.md", "Review independently.\n")
+        self.write(".agents/agents/worker.md", "Modify only approved fixture paths.\n")
+        self.write(".agents/agents/auditor.md", "Review independently.\n")
         self.write("scripts/agent_harness/adapters/audit.schema.json", "{}\n")
         self.write("scripts/verify_structure.py", "assert True\nprint('Synthetic structure assertion PASS')\n")
         self.commit()

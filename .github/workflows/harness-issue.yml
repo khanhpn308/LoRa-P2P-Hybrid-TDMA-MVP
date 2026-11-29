@@ -46,7 +46,7 @@ jobs:
           test -n "$HARNESS_MODEL"
           test -f /etc/lora-harness/provider-policy.json
           mkdir -p "$RUNNER_TEMP/harness-evidence"
-          python3 scripts/agent_harness/p1/auto_issue.py \
+          python3 scripts/agent_harness/core/auto_issue.py \
             --issue "$ISSUE_NUMBER" \
             --source "$GITHUB_WORKSPACE" \
             --execute \

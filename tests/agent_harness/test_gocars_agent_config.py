@@ -8,8 +8,8 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 AGENT = ROOT / ".agents/agents/gocars-refactor/agent.md"
-STANDARD = ROOT / "docs/development/backend-go/GOCARS.md"
-WORKFLOW = ROOT / "docs/development/backend-go/gocars-agy-workflow.md"
+STANDARD = ROOT / "docs/standards/backend-go/GOCARS.md"
+WORKFLOW = ROOT / "docs/harness/gocars-agy-workflow.md"
 
 
 class GocarsAgentConfigTests(unittest.TestCase):

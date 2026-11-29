@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "scripts" / "agent_harness"))
-import advanced_pack as ap
+from verification import advanced_pack as ap
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 

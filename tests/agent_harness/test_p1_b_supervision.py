@@ -9,8 +9,8 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "scripts" / "agent_harness"))
-from p1.process import execute_checked, ProcessBlocked
-from p1.draft_preview import preview, PublishingBlocked
+from core.process import execute_checked, ProcessBlocked
+from verification.draft_preview import preview, PublishingBlocked
 
 
 def git(repo, *args):
@@ -56,8 +56,8 @@ class ProcessTests(unittest.TestCase):
             fake_proc.pid = 424242
             fake_proc.poll.return_value = None
             fake_proc.communicate.side_effect = [KeyboardInterrupt(), (b"", b"")]
-            with patch("p1.process.subprocess.Popen", return_value=fake_proc), \
-                 patch("p1.process._kill_process_group") as killer:
+            with patch("core.process.subprocess.Popen", return_value=fake_proc), \
+                 patch("core.process._kill_process_group") as killer:
                 with self.assertRaises(KeyboardInterrupt):
                     execute_checked(["sleep", "5"], pathlib.Path(d), timeout=5, execution_id="exec-cancel")
                 killer.assert_called_once_with(424242)

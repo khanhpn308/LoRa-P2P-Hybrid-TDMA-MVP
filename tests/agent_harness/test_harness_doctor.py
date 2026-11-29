@@ -21,8 +21,8 @@ class HarnessDoctorTests(unittest.TestCase):
         self.repo = Path(self.tmp.name)
         for path in (
             "AGENTS.md",
-            "docs/development/harness-fast-lane.md",
-            "docs/development/harness-quality-gates.md",
+            "docs/harness/harness-fast-lane.md",
+            "docs/harness/harness-quality-gates.md",
             ".agents/agents/harness-coordinator.md",
         ):
             f = self.repo / path
