@@ -11,16 +11,141 @@ SMOKE=0
 INSTALL_CORE=0
 INSTALL_MCP=0
 
+# Explicit, supervised clean-machine provisioning (core-first).
+bootstrap() (
+  set -euo pipefail
+  fail() { printf 'NOT_READY: %s\n' "$*" >&2; exit 1; }
+  [ -t 0 ] && [ -t 1 ] || fail "--bootstrap requires an interactive terminal"
+  [ "$EUID" -ne 0 ] || fail "Run bootstrap as your normal Ubuntu/WSL user, not root"
+  [ -r /etc/os-release ] || fail "Ubuntu 24.04 required"
+  . /etc/os-release
+  [ "${ID:-}" = ubuntu ] && [ "${VERSION_ID:-}" = 24.04 ] || fail "Automatic bootstrap supports Ubuntu 24.04 (including WSL2)"
+  command -v apt-get >/dev/null || fail "apt-get unavailable"
+  command -v git >/dev/null || fail "Install Git and clone the trusted repository first"
+  [ "$(git -C "$ROOT" rev-parse --show-toplevel)" = "$ROOT" ] || fail "Run from a trusted repository checkout"
+  for v in LORA_ALLOW_PROD_DB LORA_ALLOW_RF_TX; do
+    value="${!v-}"
+    case "${value,,}" in 1|true|yes|on) fail "Unset $v before bootstrap" ;; esac
+  done
+  for v in LORA_ENV APP_ENV; do
+    value="${!v-}"
+    case "${value,,}" in prod|production) fail "Unset $v before bootstrap" ;; esac
+  done
+  export PATH="$HOME/.local/bin:$PATH"
+  printf 'AI provider [codex/agy/both] (codex): '
+  read -r provider || exit 1
+  provider="${provider:-codex}"
+  case "$provider" in codex|agy|both) ;; *) fail "Unknown provider" ;; esac
+  printf 'Development profile [core/firmware/backend/web/infra/all] (core): '
+  read -r profile || exit 1
+  profile="${profile:-core}"
+  case "$profile" in core|firmware|backend|web|infra|all) ;; *) fail "Unknown profile" ;; esac
+  printf 'Configure optional read-only Harness MCP? [y/N]: '
+  read -r mcp || exit 1
+  case "$mcp" in y|Y|n|N|"") ;; *) fail "Answer y or n" ;; esac
+  # Do not execute an unpinned remote AGY shell installer.
+  if [[ "$provider" != codex ]] && ! command -v agy >/dev/null; then
+    fail "AGY missing. Use the official installer at https://antigravity.google/docs/getting-started?tab=cli, then rerun; no verified pinned automated AGY installer is configured."
+  fi
+  packages=()
+  for p in python3 git gh; do
+    command -v "$p" >/dev/null || packages+=("$p")
+  done
+  if command -v python3 >/dev/null && ! python3 -c 'import sys; raise SystemExit(sys.version_info < (3, 10))'; then
+    fail "Existing Python is older than 3.10; correct the runtime before rerunning"
+  fi
+  need_codex=0
+  if [[ "$provider" != agy ]] && ! command -v codex >/dev/null; then
+    need_codex=1
+    case "$(uname -m)" in
+      x86_64) asset=codex-x86_64-unknown-linux-musl; digest=a2342a8f7f68f088be30620ccfe9cb84162c93a6b56177855961cda3ed6be392 ;;
+      aarch64|arm64) asset=codex-aarch64-unknown-linux-musl; digest=0b99526c185a4425fe96a2214fb7b6a6a7f7c1471883b7afbebe97e15e83e79e ;;
+      *) fail "Unsupported Codex architecture" ;;
+    esac
+    codex_url="https://github.com/openai/codex/releases/download/rust-v0.172.0/$asset.tar.gz"
+    command -v curl >/dev/null || packages+=(curl)
+    command -v tar >/dev/null || packages+=(tar)
+    command -v sha256sum >/dev/null || packages+=(coreutils)
+    if [ -e "$HOME/.local/bin/codex" ] || [ -L "$HOME/.local/bin/codex" ]; then
+      fail "Existing local Codex path is not executable; inspect it rather than overwriting"
+    fi
+  fi
+  printf '\nBootstrap plan (Ubuntu package sources configured on this host):\n'
+  if (("${#packages[@]}")); then printf '  sudo apt-get update; sudo apt-get install: %s\n' "${packages[*]}"; else printf '  Core packages: already present\n'; fi
+  if ((need_codex)); then
+    printf '  Download: %s\n  SHA-256: %s\n  Install to: %s/.local/bin/codex (no sudo)\n' "$codex_url" "$digest" "$HOME"
+  else
+    printf '  Selected provider binaries already present; do not upgrade them automatically\n'
+  fi
+  printf '  Profile: %s (module toolchains/cache diagnostics only; not auto-provisioned)\n' "$profile"
+  printf '  GitHub auth check; optional user login; selected-profile doctor + smoke\n'
+  [[ "$mcp" =~ ^[yY]$ ]] && printf '  Optional MCP: existing installer with its own confirmation\n'
+  printf 'Type INSTALL to approve this plan: '
+  read -r answer || exit 1
+  [ "$answer" = INSTALL ] || fail "Cancelled; no packages changed"
+  if (("${#packages[@]}")); then
+    command -v sudo >/dev/null || fail "sudo unavailable"
+    sudo apt-get update || fail "apt update failed; rerun after resolving package sources"
+    sudo apt-get install -y -- "${packages[@]}" || fail "apt install failed; rerun after resolving package state"
+  fi
+  if ((need_codex)); then
+    tmp="$(mktemp -d)" || fail "Cannot create temporary download directory"
+    staged=""
+    cleanup_download() {
+      [ -z "$staged" ] || rm -f -- "$staged"
+      rm -f -- "$tmp/archive.tar.gz" "$tmp/codex"
+      rmdir -- "$tmp"
+    }
+    trap cleanup_download EXIT
+    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 300 -o "$tmp/archive.tar.gz" "$codex_url" || fail "Codex download failed"
+    printf '%s  %s\n' "$digest" "$tmp/archive.tar.gz" | sha256sum -c - || fail "Codex checksum mismatch"
+    tar -xOzf "$tmp/archive.tar.gz" "$asset" > "$tmp/codex" || fail "Unexpected Codex archive layout"
+    [ -s "$tmp/codex" ] || fail "Empty Codex binary"
+    [ ! -L "$HOME/.local" ] && [ ! -L "$HOME/.local/bin" ] || fail "Refusing symlinked local install directory"
+    mkdir -p -- "$HOME/.local/bin" || fail "Cannot create local bin"
+    # Stage on the same filesystem, then publish atomically without overwriting.
+    staged="$(mktemp "$HOME/.local/bin/.codex.XXXXXX")" || fail "Cannot stage Codex binary"
+    install -m 0755 -- "$tmp/codex" "$staged" || fail "Cannot stage Codex executable"
+    ln -T -- "$staged" "$HOME/.local/bin/codex" || fail "Local Codex path exists or cannot be published"
+    cleanup_download
+    trap - EXIT
+    hash -r
+  fi
+  if [[ "$provider" != agy ]]; then codex --version || fail "Codex version probe failed"; fi
+  if [[ "$provider" != codex ]]; then agy --version || fail "AGY version probe failed"; fi
+  if ! gh auth status >/dev/null 2>&1; then
+    printf 'GitHub login required. Type LOGIN to open the official login flow: '
+    read -r answer || exit 1
+    [ "$answer" = LOGIN ] || fail "GitHub authentication not verified"
+    gh auth login || fail "GitHub login failed"
+  fi
+  if [[ "$mcp" =~ ^[yY]$ ]]; then
+    bash "$ROOT/scripts/setup_harness.sh" --profile "$profile" --install-mcp || fail "MCP setup or profile check failed; rerun after resolving the reported checks"
+  fi
+  bash "$ROOT/scripts/setup_harness.sh" --profile "$profile" --check-auth --smoke || fail "Doctor/smoke failed; resolve reported blockers and rerun"
+  printf 'Local checks passed. Provider authentication and native session capabilities are not certified by doctor.\n'
+  printf 'Launch provider [codex/agy/skip] (skip): '
+  read -r launch || exit 1
+  case "$launch" in
+    codex) [[ "$provider" != agy ]] || fail "Codex was not selected"; cd "$ROOT"; exec codex ;;
+    agy) [[ "$provider" != codex ]] || fail "AGY was not selected"; cd "$ROOT"; exec agy ;;
+    skip|"") printf 'Start the selected CLI from the repository when ready. Reopen the shell if ~/.local/bin was not on PATH.\n' ;;
+    *) fail "Unknown launch choice" ;;
+  esac
+)
+
 usage() {
   cat <<'HELP'
 Usage: bash scripts/setup_harness.sh [--profile core|firmware|backend|web|infra|all]
        [--repo PATH] [--json] [--smoke] [--check-auth] [--install-core] [--install-mcp] [--help]
+       bash scripts/setup_harness.sh --bootstrap
 
 Default: offline read-only diagnostics; no sudo, downloads, package installs, or file edits.
 --repo PATH: inspect a specific repository checkout or worktree (default: script repo root).
 --smoke: run read-only baseline smoke checks (G0, structure, quality gates, firmware toolchain).
 --install-core: explicitly opt in to apt packages python3/git/gh (interactive confirmation).
 --install-mcp: explicitly opt in to install pinned optional MCP SDK v2.3.0 and register Codex/AGY.
+--bootstrap: interactive Ubuntu 24.04 core/provider provisioning + profile diagnostics (standalone flag).
 --check-auth: opt in to gh auth status (may contact GitHub).
 Firmware profile checks local Docker engine + ESP-IDF v6.1 image + managed_components cache.
 Backend profile checks .go-version / go.mod pin + host/Docker Go 1.27.3 toolchain.
@@ -28,6 +153,13 @@ Web profile checks package-lock.json + node/npm + node_modules dependency cache.
 Infra profile checks Docker engine and Docker Compose.
 HELP
 }
+if [ "$#" -eq 1 ] && [ "$1" = --bootstrap ]; then
+  bootstrap
+  exit $?
+fi
+for arg in "$@"; do
+  [ "$arg" != --bootstrap ] || { echo "--bootstrap must be used alone" >&2; exit 2; }
+done
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --profile)

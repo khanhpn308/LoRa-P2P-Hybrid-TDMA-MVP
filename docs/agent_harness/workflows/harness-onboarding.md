@@ -13,7 +13,24 @@ cd ~/projects/iot/LoRa-P2P-Hybrid-TDMA-MVP
 bash scripts/setup_harness.sh
 ```
 
-Trong terminal tương tác, nếu phát hiện thiếu Harness MCP và đã có Codex/AGY, script đề xuất plan MCP và yêu cầu nhập `INSTALL MCP` trước khi cài SDK/cấu hình MCP. Nếu từ chối, script chỉ chạy diagnostics. Trong chế độ noninteractive hoặc `--json`, mọi bước mặc định vẫn read-only, không cài package, sửa Git, gọi sudo, khởi động container hoặc yêu cầu token. Kết quả `READY` chứng tỏ **các điều kiện local cho role core** đã được phát hiện; không bảo đảm credentials còn hợp lệ trên GitHub, agent có Full Access, worker isolation, hay E2E task PASS.
+Lệnh mặc định luôn là diagnostics read-only, kể cả terminal tương tác; không tự đề xuất/cài MCP, package, sửa Git, gọi sudo hoặc khởi động container. Dùng flag tường minh `--install-mcp` khi cần MCP. Kết quả `READY` chứng tỏ **các điều kiện local cho role core** đã được phát hiện; không bảo đảm credentials còn hợp lệ trên GitHub, agent có Full Access, worker isolation, hay E2E task PASS.
+
+### Bootstrap máy mới (Issue #472 — core-first)
+
+Trên Ubuntu 24.04 / WSL2, sau khi cài Git và clone checkout tin cậy:
+
+```bash
+sudo apt-get update && sudo apt-get install -y git
+mkdir -p ~/projects/iot
+cd ~/projects/iot
+git clone https://github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP.git
+cd LoRa-P2P-Hybrid-TDMA-MVP
+bash scripts/setup_harness.sh --bootstrap
+```
+
+Wizard chọn provider, profile và MCP; hiển thị kế hoạch, yêu cầu nhập `INSTALL` trước khi cài. Core packages lấy từ nguồn apt của máy. Codex thiếu sẽ được tải từ [OpenAI Codex release rust-v0.172.0](https://github.com/openai/codex/releases/tag/rust-v0.172.0), xác minh SHA-256 và cài user-local tại `~/.local/bin/codex` (Linux x86_64/aarch64); không cần Node/npm chỉ để chạy Codex. Không tự nâng cấp provider đã có. Nếu AGY chưa cài, dùng [hướng dẫn chính thức](https://antigravity.google/docs/getting-started?tab=cli) rồi chạy lại; chưa có automated AGY installer được pin. GitHub login do người dùng xác nhận; provider login qua CLI khi khởi động. MCP dùng installer opt-in hiện hữu. Doctor + smoke phải pass trước khi đề nghị launch.
+
+**Giới hạn triển khai:** bootstrap hiện tự cài core/Codex; các profile firmware/backend/web/infra/all chỉ kiểm tra module toolchains/cache và báo blocker, chưa tự provision chúng. Không chạy dưới root, không sửa shell profile/permissions, không tự xác thực hay nâng quyền. Mở lại shell nếu cần PATH. Nếu cài lỗi, xử lý blocker rồi chạy lại. Cross-machine state, live native capabilities và E2E vẫn cần kiểm chứng riêng.
 
 Nếu cần kiểm tra môi trường theo vai trò:
 
@@ -53,7 +70,7 @@ Dùng user bình thường của WSL/Linux. Doctor mặc định chỉ phát hi�
 
 ## 3. Cấu hình Harness MCP cho Codex + AGY (tùy chọn)
 
-Sau khi cài Codex và/hoặc AGY, chạy lại lệnh setup thông thường để nhận plan và xác nhận một lần. Hoặc chủ động yêu cầu:
+Sau khi cài Codex và/hoặc AGY, chọn MCP trong wizard `--bootstrap` hoặc chủ động yêu cầu:
 
 ```bash
 bash scripts/setup_harness.sh --install-mcp
