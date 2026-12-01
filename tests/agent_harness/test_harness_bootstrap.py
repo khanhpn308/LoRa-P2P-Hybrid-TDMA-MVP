@@ -1,5 +1,6 @@
 """Offline CLI contract checks for explicit bootstrap; never install packages."""
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -38,7 +39,7 @@ class BootstrapCliTests(unittest.TestCase):
         # Execute the actual helper only; never run any provisioning commands.
         source = SCRIPT.read_text(encoding="utf-8")
         helper = source.split("# Explicit confirmation:", 1)[1].split(
-            "# Explicit, supervised clean-machine provisioning", 1
+            "# Version-pinned image planning:", 1
         )[0]
         helper = "# Explicit confirmation:" + helper
         cases = [
@@ -63,6 +64,59 @@ class BootstrapCliTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, code, result.stderr)
                 self.assertEqual("Invalid confirmation" in result.stderr, retry)
+
+
+    def test_pinned_image_plan(self):
+        source = SCRIPT.read_text(encoding="utf-8")
+        helper = source.split("# Version-pinned image planning:", 1)[1].split(
+            "# Explicit, supervised clean-machine provisioning", 1
+        )[0]
+        helper = "# Version-pinned image planning:" + helper
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "firmware").mkdir()
+            (repo / "backend-go").mkdir()
+            (repo / "firmware/esp-idf-version.txt").write_text("v6.1\n")
+            (repo / ".go-version").write_text("1.27.3\n")
+            (repo / "backend-go/go.mod").write_text("module test\n\ngo 1.27.3\n")
+            subprocess.run(["git", "init", "-q", tmp], check=True)
+            subprocess.run(["git", "-C", tmp, "add", "."], check=True)
+            subprocess.run(["git", "-C", tmp, "-c", "user.name=Test",
+                            "-c", "user.email=test@example.invalid",
+                            "commit", "-qm", "fixture"], check=True)
+            mocks = r'''
+go() { printf 'go version go%s linux/amd64\n' "$mock_go"; }
+docker() {
+  case "$1 $2" in
+    "info --format") return 0 ;;
+    "image inspect") [ "$3" = "$cached" ] ;;
+    *) return 99 ;;
+  esac
+}
+'''
+            # Shell mocks guarantee no real Docker commands/network.
+            for profile, go, cached, expected in [
+                ("core", "1.27.1", "", []),
+                ("firmware", "1.27.1", "", ["espressif/idf:v6.1"]),
+                ("backend", "1.27.1", "", ["golang:1.27.3-alpine"]),
+                ("all", "1.27.1", "", ["espressif/idf:v6.1", "golang:1.27.3-alpine"]),
+                ("all", "1.27.3", "espressif/idf:v6.1", []),
+            ]:
+                with self.subTest(profile=profile, go=go, cached=cached):
+                    result = subprocess.run(
+                        ["bash", "-c", 'set -euo pipefail\n' + helper + mocks
+                         + '\nmock_go="$3"; cached="$4"; plan_pinned_images "$1" "$2"',
+                         "bash", tmp, profile, go, cached],
+                        capture_output=True, text=True, timeout=5, check=False)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.splitlines(), expected)
+            (repo / ".go-version").write_text("latest\n")
+            result = subprocess.run(
+                ["bash", "-c", 'set -euo pipefail\n' + helper + mocks
+                 + '\nmock_go=1.27.1; cached=""; plan_pinned_images "$1" backend',
+                 "bash", tmp], capture_output=True, text=True, timeout=5)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("locally modified Go pin", result.stderr)
 
 
 if __name__ == "__main__":

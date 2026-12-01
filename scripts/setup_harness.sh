@@ -28,6 +28,63 @@ confirm_action() {
   done
 }
 
+# Version-pinned image planning: no network or changes during discovery.
+tracked_pin_text() {
+  local repo="$1" path="$2" pinned current
+  [ -f "$repo/$path" ] && [ ! -L "$repo/$path" ] || return 1
+  pinned="$(git -C "$repo" show "HEAD:$path")" || return 1
+  current="$(cat -- "$repo/$path")" || return 1
+  [ "$current" = "$pinned" ] || return 1
+  printf '%s\n' "$pinned"
+}
+
+plan_pinned_images() {
+  local repo="$1" profile="$2" idf go_pin go_mod go_bin go_version image
+  local -a wanted=()
+  case "$profile" in
+    core|web|infra) return 0 ;;
+    firmware|backend|all) ;;
+    *) return 1 ;;
+  esac
+  if [[ "$profile" == firmware || "$profile" == all ]]; then
+    idf="$(tracked_pin_text "$repo" firmware/esp-idf-version.txt)" ||
+      { echo "Missing or locally modified ESP-IDF pin" >&2; return 1; }
+    [[ "$idf" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] ||
+      { echo "Invalid ESP-IDF version pin" >&2; return 1; }
+    wanted+=("espressif/idf:$idf")
+  fi
+  if [[ "$profile" == backend || "$profile" == all ]]; then
+    go_pin="$(tracked_pin_text "$repo" .go-version)" ||
+      { echo "Missing or locally modified Go pin" >&2; return 1; }
+    go_mod="$(tracked_pin_text "$repo" backend-go/go.mod)" ||
+      { echo "Missing or locally modified go.mod" >&2; return 1; }
+    [[ "$go_pin" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
+      [ "$(printf '%s\n' "$go_mod" | awk '$1 == "go" {print $2}')" = "$go_pin" ] ||
+      { echo "Invalid or inconsistent Go version pin" >&2; return 1; }
+    go_bin="$(command -v go || true)"
+    if [ -z "$go_bin" ] && [ -x /usr/local/go/bin/go ]; then
+      go_bin=/usr/local/go/bin/go
+    fi
+    go_version=""
+    if [ -n "$go_bin" ]; then
+      go_version="$(GOTOOLCHAIN=local "$go_bin" version 2>/dev/null || true)"
+    fi
+    if [[ "$go_version" != "go version go$go_pin "* ]]; then
+      wanted+=("golang:$go_pin-alpine")
+    fi
+  fi
+  if (("${#wanted[@]}")); then
+    command -v docker >/dev/null &&
+      docker info --format '{{.ServerVersion}}' >/dev/null 2>&1 ||
+      { echo "Docker daemon unavailable; install/configure Docker with approved privileges first" >&2; return 1; }
+  fi
+  for image in "${wanted[@]}"; do
+    if ! docker image inspect "$image" >/dev/null 2>&1; then
+      printf '%s\n' "$image"
+    fi
+  done
+}
+
 # Explicit, supervised clean-machine provisioning (core-first).
 bootstrap() (
   set -euo pipefail
@@ -87,6 +144,7 @@ bootstrap() (
       fail "Existing local Codex path is not executable; inspect it rather than overwriting"
     fi
   fi
+  image_plan="$(plan_pinned_images "$ROOT" "$profile")" || fail "Cannot prepare pinned image plan"
   printf '\nBootstrap plan (Ubuntu package sources configured on this host):\n'
   if (("${#packages[@]}")); then printf '  sudo apt-get update; sudo apt-get install: %s\n' "${packages[*]}"; else printf '  Core packages: already present\n'; fi
   if ((need_codex)); then
@@ -94,7 +152,13 @@ bootstrap() (
   else
     printf '  Selected provider binaries already present; do not upgrade them automatically\n'
   fi
-  printf '  Profile: %s (module toolchains/cache diagnostics only; not auto-provisioned)\n' "$profile"
+  printf '  Profile: %s\n' "$profile"
+  if [ -n "$image_plan" ]; then
+    printf '  Docker pulls (repository-pinned tags; network/storage required):\n%s\n' "$image_plan"
+  else
+    printf '  Required firmware/Go images: already available or not required\n'
+  fi
+  printf '  Other module dependencies: diagnostics only; never install floating versions\n'
   printf '  GitHub auth check; optional user login; selected-profile doctor + smoke\n'
   [[ "$mcp" =~ ^[yY]$ ]] && printf '  Optional MCP: existing installer with its own confirmation\n'
   confirm_action INSTALL "Approve this plan" || fail "Cancelled; no packages changed"
@@ -126,6 +190,17 @@ bootstrap() (
     trap - EXIT
     hash -r
   fi
+  # Revalidate the plan after approval; never pull a newly discovered version.
+  current_image_plan="$(plan_pinned_images "$ROOT" "$profile")" || fail "Pinned image plan no longer valid"
+  if [ -n "$current_image_plan" ]; then
+    while IFS= read -r image; do
+      [ -n "$image" ] || continue
+      printf '%s\n' "$image_plan" | grep -Fxq -- "$image" ||
+        fail "Image plan changed; rerun bootstrap for approval"
+      docker pull "$image" || fail "Docker pull failed for $image; rerun after resolving network/storage"
+      docker image inspect "$image" >/dev/null 2>&1 || fail "Image unavailable after pull: $image"
+    done <<< "$current_image_plan"
+  fi
   if [[ "$provider" != agy ]]; then codex --version || fail "Codex version probe failed"; fi
   if [[ "$provider" != codex ]]; then agy --version || fail "AGY version probe failed"; fi
   if ! gh auth status >/dev/null 2>&1; then
@@ -133,7 +208,10 @@ bootstrap() (
     gh auth login || fail "GitHub login failed"
   fi
   if [[ "$mcp" =~ ^[yY]$ ]]; then
-    bash "$ROOT/scripts/setup_harness.sh" --profile "$profile" --install-mcp || fail "MCP setup or profile check failed; rerun after resolving the reported checks"
+    if ! python3 "$ROOT/scripts/harness_mcp_setup.py" --apply; then
+      printf 'Optional MCP setup did not complete; existing configuration must not be overwritten automatically.\n' >&2
+      confirm_action SKIP "Continue without verified MCP" || fail "MCP setup incomplete"
+    fi
   fi
   bash "$ROOT/scripts/setup_harness.sh" --profile "$profile" --check-auth --smoke || fail "Doctor/smoke failed; resolve reported blockers and rerun"
   printf 'Local checks passed. Provider authentication and native session capabilities are not certified by doctor.\n'
@@ -158,7 +236,7 @@ Default: offline read-only diagnostics; no sudo, downloads, package installs, or
 --smoke: run read-only baseline smoke checks (G0, structure, quality gates, firmware toolchain).
 --install-core: explicitly opt in to apt packages python3/git/gh (interactive confirmation).
 --install-mcp: explicitly opt in to install pinned optional MCP SDK v2.3.0 and register Codex/AGY.
---bootstrap: interactive Ubuntu 24.04 core/provider provisioning + profile diagnostics (standalone flag).
+--bootstrap: interactive Ubuntu 24.04 core/provider provisioning + pinned image pulls + profile diagnostics (standalone flag).
 --check-auth: opt in to gh auth status (may contact GitHub).
 Firmware profile checks local Docker engine + ESP-IDF v6.1 image + managed_components cache.
 Backend profile checks .go-version / go.mod pin + host/Docker Go 1.27.3 toolchain.

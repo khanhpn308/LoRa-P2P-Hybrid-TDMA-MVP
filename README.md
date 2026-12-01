@@ -19,7 +19,7 @@ Scheduled Maintenance Superframes between DATA Superframes target a **300 s** sy
 - [Acceptance gates](docs/verification/acceptance-gates.md), [coding standards](docs/agent_harness/standards/coding-standards.md) and [Vietnamese Monorepo Handbook](docs/development/monorepo-guide.md)
 - [Pre-Task-Breakdown Readiness](docs/development/task-breakdown-readiness.md) — Gate field, CODEOWNERS and Path-Scoped Issues
 - [Agent Harness Documentation Map](docs/agent_harness/README.md), [Harness V2 Advanced Pack Index](docs/agent_harness/governance/ADVANCED_PACK.md), [Quality Score & Debt](docs/agent_harness/verification/QUALITY_SCORE.md), and [Generated DB Schema Metadata](docs/generated/db-schema.md) (`SOURCE_DERIVED_ONLY`)
-- [New-machine Harness onboarding](docs/agent_harness/workflows/harness-onboarding.md): after cloning on Ubuntu 24.04/WSL2, run `bash scripts/setup_harness.sh --bootstrap` (core/Codex provisioning; other profiles diagnostics).
+- [New-machine Harness onboarding](docs/agent_harness/workflows/harness-onboarding.md): after cloning on Ubuntu 24.04/WSL2, run `bash scripts/setup_harness.sh --bootstrap` (core/Codex provisioning, repository-pinned ESP-IDF/Go images; remaining dependencies diagnostics).
 
 ## ESP-IDF toolchain baseline — v6.1
 
