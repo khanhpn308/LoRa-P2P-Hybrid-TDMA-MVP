@@ -300,6 +300,66 @@ class HarnessDoctorTests(unittest.TestCase):
         self.assertFalse(payload["ready"])
         self.assertIn("smoke:quality_gates_head", payload["failed_required_checks"])
 
+    def test_onboarding_separates_task_quality_from_environment(self):
+        for gate_rc, env_rc, expected_status, expected_code in (
+            (0, 0, "TASK_QUALITY_PASS", 0),
+            (1, 0, "TASK_QUALITY_BLOCKED", 0),
+            (1, 1, "TASK_QUALITY_BLOCKED", 1),
+            (0, 1, "TASK_QUALITY_PASS", 1),
+            (2, 0, "TASK_QUALITY_NOT_VERIFIED", 1),
+            (None, 0, "TASK_QUALITY_NOT_VERIFIED", 1),
+        ):
+            with self.subTest(gate=gate_rc, env=env_rc):
+                report, _ = self.report()
+                smoke = {"executed": True, "passed": gate_rc == env_rc == 0,
+                         "checks": [
+                             {"smoke": "g0_agent_context", "status": "PASS" if env_rc == 0 else "FAIL", "exit_code": env_rc},
+                             {"smoke": "verify_structure", "status": "PASS", "exit_code": 0},
+                             {"smoke": "quality_gates_head", "status": "PASS" if gate_rc == 0 else "FAIL", "exit_code": gate_rc, "quality_status": expected_status},
+                         ]}
+                stream = io.StringIO()
+                with patch.object(doctor, "collect", return_value=report), \
+                     patch.object(doctor, "run_smoke_checks", return_value=smoke), \
+                     contextlib.redirect_stdout(stream):
+                    code = doctor.main(["--json", "--onboarding"])
+                payload = json.loads(stream.getvalue())
+                self.assertEqual(code, expected_code)
+                self.assertEqual(payload["environment_ready"], env_rc == 0)
+                self.assertEqual(payload["task_quality_status"], expected_status)
+                self.assertEqual(payload["onboarding_ready"], expected_code == 0)
+                self.assertEqual(payload["ready"], gate_rc == env_rc == 0)
+
+    def test_onboarding_requires_complete_environment_smoke(self):
+        report, _ = self.report()
+        smoke = {"executed": True, "passed": True, "checks": [
+            {"smoke": "quality_gates_head", "status": "PASS", "exit_code": 0,
+             "quality_status": "TASK_QUALITY_PASS"}]}
+        result = doctor.classify_readiness(report, smoke)
+        self.assertFalse(result["onboarding_ready"])
+        self.assertIn("smoke:g0_agent_context:missing_or_duplicate", result["environment_failed_checks"])
+
+    def test_quality_gate_status_requires_real_report(self):
+        source = "a" * 40
+        report = {"source_sha": source, "base_sha": source,
+                  "results": [], "ready_to_merge": False, "auto_check": "BLOCKED"}
+        self.assertEqual(doctor.quality_gate_status(1, json.dumps(report)), "TASK_QUALITY_BLOCKED")
+        report["auto_check"] = "AUTO_CHECK_PASS"
+        self.assertEqual(doctor.quality_gate_status(0, json.dumps(report)), "TASK_QUALITY_PASS")
+        for rc, output in ((1, ""), (1, "traceback"), (1, json.dumps(report)),
+                           (0, "{}"), (2, json.dumps(report)), (None, json.dumps(report))):
+            with self.subTest(rc=rc, output=output):
+                self.assertEqual(doctor.quality_gate_status(rc, output), "TASK_QUALITY_NOT_VERIFIED")
+
+    def test_onboarding_never_overrides_failed_required_dependency(self):
+        report, _ = self.report(auth=False)
+        smoke = {"executed": True, "passed": False, "checks": [
+            {"smoke": "quality_gates_head", "status": "FAIL", "exit_code": 1,
+             "quality_status": "TASK_QUALITY_BLOCKED"}]}
+        result = doctor.classify_readiness(report, smoke)
+        self.assertFalse(result["environment_ready"])
+        self.assertFalse(result["onboarding_ready"])
+        self.assertIn("gh_auth_config", result["environment_failed_checks"])
+
     def test_setup_harness_script_valid_and_read_only_by_default(self):
         setup_sh = Path(__file__).resolve().parents[2] / "scripts" / "setup_harness.sh"
         text = setup_sh.read_text(encoding="utf-8")

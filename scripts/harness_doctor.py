@@ -40,7 +40,7 @@ def probe(argv: list[str], timeout: int = 10) -> bool:
         return False
 
 
-def probe_stdout(argv: list[str], timeout: int = 10) -> tuple[int | None, str]:
+def probe_stdout(argv: list[str], timeout: int = 10, *, max_output: int = 8192) -> tuple[int | None, str]:
     """Run a bounded fixed command returning (returncode, stdout); suppress stderr."""
     try:
         completed = subprocess.run(
@@ -49,9 +49,9 @@ def probe_stdout(argv: list[str], timeout: int = 10) -> tuple[int | None, str]:
         )
         raw = completed.stdout or b""
         if isinstance(raw, bytes):
-            text = raw[:8192].decode("utf-8", errors="replace")
+            text = raw[:max_output].decode("utf-8", errors="replace")
         else:
-            text = str(raw)[:8192]
+            text = str(raw)[:max_output]
         return completed.returncode, text
     except (OSError, subprocess.TimeoutExpired):
         return None, ""
@@ -486,6 +486,27 @@ def collect(repo: Path = ROOT, profile: str = "core",
             ]}
 
 
+def quality_gate_status(rc: int | None, output: str) -> str:
+    """Require a valid baseline report; an arbitrary exit 1 is not a gate verdict."""
+    try:
+        report = json.loads(output)
+        if not isinstance(report, dict):
+            return "TASK_QUALITY_NOT_VERIFIED"
+        source = report.get("source_sha", "")
+        if (not isinstance(source, str) or not re.fullmatch(r"[0-9a-f]{40}", source)
+                or report.get("base_sha") != source
+                or report.get("ready_to_merge") is not False
+                or not isinstance(report.get("results"), list)):
+            return "TASK_QUALITY_NOT_VERIFIED"
+        if rc == 0 and report.get("auto_check") == "AUTO_CHECK_PASS":
+            return "TASK_QUALITY_PASS"
+        if rc == 1 and report.get("auto_check") == "BLOCKED":
+            return "TASK_QUALITY_BLOCKED"
+    except (ValueError, TypeError, RecursionError):
+        pass
+    return "TASK_QUALITY_NOT_VERIFIED"
+
+
 def run_smoke_checks(repo: Path, profile: str) -> dict:
     """Execute read-only, non-destructive baseline smoke checks (no auto-install/network)."""
     repo = repo.resolve()
@@ -503,7 +524,10 @@ def run_smoke_checks(repo: Path, profile: str) -> dict:
     results: list[dict] = []
     all_ok = True
     for name, cmd in smoke_commands:
-        rc, out = probe_stdout(cmd, timeout=60)
+        if name == "quality_gates_head":
+            rc, out = probe_stdout(cmd, timeout=60, max_output=2_097_152)
+        else:
+            rc, out = probe_stdout(cmd, timeout=60)
         passed = rc == 0
         if not passed:
             all_ok = False
@@ -514,7 +538,59 @@ def run_smoke_checks(repo: Path, profile: str) -> dict:
             "command": [Path(cmd[0]).name, *[Path(c).name if i == 1 else c for i, c in enumerate(cmd[1:], start=1)]],
             "summary": out.strip()[:240],
         })
+        if name == "quality_gates_head":
+            results[-1]["quality_status"] = quality_gate_status(rc, out)
     return {"executed": True, "passed": all_ok, "checks": results}
+
+
+def classify_readiness(report: dict, smoke: dict | None = None) -> dict:
+    """Separate onboarding readiness from current-worktree quality acceptance.
+
+    Preserve the legacy strict ready/failed_required_checks contract. Only an
+    explicit onboarding invocation may use onboarding_ready as its exit status.
+    A broken or missing quality runner is not a successful onboarding check.
+    """
+    initial_ready = bool(report["ready"])
+    environment_failures = list(report["failed_required_checks"])
+    task_quality_status = "NOT_RUN"
+    if smoke is not None:
+        checks = smoke["checks"]
+        quality = [s for s in checks if s["smoke"] == "quality_gates_head"]
+        required_smoke = {"g0_agent_context", "verify_structure"}
+        if report.get("profile") in ("firmware", "all"):
+            required_smoke.add("toolchain_check")
+        for name in sorted(required_smoke):
+            matching = [s for s in checks if s["smoke"] == name]
+            if len(matching) != 1:
+                environment_failures.append(f"smoke:{name}:missing_or_duplicate")
+        for s in checks:
+            if s["status"] != "PASS":
+                name = f"smoke:{s['smoke']}"
+                report["failed_required_checks"].append(name)
+                if s["smoke"] != "quality_gates_head":
+                    environment_failures.append(name)
+        if len(quality) == 1:
+            gate = quality[0]
+            verdict = gate.get("quality_status")
+            if gate["status"] == "PASS" and gate["exit_code"] == 0 and verdict == "TASK_QUALITY_PASS":
+                task_quality_status = verdict
+            elif gate["status"] == "FAIL" and gate["exit_code"] == 1 and verdict == "TASK_QUALITY_BLOCKED":
+                task_quality_status = verdict
+            else:
+                task_quality_status = "TASK_QUALITY_NOT_VERIFIED"
+        else:
+            task_quality_status = "TASK_QUALITY_NOT_VERIFIED"
+        if not smoke["passed"]:
+            report["ready"] = False
+
+    environment_ready = initial_ready and not environment_failures
+    report["environment_ready"] = environment_ready
+    report["environment_failed_checks"] = environment_failures
+    report["task_quality_status"] = task_quality_status
+    report["onboarding_ready"] = environment_ready and task_quality_status in (
+        "TASK_QUALITY_PASS", "TASK_QUALITY_BLOCKED"
+    )
+    return report
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -528,17 +604,18 @@ def main(argv: list[str] | None = None) -> int:
                         help="Opt-in gh auth status; may access GitHub")
     parser.add_argument("--smoke", action="store_true",
                         help="Run read-only baseline smoke checks without modifying files")
+    parser.add_argument("--onboarding", action="store_true",
+                        help="Run smoke checks; report environment readiness separately from current-worktree gates")
     args = parser.parse_args(argv)
+    if args.smoke and args.onboarding:
+        parser.error("--smoke and --onboarding are separate modes")
     profile = PROFILE_ALIASES.get(args.profile, args.profile)
     report = collect(repo=args.repo, profile=profile, check_auth=args.check_auth)
-    if args.smoke:
+    smoke = None
+    if args.smoke or args.onboarding:
         smoke = run_smoke_checks(repo=args.repo, profile=profile)
         report["smoke"] = smoke
-        if not smoke["passed"]:
-            report["ready"] = False
-            report["failed_required_checks"].extend(
-                [f"smoke:{s['smoke']}" for s in smoke["checks"] if s["status"] != "PASS"]
-            )
+    classify_readiness(report, smoke)
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
@@ -550,9 +627,19 @@ def main(argv: list[str] | None = None) -> int:
         if "smoke" in report:
             for s in report["smoke"]["checks"]:
                 print(f"[{s['status']}] smoke:{s['smoke']} (exit={s['exit_code']})")
-        print("READY" if report["ready"] else "NOT_READY")
+        if args.smoke or args.onboarding:
+            print("ENVIRONMENT_READY" if report["environment_ready"] else "ENVIRONMENT_NOT_READY")
+            print(report["task_quality_status"])
+            if report["task_quality_status"] == "TASK_QUALITY_BLOCKED":
+                print("Current-worktree gates remain BLOCKED; do not treat onboarding as task acceptance.")
+            elif report["task_quality_status"] == "TASK_QUALITY_NOT_VERIFIED":
+                print("Quality gate runner result unavailable or invalid; onboarding cannot complete.")
+        if args.onboarding:
+            print("ONBOARDING_READY" if report["onboarding_ready"] else "ONBOARDING_NOT_READY")
+        else:
+            print("READY" if report["ready"] else "NOT_READY")
         print("Build/HIL/RF/security are NOT_VERIFIED by this doctor.")
-    return 0 if report["ready"] else 1
+    return 0 if (report["onboarding_ready"] if args.onboarding else report["ready"]) else 1
 
 
 if __name__ == "__main__":

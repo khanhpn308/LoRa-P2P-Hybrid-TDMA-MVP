@@ -28,7 +28,7 @@ cd LoRa-P2P-Hybrid-TDMA-MVP
 bash scripts/setup_harness.sh --bootstrap
 ```
 
-Wizard chọn provider, profile và MCP; hiển thị kế hoạch, yêu cầu nhập `INSTALL` trước khi cài (bỏ khoảng trắng đầu/cuối; nhập sai sẽ được hỏi lại; `n` để hủy). Core packages lấy từ nguồn apt của máy. Codex thiếu sẽ được tải từ [OpenAI Codex release rust-v0.172.0](https://github.com/openai/codex/releases/tag/rust-v0.172.0), xác minh SHA-256 và cài user-local tại `~/.local/bin/codex` (Linux x86_64/aarch64); không cần Node/npm chỉ để chạy Codex. Không tự nâng cấp provider đã có. Nếu AGY chưa cài, dùng [hướng dẫn chính thức](https://antigravity.google/docs/getting-started?tab=cli) rồi chạy lại; chưa có automated AGY installer được pin. GitHub login do người dùng xác nhận; provider login qua CLI khi khởi động. MCP dùng installer opt-in hiện hữu. Doctor + smoke phải pass trước khi đề nghị launch.
+Wizard chọn provider, profile và MCP; hiển thị kế hoạch, yêu cầu nhập `INSTALL` trước khi cài (bỏ khoảng trắng đầu/cuối; nhập sai sẽ được hỏi lại; `n` để hủy). Core packages lấy từ nguồn apt của máy. Codex thiếu sẽ được tải từ [OpenAI Codex release rust-v0.172.0](https://github.com/openai/codex/releases/tag/rust-v0.172.0), xác minh SHA-256 và cài user-local tại `~/.local/bin/codex` (Linux x86_64/aarch64); không cần Node/npm chỉ để chạy Codex. Không tự nâng cấp provider đã có. Nếu AGY chưa cài, dùng [hướng dẫn chính thức](https://antigravity.google/docs/getting-started?tab=cli) rồi chạy lại; chưa có automated AGY installer được pin. GitHub login do người dùng xác nhận; provider login qua CLI khi khởi động. MCP dùng installer opt-in hiện hữu. Doctor + environment smoke phải pass trước khi đề nghị launch; current-worktree Quality Gates được báo độc lập bằng chế độ `--onboarding`.
 
 **Version pinning:** với firmware/backend/all, wizard đọc pin từ `firmware/esp-idf-version.txt`, `.go-version` và đối chiếu `backend-go/go.mod` tại HEAD sạch (các file pin không được sửa local). Chỉ đề xuất `docker pull` image đúng tag còn thiếu; nếu Go host đúng pin, không cần tải Go image. Hiển thị kế hoạch trước `INSTALL`, không dùng `latest`; Docker tag không phải digest lock. Nếu MCP tùy chọn lỗi, nhập `SKIP` để tiếp tục kiểm tra mà không ghi đè cấu hình. Không đánh dấu MCP PASS khi bỏ qua.
 
@@ -51,7 +51,9 @@ Chỉ khi chấp nhận dùng mạng để kiểm tra GitHub session:
 bash scripts/setup_harness.sh --check-auth
 ```
 
-**Exit codes:** 0 khi mọi `required` check PASS; 1 khi thiếu/sai required check; 2 nếu CLI args không hợp lệ. `WARN` không làm block, `SKIP` là chưa chạy, không phải PASS. `--json` có các trường `schema_version`, `profile`, `ready`, `failed_required_checks`, `checks` và `limitations`.
+**Onboarding và Task Quality:** `bash scripts/setup_harness.sh --profile all --check-auth --onboarding` chạy cùng smoke checks như `--smoke` nhưng phân loại kết quả. `ENVIRONMENT_READY` chỉ khi dependencies, G0, structure và toolchain smoke (nếu áp dụng) PASS. `TASK_QUALITY_BLOCKED` (quality runner exit 1 kèm JSON verdict hợp lệ cho HEAD) không làm fail onboarding, nhưng vẫn block task acceptance; lỗi runner khác hoặc thiếu kết quả (`TASK_QUALITY_NOT_VERIFIED`) vẫn block onboarding. `--smoke` giữ nguyên exit code nghiêm ngặt. JSON giữ `ready` và `failed_required_checks` nghiêm ngặt, bổ sung `environment_ready`, `environment_failed_checks`, `task_quality_status`, `onboarding_ready`. `ONBOARDING_READY` không phải `AUTO_CHECK_PASS` hoặc quyền bypass Quality Gates.
+
+**Exit codes:** 0 khi mọi `required` check PASS trong mode nghiêm ngặt, hoặc `onboarding_ready` trong mode `--onboarding`; 1 khi mode tương ứng bị block; 2 nếu CLI args không hợp lệ. `WARN` không làm block, `SKIP` là chưa chạy, không phải PASS. `--json` có các trường `schema_version`, `profile`, `ready`, `failed_required_checks`, `checks` và `limitations`.
 
 ## 2. Cài core tools có xác nhận, không tự ý thay đổi máy
 

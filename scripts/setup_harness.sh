@@ -8,6 +8,7 @@ PROFILE="core"
 JSON=0
 ONLINE=0
 SMOKE=0
+ONBOARDING=0
 INSTALL_CORE=0
 INSTALL_MCP=0
 
@@ -236,8 +237,8 @@ bootstrap() (
       confirm_action SKIP "Continue without verified MCP" || fail "MCP setup incomplete"
     fi
   fi
-  bash "$ROOT/scripts/setup_harness.sh" --profile "$profile" --check-auth --smoke || fail "Doctor/smoke failed; resolve reported blockers and rerun"
-  printf 'Local checks passed. Provider authentication and native session capabilities are not certified by doctor.\n'
+  bash "$ROOT/scripts/setup_harness.sh" --profile "$profile" --check-auth --onboarding || fail "Onboarding checks failed; resolve reported blockers and rerun"
+  printf 'Environment checks passed. Current-worktree task gates, provider authentication and native session capabilities remain separate.\n'
   printf 'Launch provider [codex/agy/skip] (skip): '
   read -r launch || exit 1
   case "$launch" in
@@ -251,12 +252,13 @@ bootstrap() (
 usage() {
   cat <<'HELP'
 Usage: bash scripts/setup_harness.sh [--profile core|firmware|backend|all]
-       [--repo PATH] [--json] [--smoke] [--check-auth] [--install-core] [--install-mcp] [--help]
+       [--repo PATH] [--json] [--smoke] [--onboarding] [--check-auth] [--install-core] [--install-mcp] [--help]
        bash scripts/setup_harness.sh --bootstrap
 
 Default: offline read-only diagnostics; no sudo, downloads, package installs, or file edits.
 --repo PATH: inspect a specific repository checkout or worktree (default: script repo root).
---smoke: run read-only baseline smoke checks (G0, structure, quality gates, firmware toolchain).
+--smoke: run strict read-only baseline smoke checks (G0, structure, quality gates, firmware toolchain).
+--onboarding: run the same smoke checks, report environment and task quality separately; task acceptance is never implied.
 --install-core: explicitly opt in to apt packages python3/git/gh (interactive confirmation).
 --install-mcp: explicitly opt in to install pinned optional MCP SDK v2.3.0 and register Codex/AGY.
 --bootstrap: interactive Ubuntu 24.04 core/provider provisioning + pinned image pulls + profile diagnostics (standalone flag).
@@ -283,6 +285,7 @@ while [ "$#" -gt 0 ]; do
       REPO="$2"; shift 2 ;;
     --json) JSON=1; shift ;;
     --smoke) SMOKE=1; shift ;;
+    --onboarding) ONBOARDING=1; shift ;;
     --check-auth) ONLINE=1; shift ;;
     --install-core) INSTALL_CORE=1; shift ;;
     --install-mcp) INSTALL_MCP=1; shift ;;
@@ -294,12 +297,16 @@ case "$PROFILE" in web|infra) PROFILE=backend ;; esac
 case "$PROFILE" in core|firmware|backend|all) ;; *)
   echo "Invalid profile: $PROFILE" >&2; exit 2 ;; esac
 
-if [ "$INSTALL_MCP" -eq 1 ] && { [ "$JSON" -eq 1 ] || [ "$SMOKE" -eq 1 ]; }; then
-  echo "--install-mcp cannot be combined with --json or --smoke" >&2; exit 2
+if [ "$SMOKE" -eq 1 ] && [ "$ONBOARDING" -eq 1 ]; then
+  echo "--smoke and --onboarding are separate modes" >&2; exit 2
+fi
+
+if [ "$INSTALL_MCP" -eq 1 ] && { [ "$JSON" -eq 1 ] || [ "$SMOKE" -eq 1 ] || [ "$ONBOARDING" -eq 1 ]; }; then
+  echo "--install-mcp cannot be combined with --json, --smoke or --onboarding" >&2; exit 2
 fi
 
 if [ "$INSTALL_CORE" -eq 1 ]; then
-  [ "$JSON" -eq 0 ] && [ "$SMOKE" -eq 0 ] || { echo "--install-core cannot be combined with --json or --smoke" >&2; exit 2; }
+  [ "$JSON" -eq 0 ] && [ "$SMOKE" -eq 0 ] && [ "$ONBOARDING" -eq 0 ] || { echo "--install-core cannot be combined with --json, --smoke or --onboarding" >&2; exit 2; }
   [ -f /etc/os-release ] || { echo "Automatic package mode requires Debian/Ubuntu." >&2; exit 2; }
   # Do not execute untrusted shell content; /etc/os-release is the local OS file.
   . /etc/os-release
@@ -341,4 +348,5 @@ set -- --profile "$PROFILE" --repo "$REPO"
 if [ "$JSON" -eq 1 ]; then set -- "$@" --json; fi
 if [ "$ONLINE" -eq 1 ]; then set -- "$@" --check-auth; fi
 if [ "$SMOKE" -eq 1 ]; then set -- "$@" --smoke; fi
+if [ "$ONBOARDING" -eq 1 ]; then set -- "$@" --onboarding; fi
 exec python3 "$ROOT/scripts/harness_doctor.py" "$@"

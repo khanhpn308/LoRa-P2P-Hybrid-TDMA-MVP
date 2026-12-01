@@ -36,6 +36,12 @@ class BootstrapCliTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
 
 
+    def test_onboarding_rejects_strict_smoke_and_install_flags(self):
+        for flag in ("--smoke", "--install-core", "--install-mcp"):
+            with self.subTest(flag=flag):
+                result = self.run_setup("--onboarding", flag)
+                self.assertEqual(result.returncode, 2)
+
     def test_confirmation_input_handling(self):
         # Execute the actual helper only; never run any provisioning commands.
         source = SCRIPT.read_text(encoding="utf-8")
@@ -95,7 +101,7 @@ go() { printf 'go version go%s linux/amd64\n' "$mock_go"; }
 docker() {
   case "$1 $2" in
     "info --format") return 0 ;;
-    "image inspect") [ "$3" = "$cached" ] ;;
+    "image inspect") [[ "$cached" == "*" || "$3" == "$cached" ]] ;;
     *) return 99 ;;
   esac
 }
@@ -119,6 +125,19 @@ docker() {
                         capture_output=True, text=True, timeout=5, check=False)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(result.stdout.splitlines(), expected)
+            # A fully provisioned host must have an empty plan on repeated runs.
+            for go_version in ("1.27.1", "1.27.3"):
+                result = subprocess.run(
+                    ["bash", "-c", 'set -euo pipefail\n' + helper + mocks
+                     + '\nROOT="$2"; mock_go="$3"; cached="*"; '
+                       'plan_pinned_images "$1" all; plan_pinned_images "$1" all',
+                     "bash", tmp, str(SCRIPT.parents[1]), go_version],
+                    capture_output=True, text=True, timeout=5, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "")
+            unchanged = subprocess.run(["git", "-C", tmp, "status", "--porcelain"],
+                                       capture_output=True, text=True, check=True)
+            self.assertEqual(unchanged.stdout, "")
             compose = repo / "deploy/compose.yaml"
             original = compose.read_text()
             compose.write_text(original.replace("postgres:16-alpine", "postgres:latest"))
