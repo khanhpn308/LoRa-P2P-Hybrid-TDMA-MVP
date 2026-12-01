@@ -11,6 +11,23 @@ SMOKE=0
 INSTALL_CORE=0
 INSTALL_MCP=0
 
+# Explicit confirmation: trim surrounding whitespace, never infer consent.
+confirm_action() {
+  local expected="$1" prompt="$2" answer
+  while true; do
+    printf '%s [%s/n]: ' "$prompt" "$expected"
+    IFS= read -r answer || return 1
+    # Trim only leading/trailing whitespace (including CR from pasted input).
+    answer="${answer#"${answer%%[![:space:]]*}"}"
+    answer="${answer%"${answer##*[![:space:]]}"}"
+    case "$answer" in
+      "$expected") return 0 ;;
+      n|N) return 1 ;;
+      *) printf 'Invalid confirmation. Type %s to approve or n to cancel.\n' "$expected" >&2 ;;
+    esac
+  done
+}
+
 # Explicit, supervised clean-machine provisioning (core-first).
 bootstrap() (
   set -euo pipefail
@@ -80,9 +97,7 @@ bootstrap() (
   printf '  Profile: %s (module toolchains/cache diagnostics only; not auto-provisioned)\n' "$profile"
   printf '  GitHub auth check; optional user login; selected-profile doctor + smoke\n'
   [[ "$mcp" =~ ^[yY]$ ]] && printf '  Optional MCP: existing installer with its own confirmation\n'
-  printf 'Type INSTALL to approve this plan: '
-  read -r answer || exit 1
-  [ "$answer" = INSTALL ] || fail "Cancelled; no packages changed"
+  confirm_action INSTALL "Approve this plan" || fail "Cancelled; no packages changed"
   if (("${#packages[@]}")); then
     command -v sudo >/dev/null || fail "sudo unavailable"
     sudo apt-get update || fail "apt update failed; rerun after resolving package sources"
@@ -114,9 +129,7 @@ bootstrap() (
   if [[ "$provider" != agy ]]; then codex --version || fail "Codex version probe failed"; fi
   if [[ "$provider" != codex ]]; then agy --version || fail "AGY version probe failed"; fi
   if ! gh auth status >/dev/null 2>&1; then
-    printf 'GitHub login required. Type LOGIN to open the official login flow: '
-    read -r answer || exit 1
-    [ "$answer" = LOGIN ] || fail "GitHub authentication not verified"
+    confirm_action LOGIN "GitHub login required. Open the official login flow" || fail "GitHub authentication not verified"
     gh auth login || fail "GitHub login failed"
   fi
   if [[ "$mcp" =~ ^[yY]$ ]]; then
