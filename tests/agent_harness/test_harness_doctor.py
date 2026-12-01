@@ -114,7 +114,7 @@ class HarnessDoctorTests(unittest.TestCase):
                 self.assertIn("postgres_image", report["failed_required_checks"])
                 checks = {entry["check"]: entry["status"] for entry in report["checks"]}
                 self.assertEqual(checks["mqtt_image"], "PASS")
-                self.assertEqual(checks["nginx_image"], "SKIP" if profile == "backend" else "PASS")
+                self.assertEqual(checks["nginx_image"], "PASS")
         for profile in ("core", "firmware"):
             report, _ = self.report(profile=profile)
             checks = {entry["check"]: entry["status"] for entry in report["checks"]}
@@ -215,10 +215,11 @@ class HarnessDoctorTests(unittest.TestCase):
             blocked = doctor.collect(repo=self.repo, profile="backend")
         self.assertIn("go_toolchain", blocked["failed_required_checks"])
 
-    def test_backend_includes_web_and_legacy_alias(self):
+    def test_backend_includes_web_infra_and_legacy_aliases(self):
         backend, _ = self.report(profile="backend")
-        legacy, _ = self.report(profile="web")
-        self.assertEqual(backend, legacy)
+        for alias in ("web", "infra"):
+            legacy, _ = self.report(profile=alias)
+            self.assertEqual(backend, legacy)
         self.assertEqual(backend["profile"], "backend")
         for check in ("go_pin", "web_lockfile", "web_deps_cache"):
             self.assertIn(check, backend["failed_required_checks"])
@@ -227,7 +228,7 @@ class HarnessDoctorTests(unittest.TestCase):
         self.assertEqual(by_name["docker_compose"], "PASS")
         self.assertEqual(by_name["postgres_image"], "PASS")
         self.assertEqual(by_name["mqtt_image"], "PASS")
-        self.assertEqual(by_name["nginx_image"], "SKIP")
+        self.assertEqual(by_name["nginx_image"], "PASS")
 
     def test_web_and_firmware_dependency_caches_fail_closed_when_missing(self):
         (self.repo / "clients/web-dashboard").mkdir(parents=True)

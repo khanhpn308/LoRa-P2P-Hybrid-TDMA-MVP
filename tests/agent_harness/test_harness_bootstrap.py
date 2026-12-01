@@ -104,12 +104,12 @@ docker() {
             for profile, go, cached, expected in [
                 ("core", "1.27.1", "", []),
                 ("firmware", "1.27.1", "", ["espressif/idf:v6.1"]),
-                ("backend", "1.27.1", "", ["golang:1.27.3-alpine", "postgres:16-alpine", "eclipse-mosquitto:2.0"]),
-                ("web", "1.27.1", "", ["golang:1.27.3-alpine", "postgres:16-alpine", "eclipse-mosquitto:2.0"]),
-                ("infra", "1.27.1", "", ["postgres:16-alpine", "eclipse-mosquitto:2.0", "nginx:1.27-alpine"]),
+                ("backend", "1.27.1", "", ["golang:1.27.3-alpine", "postgres:16-alpine", "eclipse-mosquitto:2.0", "nginx:1.27-alpine"]),
+                ("web", "1.27.1", "", ["golang:1.27.3-alpine", "postgres:16-alpine", "eclipse-mosquitto:2.0", "nginx:1.27-alpine"]),
+                ("infra", "1.27.1", "", ["golang:1.27.3-alpine", "postgres:16-alpine", "eclipse-mosquitto:2.0", "nginx:1.27-alpine"]),
                 ("all", "1.27.1", "", ["espressif/idf:v6.1", "golang:1.27.3-alpine", "postgres:16-alpine", "eclipse-mosquitto:2.0", "nginx:1.27-alpine"]),
                 ("all", "1.27.3", "espressif/idf:v6.1", ["postgres:16-alpine", "eclipse-mosquitto:2.0", "nginx:1.27-alpine"]),
-                ("backend", "1.27.3", "postgres:16-alpine", ["eclipse-mosquitto:2.0"]),
+                ("backend", "1.27.3", "postgres:16-alpine", ["eclipse-mosquitto:2.0", "nginx:1.27-alpine"]),
             ]:
                 with self.subTest(profile=profile, go=go, cached=cached):
                     result = subprocess.run(
@@ -151,6 +151,8 @@ docker() {
         self.assertEqual(list(parse_service_images(original, names).values()),
                          ["postgres:16-alpine", "eclipse-mosquitto:2.0", "nginx:1.27-alpine"])
         self.assertEqual(required_services("web"), required_services("backend"))
+        self.assertEqual(required_services("infra"), required_services("backend"))
+        self.assertEqual(required_services("backend"), required_services("all"))
         for bad in ("postgres:latest", "postgres:${TAG}", "other:16-alpine",
                     "postgres", "postgres:16-alpine\n    image: postgres:17-alpine"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):

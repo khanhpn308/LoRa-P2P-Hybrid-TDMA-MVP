@@ -41,10 +41,10 @@ tracked_pin_text() {
 plan_pinned_images() {
   local repo="$1" profile="$2" idf go_pin go_mod go_bin go_version image service_pins
   local -a wanted=()
-  [ "$profile" != web ] || profile=backend
+  case "$profile" in web|infra) profile=backend ;; esac
   case "$profile" in
     core) return 0 ;;
-    firmware|backend|infra|all) ;;
+    firmware|backend|all) ;;
     *) return 1 ;;
   esac
   if [[ "$profile" == firmware || "$profile" == all ]]; then
@@ -74,7 +74,7 @@ plan_pinned_images() {
       wanted+=("golang:$go_pin-alpine")
     fi
   fi
-  if [[ "$profile" == backend || "$profile" == infra || "$profile" == all ]]; then
+  if [[ "$profile" == backend || "$profile" == all ]]; then
     service_pins="$(python3 "$ROOT/scripts/harness_bootstrap.py" --repo "$repo" --profile "$profile")" ||
       { echo "Cannot prepare tracked Compose service image pins" >&2; return 1; }
     while IFS= read -r image; do
@@ -118,11 +118,11 @@ bootstrap() (
   read -r provider || exit 1
   provider="${provider:-codex}"
   case "$provider" in codex|agy|both) ;; *) fail "Unknown provider" ;; esac
-  printf 'Development profile [core/firmware/backend/infra/all] (core; backend includes web): '
+  printf 'Development profile [core/firmware/backend/all] (core; backend includes web and infra): '
   read -r profile || exit 1
   profile="${profile:-core}"
-  [ "$profile" != web ] || profile=backend
-  case "$profile" in core|firmware|backend|infra|all) ;; *) fail "Unknown profile" ;; esac
+  case "$profile" in web|infra) profile=backend ;; esac
+  case "$profile" in core|firmware|backend|all) ;; *) fail "Unknown profile" ;; esac
   printf 'Configure optional read-only Harness MCP? [y/N]: '
   read -r mcp || exit 1
   case "$mcp" in y|Y|n|N|"") ;; *) fail "Answer y or n" ;; esac
@@ -154,7 +154,7 @@ bootstrap() (
     fi
   fi
   # Service pin discovery requires Python standard library only.
-  if [[ "$profile" == backend || "$profile" == infra || "$profile" == all ]] &&
+  if [[ "$profile" == backend || "$profile" == all ]] &&
      ! command -v python3 >/dev/null; then
     printf 'Preliminary plan: install Ubuntu python3 to read tracked Compose pins (network/sudo).\n'
     confirm_action INSTALL "Approve Python prerequisite" || fail "Cancelled; no packages changed"
@@ -250,7 +250,7 @@ bootstrap() (
 
 usage() {
   cat <<'HELP'
-Usage: bash scripts/setup_harness.sh [--profile core|firmware|backend|infra|all]
+Usage: bash scripts/setup_harness.sh [--profile core|firmware|backend|all]
        [--repo PATH] [--json] [--smoke] [--check-auth] [--install-core] [--install-mcp] [--help]
        bash scripts/setup_harness.sh --bootstrap
 
@@ -262,9 +262,8 @@ Default: offline read-only diagnostics; no sudo, downloads, package installs, or
 --bootstrap: interactive Ubuntu 24.04 core/provider provisioning + pinned image pulls + profile diagnostics (standalone flag).
 --check-auth: opt in to gh auth status (may contact GitHub).
 Firmware profile checks local Docker engine + ESP-IDF v6.1 image + managed_components cache.
-Backend profile combines pinned Go, Web Dashboard and PostgreSQL/MQTT images.
-Legacy --profile web is an alias for backend.
-Infra profile checks Docker Engine, Compose and PostgreSQL/MQTT/Nginx images.
+Backend profile combines pinned Go, Web Dashboard, Docker/Compose and PostgreSQL/MQTT/Nginx images.
+Legacy --profile web and --profile infra are aliases for backend.
 HELP
 }
 if [ "$#" -eq 1 ] && [ "$1" = --bootstrap ]; then
@@ -291,8 +290,8 @@ while [ "$#" -gt 0 ]; do
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
-[ "$PROFILE" != web ] || PROFILE=backend
-case "$PROFILE" in core|firmware|backend|infra|all) ;; *)
+case "$PROFILE" in web|infra) PROFILE=backend ;; esac
+case "$PROFILE" in core|firmware|backend|all) ;; *)
   echo "Invalid profile: $PROFILE" >&2; exit 2 ;; esac
 
 if [ "$INSTALL_MCP" -eq 1 ] && { [ "$JSON" -eq 1 ] || [ "$SMOKE" -eq 1 ]; }; then

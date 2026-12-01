@@ -20,8 +20,8 @@ from harness_bootstrap import required_services, service_image_pins
 
 ROOT = Path(__file__).resolve().parents[1]
 MIN_PYTHON = (3, 10)
-PROFILES = ("core", "firmware", "backend", "infra", "all")
-PROFILE_ALIASES = {"web": "backend"}
+PROFILES = ("core", "firmware", "backend", "all")
+PROFILE_ALIASES = {"web": "backend", "infra": "backend"}
 FIRMWARE_TARGETS = ("gateway_master", "sensor_node")
 _GO_VERSION_RE = re.compile(r"go(\d+\.\d+(?:\.\d+)?)")
 _GOMOD_GO_RE = re.compile(r"^go\s+(\d+\.\d+(?:\.\d+)?)\s*$", re.MULTILINE)
@@ -291,7 +291,7 @@ def collect(repo: Path = ROOT, profile: str = "core",
     add("env_isolation", env_ok, True, env_detail, env_detail,
         "Unset production DB / RF TX overrides before running Harness bootstrap or verification.")
 
-    needs_docker = profile in ("firmware", "backend", "infra", "all")
+    needs_docker = profile in ("firmware", "backend", "all")
     docker = shutil.which("docker") if needs_docker else None
     daemon = False
     esp_idf_image_ok = False
@@ -305,7 +305,7 @@ def collect(repo: Path = ROOT, profile: str = "core",
             "Docker daemon accessible without sudo",
             "Docker daemon/socket unavailable to current user",
             "Check systemd/service and socket privileges; do not chmod 666 docker.sock.")
-        if profile in ("backend", "infra", "all"):
+        if profile in ("backend", "all"):
             add("docker_compose", bool(docker) and daemon and
                 probe(["docker", "compose", "version"]), True,
                 "Docker Compose plugin available", "Docker Compose plugin unavailable",
@@ -520,7 +520,7 @@ def run_smoke_checks(repo: Path, profile: str) -> dict:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", choices=(*PROFILES, *PROFILE_ALIASES), default="core",
-                        help="backend includes Web Dashboard; web is a legacy alias")
+                        help="backend includes Web Dashboard and infrastructure; web and infra are legacy aliases")
     parser.add_argument("--repo", type=Path, default=ROOT,
                         help="Target repository checkout path (defaults to trusted root)")
     parser.add_argument("--json", action="store_true", help="Machine-readable output")

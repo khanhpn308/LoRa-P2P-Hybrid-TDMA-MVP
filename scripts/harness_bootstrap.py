@@ -22,15 +22,14 @@ SERVICE_REPOS = {
 PROFILE_SERVICES = {
     "core": (),
     "firmware": (),
-    "backend": ("postgres", "mqtt-dev"),
-    "infra": ("postgres", "mqtt-dev", "reverse-proxy"),
+    "backend": ("postgres", "mqtt-dev", "reverse-proxy"),
     "all": ("postgres", "mqtt-dev", "reverse-proxy"),
 }
 
 
 def required_services(profile: str) -> tuple[str, ...]:
     try:
-        return PROFILE_SERVICES["backend" if profile == "web" else profile]
+        return PROFILE_SERVICES["backend" if profile in ("web", "infra") else profile]
     except KeyError as exc:
         raise ValueError("Unknown development profile") from exc
 
@@ -99,7 +98,7 @@ def service_image_pins(repo: Path, profile: str) -> dict[str, str]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True, type=Path)
-    parser.add_argument("--profile", required=True, choices=(*PROFILE_SERVICES, "web"))
+    parser.add_argument("--profile", required=True, choices=(*PROFILE_SERVICES, "web", "infra"))
     args = parser.parse_args()
     try:
         for image in service_image_pins(args.repo, args.profile).values():

@@ -34,15 +34,14 @@ Wizard chọn provider, profile và MCP; hiển thị kế hoạch, yêu cầu n
 
 **Giới hạn triển khai:** bootstrap tự cài core/Codex và tải image ESP-IDF/Go/PostgreSQL/MQTT/Nginx theo pin; các service image được đọc từ `deploy/compose.yaml` tại HEAD, không nội suy `.env`, không start container, tạo database hay chạy migration; Docker Engine/Compose, AGY, Node/npm và module dependency caches còn thiếu vẫn được báo blocker (không tự cài phiên bản floating). Không chạy dưới root, không sửa shell profile/permissions, không tự xác thực hay nâng quyền. Mở lại shell nếu cần PATH. Nếu cài lỗi, xử lý blocker rồi chạy lại. Cross-machine state, live native capabilities và E2E vẫn cần kiểm chứng riêng.
 
-Profile `backend` gộp Go Backend, Web Dashboard (Node/npm, package-lock và node_modules), Docker/Compose và PostgreSQL/MQTT image cache. Profile `infra` cần Docker/Compose và PostgreSQL/MQTT/Nginx image cache. Nếu thiếu Python để đọc pin, wizard xin xác nhận riêng trước khi cài Python từ Ubuntu; `web` là alias tương thích cho lệnh cũ, không còn là lựa chọn riêng trong wizard. Các profile chính: `core`, `firmware`, `backend`, `infra`, `all`.
+Profile `backend` gộp Go Backend, Web Dashboard (Node/npm, package-lock và node_modules) và Infrastructure (Docker/Compose, PostgreSQL/MQTT/Nginx image cache). Nếu thiếu Python để đọc pin, wizard xin xác nhận riêng trước khi cài Python từ Ubuntu. `web` và `infra` là alias tương thích, đều có phạm vi kiểm tra đầy đủ của `backend`. Các profile chính: `core`, `firmware`, `backend`, `all`.
 
 Nếu cần kiểm tra môi trường theo vai trò:
 
 ```bash
 bash scripts/setup_harness.sh --profile core       # Git, Python, gh, Agent, SOP
 bash scripts/setup_harness.sh --profile firmware   # Core + Docker + local ESP-IDF v6.1 image
-bash scripts/setup_harness.sh --profile backend    # Core + Go + Web + PostgreSQL/MQTT images
-bash scripts/setup_harness.sh --profile infra      # Core + Docker/Compose + service images
+bash scripts/setup_harness.sh --profile backend    # Core + Go + Web + Docker/Compose + PostgreSQL/MQTT/Nginx images
 bash scripts/setup_harness.sh --profile all --json # Kết quả máy đọc được
 ```
 
