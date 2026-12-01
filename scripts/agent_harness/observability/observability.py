@@ -982,6 +982,7 @@ def run_golden_journey(
             "scripts/setup_project_gate.sh",
             "scripts/verify_structure.py",
             "scripts/harness_doctor.py",
+            "scripts/harness_bootstrap.py",
             "scripts/agent_harness/__init__.py",
             "scripts/agent_harness/dependency_checks.py",
             "scripts/agent_harness/verification/__init__.py",
