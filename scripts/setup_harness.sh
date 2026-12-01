@@ -39,12 +39,12 @@ tracked_pin_text() {
 }
 
 plan_pinned_images() {
-  local repo="$1" profile="$2" idf go_pin go_mod go_bin go_version image
+  local repo="$1" profile="$2" idf go_pin go_mod go_bin go_version image service_pins
   local -a wanted=()
   [ "$profile" != web ] || profile=backend
   case "$profile" in
-    core|infra) return 0 ;;
-    firmware|backend|all) ;;
+    core) return 0 ;;
+    firmware|backend|infra|all) ;;
     *) return 1 ;;
   esac
   if [[ "$profile" == firmware || "$profile" == all ]]; then
@@ -73,6 +73,13 @@ plan_pinned_images() {
     if [[ "$go_version" != "go version go$go_pin "* ]]; then
       wanted+=("golang:$go_pin-alpine")
     fi
+  fi
+  if [[ "$profile" == backend || "$profile" == infra || "$profile" == all ]]; then
+    service_pins="$(python3 "$ROOT/scripts/harness_bootstrap.py" --repo "$repo" --profile "$profile")" ||
+      { echo "Cannot prepare tracked Compose service image pins" >&2; return 1; }
+    while IFS= read -r image; do
+      [ -n "$image" ] && wanted+=("$image")
+    done <<< "$service_pins"
   fi
   if (("${#wanted[@]}")); then
     command -v docker >/dev/null &&
@@ -146,6 +153,20 @@ bootstrap() (
       fail "Existing local Codex path is not executable; inspect it rather than overwriting"
     fi
   fi
+  # Service pin discovery requires Python standard library only.
+  if [[ "$profile" == backend || "$profile" == infra || "$profile" == all ]] &&
+     ! command -v python3 >/dev/null; then
+    printf 'Preliminary plan: install Ubuntu python3 to read tracked Compose pins (network/sudo).\n'
+    confirm_action INSTALL "Approve Python prerequisite" || fail "Cancelled; no packages changed"
+    command -v sudo >/dev/null || fail "sudo unavailable"
+    sudo apt-get update && sudo apt-get install -y -- python3 || fail "Python prerequisite installation failed"
+    command -v python3 >/dev/null || fail "Python prerequisite unavailable"
+    remaining=()
+    for package in "${packages[@]}"; do
+      [ "$package" = python3 ] || remaining+=("$package")
+    done
+    packages=("${remaining[@]}")
+  fi
   image_plan="$(plan_pinned_images "$ROOT" "$profile")" || fail "Cannot prepare pinned image plan"
   printf '\nBootstrap plan (Ubuntu package sources configured on this host):\n'
   if (("${#packages[@]}")); then printf '  sudo apt-get update; sudo apt-get install: %s\n' "${packages[*]}"; else printf '  Core packages: already present\n'; fi
@@ -158,12 +179,12 @@ bootstrap() (
   if [ -n "$image_plan" ]; then
     printf '  Docker pulls (repository-pinned tags; network/storage required):\n%s\n' "$image_plan"
   else
-    printf '  Required firmware/Go images: already available or not required\n'
+    printf '  Required toolchain/service images: already available or not required\n'
   fi
   printf '  Other module dependencies: diagnostics only; never install floating versions\n'
   printf '  GitHub auth check; optional user login; selected-profile doctor + smoke\n'
   [[ "$mcp" =~ ^[yY]$ ]] && printf '  Optional MCP: existing installer with its own confirmation\n'
-  confirm_action INSTALL "Approve this plan" || fail "Cancelled; no packages changed"
+  confirm_action INSTALL "Approve this plan" || fail "Cancelled; no further packages or images changed"
   if (("${#packages[@]}")); then
     command -v sudo >/dev/null || fail "sudo unavailable"
     sudo apt-get update || fail "apt update failed; rerun after resolving package sources"
@@ -241,9 +262,9 @@ Default: offline read-only diagnostics; no sudo, downloads, package installs, or
 --bootstrap: interactive Ubuntu 24.04 core/provider provisioning + pinned image pulls + profile diagnostics (standalone flag).
 --check-auth: opt in to gh auth status (may contact GitHub).
 Firmware profile checks local Docker engine + ESP-IDF v6.1 image + managed_components cache.
-Backend profile combines pinned Go toolchain and Web Dashboard (node/npm + lockfile + cache).
+Backend profile combines pinned Go, Web Dashboard and PostgreSQL/MQTT images.
 Legacy --profile web is an alias for backend.
-Infra profile checks Docker engine and Docker Compose.
+Infra profile checks Docker Engine, Compose and PostgreSQL/MQTT/Nginx images.
 HELP
 }
 if [ "$#" -eq 1 ] && [ "$1" = --bootstrap ]; then

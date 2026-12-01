@@ -1,5 +1,6 @@
 """Offline CLI contract checks for explicit bootstrap; never install packages."""
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -76,6 +77,11 @@ class BootstrapCliTests(unittest.TestCase):
             repo = Path(tmp)
             (repo / "firmware").mkdir()
             (repo / "backend-go").mkdir()
+            (repo / "deploy").mkdir()
+            (repo / "deploy/compose.yaml").write_text(
+                "services:\n  postgres:\n    image: postgres:16-alpine\n"
+                "  mqtt-dev:\n    image: eclipse-mosquitto:2.0\n"
+                "  reverse-proxy:\n    image: nginx:1.27-alpine\n")
             (repo / "firmware/esp-idf-version.txt").write_text("v6.1\n")
             (repo / ".go-version").write_text("1.27.3\n")
             (repo / "backend-go/go.mod").write_text("module test\n\ngo 1.27.3\n")
@@ -98,19 +104,32 @@ docker() {
             for profile, go, cached, expected in [
                 ("core", "1.27.1", "", []),
                 ("firmware", "1.27.1", "", ["espressif/idf:v6.1"]),
-                ("backend", "1.27.1", "", ["golang:1.27.3-alpine"]),
-                ("web", "1.27.1", "", ["golang:1.27.3-alpine"]),
-                ("all", "1.27.1", "", ["espressif/idf:v6.1", "golang:1.27.3-alpine"]),
-                ("all", "1.27.3", "espressif/idf:v6.1", []),
+                ("backend", "1.27.1", "", ["golang:1.27.3-alpine", "postgres:16-alpine", "eclipse-mosquitto:2.0"]),
+                ("web", "1.27.1", "", ["golang:1.27.3-alpine", "postgres:16-alpine", "eclipse-mosquitto:2.0"]),
+                ("infra", "1.27.1", "", ["postgres:16-alpine", "eclipse-mosquitto:2.0", "nginx:1.27-alpine"]),
+                ("all", "1.27.1", "", ["espressif/idf:v6.1", "golang:1.27.3-alpine", "postgres:16-alpine", "eclipse-mosquitto:2.0", "nginx:1.27-alpine"]),
+                ("all", "1.27.3", "espressif/idf:v6.1", ["postgres:16-alpine", "eclipse-mosquitto:2.0", "nginx:1.27-alpine"]),
+                ("backend", "1.27.3", "postgres:16-alpine", ["eclipse-mosquitto:2.0"]),
             ]:
                 with self.subTest(profile=profile, go=go, cached=cached):
                     result = subprocess.run(
                         ["bash", "-c", 'set -euo pipefail\n' + helper + mocks
-                         + '\nmock_go="$3"; cached="$4"; plan_pinned_images "$1" "$2"',
-                         "bash", tmp, profile, go, cached],
+                         + '\nROOT="$5"; mock_go="$3"; cached="$4"; plan_pinned_images "$1" "$2"',
+                         "bash", tmp, profile, go, cached, str(SCRIPT.parents[1])],
                         capture_output=True, text=True, timeout=5, check=False)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(result.stdout.splitlines(), expected)
+            compose = repo / "deploy/compose.yaml"
+            original = compose.read_text()
+            compose.write_text(original.replace("postgres:16-alpine", "postgres:latest"))
+            result = subprocess.run(
+                ["bash", "-c", 'set -euo pipefail\n' + helper + mocks
+                 + '\nROOT="$2"; mock_go=1.27.1; cached=""; plan_pinned_images "$1" infra',
+                 "bash", tmp, str(SCRIPT.parents[1])],
+                capture_output=True, text=True, timeout=5)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("not identical to HEAD", result.stderr)
+            compose.write_text(original)
             (repo / ".go-version").write_text("latest\n")
             result = subprocess.run(
                 ["bash", "-c", 'set -euo pipefail\n' + helper + mocks
@@ -118,6 +137,24 @@ docker() {
                  "bash", tmp], capture_output=True, text=True, timeout=5)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("locally modified Go pin", result.stderr)
+
+
+    def test_literal_service_image_parser(self):
+        sys.path.insert(0, str(SCRIPT.parent))
+        from harness_bootstrap import parse_service_images, required_services
+        original = (
+            "services:\n  postgres:\n    image: postgres:16-alpine\n"
+            "  mqtt-dev:\n    image: eclipse-mosquitto:2.0\n"
+            "  reverse-proxy:\n    image: nginx:1.27-alpine\n"
+        )
+        names = required_services("all")
+        self.assertEqual(list(parse_service_images(original, names).values()),
+                         ["postgres:16-alpine", "eclipse-mosquitto:2.0", "nginx:1.27-alpine"])
+        self.assertEqual(required_services("web"), required_services("backend"))
+        for bad in ("postgres:latest", "postgres:${TAG}", "other:16-alpine",
+                    "postgres", "postgres:16-alpine\n    image: postgres:17-alpine"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parse_service_images(original.replace("postgres:16-alpine", bad), names)
 
 
 if __name__ == "__main__":

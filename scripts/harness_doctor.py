@@ -14,6 +14,10 @@ import shutil
 import subprocess
 import sys
 
+# Preserve the read-only diagnostic contract when importing the local helper.
+sys.dont_write_bytecode = True
+from harness_bootstrap import required_services, service_image_pins
+
 ROOT = Path(__file__).resolve().parents[1]
 MIN_PYTHON = (3, 10)
 PROFILES = ("core", "firmware", "backend", "infra", "all")
@@ -292,16 +296,16 @@ def collect(repo: Path = ROOT, profile: str = "core",
     daemon = False
     esp_idf_image_ok = False
     if needs_docker:
-        add("docker_cli", bool(docker), profile != "backend",
+        add("docker_cli", bool(docker), True,
             "Docker CLI installed", "Docker CLI missing",
             "Install Docker Engine in WSL2/Linux; Docker Desktop is optional.")
         daemon = bool(docker) and probe(["docker", "info", "--format",
                                          "{{.ServerVersion}}"], 15)
-        add("docker_daemon", daemon, profile != "backend",
+        add("docker_daemon", daemon, True,
             "Docker daemon accessible without sudo",
             "Docker daemon/socket unavailable to current user",
             "Check systemd/service and socket privileges; do not chmod 666 docker.sock.")
-        if profile in ("infra", "all"):
+        if profile in ("backend", "infra", "all"):
             add("docker_compose", bool(docker) and daemon and
                 probe(["docker", "compose", "version"]), True,
                 "Docker Compose plugin available", "Docker Compose plugin unavailable",
@@ -354,6 +358,35 @@ def collect(repo: Path = ROOT, profile: str = "core",
         for name in ("docker_cli", "docker_daemon", "docker_compose",
                      "esp_idf_pin", "esp_idf_image", "firmware_deps_cache"):
             checks.append(item(name, "SKIP", False, f"Not required in {profile} profile"))
+
+    # Local service image cache, not running services or database readiness.
+    services = required_services(profile)
+    pins = {}
+    if services:
+        try:
+            pins = service_image_pins(repo, profile)
+        except ValueError:
+            pass
+        add("compose_image_pins", bool(pins), True,
+            "Required service image pins read from tracked deploy/compose.yaml",
+            "Required Compose pins missing, unsupported or locally modified",
+            "Inspect tracked deploy/compose.yaml; do not substitute latest.")
+    else:
+        checks.append(item("compose_image_pins", "SKIP", False,
+                           f"Not required in {profile} profile"))
+    for service, name in (("postgres", "postgres_image"), ("mqtt-dev", "mqtt_image"),
+                          ("reverse-proxy", "nginx_image")):
+        if service not in services:
+            checks.append(item(name, "SKIP", False, f"Not required in {profile} profile"))
+        elif service not in pins:
+            add(name, False, True, "", "Cannot verify missing service image pin",
+                "Resolve compose_image_pins before pulling images.")
+        else:
+            image = pins[service]
+            cached = bool(docker) and daemon and probe(["docker", "image", "inspect", image], 15)
+            add(name, cached, True, f"Service image cached ({image})",
+                f"Service image missing or inaccessible ({image})",
+                f"After reviewing network/storage requirements: docker pull {image}")
 
     # Backend (Go) pin & toolchain checks
     if profile in ("backend", "all"):
@@ -446,6 +479,7 @@ def collect(repo: Path = ROOT, profile: str = "core",
             "checks": checks, "capabilities": capabilities,
             "limitations": [
                 "This preflight does not establish Build, HIL, RF, TLS or security PASS.",
+                "Service image cache checks do not establish database/broker startup, migrations or service health.",
                 "Offline auth configuration is not proof of a valid GitHub session.",
                 "Full Access / Turbo CLI mode is NOT an OS/filesystem/network sandbox.",
                 "Bootstrap and diagnostics never install packages, deploy, flash, or transmit RF by default.",

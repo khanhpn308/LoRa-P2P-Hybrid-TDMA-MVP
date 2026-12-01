@@ -19,6 +19,12 @@ class HarnessDoctorTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.repo = Path(self.tmp.name)
+        service_refs = {"postgres": "postgres:16-alpine", "mqtt-dev": "eclipse-mosquitto:2.0", "reverse-proxy": "nginx:1.27-alpine"}
+        pin_mock = patch.object(doctor, "service_image_pins", side_effect=lambda repo, profile: {
+            name: service_refs[name] for name in doctor.required_services(profile)
+        })
+        pin_mock.start()
+        self.addCleanup(pin_mock.stop)
         for path in (
             "AGENTS.md",
             "docs/agent_harness/workflows/harness-fast-lane.md",
@@ -98,6 +104,26 @@ class HarnessDoctorTests(unittest.TestCase):
         result, _ = self.report(profile="infra", probe=mock_probe)
         self.assertIn("docker_compose", result["failed_required_checks"])
         self.assertNotIn("esp_idf_image", result["failed_required_checks"])
+
+    def test_service_image_checks_by_profile(self):
+        def missing_postgres(args, *rest):
+            return "postgres:16-alpine" not in args
+        for profile in ("backend", "infra", "all"):
+            with self.subTest(profile=profile):
+                report, _ = self.report(profile=profile, probe=missing_postgres)
+                self.assertIn("postgres_image", report["failed_required_checks"])
+                checks = {entry["check"]: entry["status"] for entry in report["checks"]}
+                self.assertEqual(checks["mqtt_image"], "PASS")
+                self.assertEqual(checks["nginx_image"], "SKIP" if profile == "backend" else "PASS")
+        for profile in ("core", "firmware"):
+            report, _ = self.report(profile=profile)
+            checks = {entry["check"]: entry["status"] for entry in report["checks"]}
+            self.assertEqual(checks["postgres_image"], "SKIP")
+            self.assertEqual(checks["compose_image_pins"], "SKIP")
+        with patch.object(doctor, "service_image_pins", side_effect=ValueError("invalid")):
+            report, _ = self.report(profile="infra")
+        self.assertIn("compose_image_pins", report["failed_required_checks"])
+        self.assertIn("postgres_image", report["failed_required_checks"])
 
     def test_missing_pin_blocks_firmware(self):
         (self.repo / "firmware/esp-idf-version.txt").write_text("v5.4\n")
@@ -198,7 +224,10 @@ class HarnessDoctorTests(unittest.TestCase):
             self.assertIn(check, backend["failed_required_checks"])
         by_name = {entry["check"]: entry["status"] for entry in backend["checks"]}
         self.assertEqual(by_name["esp_idf_image"], "SKIP")
-        self.assertEqual(by_name["docker_compose"], "SKIP")
+        self.assertEqual(by_name["docker_compose"], "PASS")
+        self.assertEqual(by_name["postgres_image"], "PASS")
+        self.assertEqual(by_name["mqtt_image"], "PASS")
+        self.assertEqual(by_name["nginx_image"], "SKIP")
 
     def test_web_and_firmware_dependency_caches_fail_closed_when_missing(self):
         (self.repo / "clients/web-dashboard").mkdir(parents=True)

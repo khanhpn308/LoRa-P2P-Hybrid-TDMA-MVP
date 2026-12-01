@@ -32,17 +32,17 @@ Wizard chọn provider, profile và MCP; hiển thị kế hoạch, yêu cầu n
 
 **Version pinning:** với firmware/backend/all, wizard đọc pin từ `firmware/esp-idf-version.txt`, `.go-version` và đối chiếu `backend-go/go.mod` tại HEAD sạch (các file pin không được sửa local). Chỉ đề xuất `docker pull` image đúng tag còn thiếu; nếu Go host đúng pin, không cần tải Go image. Hiển thị kế hoạch trước `INSTALL`, không dùng `latest`; Docker tag không phải digest lock. Nếu MCP tùy chọn lỗi, nhập `SKIP` để tiếp tục kiểm tra mà không ghi đè cấu hình. Không đánh dấu MCP PASS khi bỏ qua.
 
-**Giới hạn triển khai:** bootstrap tự cài core/Codex và tải image ESP-IDF/Go theo pin; Docker Engine/Compose, AGY, Node/npm và module dependency caches còn thiếu vẫn được báo blocker (không tự cài phiên bản floating). Không chạy dưới root, không sửa shell profile/permissions, không tự xác thực hay nâng quyền. Mở lại shell nếu cần PATH. Nếu cài lỗi, xử lý blocker rồi chạy lại. Cross-machine state, live native capabilities và E2E vẫn cần kiểm chứng riêng.
+**Giới hạn triển khai:** bootstrap tự cài core/Codex và tải image ESP-IDF/Go/PostgreSQL/MQTT/Nginx theo pin; các service image được đọc từ `deploy/compose.yaml` tại HEAD, không nội suy `.env`, không start container, tạo database hay chạy migration; Docker Engine/Compose, AGY, Node/npm và module dependency caches còn thiếu vẫn được báo blocker (không tự cài phiên bản floating). Không chạy dưới root, không sửa shell profile/permissions, không tự xác thực hay nâng quyền. Mở lại shell nếu cần PATH. Nếu cài lỗi, xử lý blocker rồi chạy lại. Cross-machine state, live native capabilities và E2E vẫn cần kiểm chứng riêng.
 
-Profile `backend` gộp Go Backend và Web Dashboard (Node/npm, package-lock và node_modules); `web` là alias tương thích cho lệnh cũ, không còn là lựa chọn riêng trong wizard. Các profile chính: `core`, `firmware`, `backend`, `infra`, `all`.
+Profile `backend` gộp Go Backend, Web Dashboard (Node/npm, package-lock và node_modules), Docker/Compose và PostgreSQL/MQTT image cache. Profile `infra` cần Docker/Compose và PostgreSQL/MQTT/Nginx image cache. Nếu thiếu Python để đọc pin, wizard xin xác nhận riêng trước khi cài Python từ Ubuntu; `web` là alias tương thích cho lệnh cũ, không còn là lựa chọn riêng trong wizard. Các profile chính: `core`, `firmware`, `backend`, `infra`, `all`.
 
 Nếu cần kiểm tra môi trường theo vai trò:
 
 ```bash
 bash scripts/setup_harness.sh --profile core       # Git, Python, gh, Agent, SOP
 bash scripts/setup_harness.sh --profile firmware   # Core + Docker + local ESP-IDF v6.1 image
-bash scripts/setup_harness.sh --profile backend    # Core + Go + Web Dashboard
-bash scripts/setup_harness.sh --profile infra      # Core + Docker engine + Compose
+bash scripts/setup_harness.sh --profile backend    # Core + Go + Web + PostgreSQL/MQTT images
+bash scripts/setup_harness.sh --profile infra      # Core + Docker/Compose + service images
 bash scripts/setup_harness.sh --profile all --json # Kết quả máy đọc được
 ```
 
