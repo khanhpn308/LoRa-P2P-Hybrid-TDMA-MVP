@@ -99,6 +99,7 @@ docker() {
                 ("core", "1.27.1", "", []),
                 ("firmware", "1.27.1", "", ["espressif/idf:v6.1"]),
                 ("backend", "1.27.1", "", ["golang:1.27.3-alpine"]),
+                ("web", "1.27.1", "", ["golang:1.27.3-alpine"]),
                 ("all", "1.27.1", "", ["espressif/idf:v6.1", "golang:1.27.3-alpine"]),
                 ("all", "1.27.3", "espressif/idf:v6.1", []),
             ]:

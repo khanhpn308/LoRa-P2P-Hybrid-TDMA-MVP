@@ -16,7 +16,8 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 MIN_PYTHON = (3, 10)
-PROFILES = ("core", "firmware", "backend", "web", "infra", "all")
+PROFILES = ("core", "firmware", "backend", "infra", "all")
+PROFILE_ALIASES = {"web": "backend"}
 FIRMWARE_TARGETS = ("gateway_master", "sensor_node")
 _GO_VERSION_RE = re.compile(r"go(\d+\.\d+(?:\.\d+)?)")
 _GOMOD_GO_RE = re.compile(r"^go\s+(\d+\.\d+(?:\.\d+)?)\s*$", re.MULTILINE)
@@ -178,6 +179,7 @@ def build_role_capabilities(
 
 def collect(repo: Path = ROOT, profile: str = "core",
             check_auth: bool = False) -> dict:
+    profile = PROFILE_ALIASES.get(profile, profile)
     if profile not in PROFILES:
         raise ValueError("Unknown profile")
     repo = repo.resolve()
@@ -405,7 +407,7 @@ def collect(repo: Path = ROOT, profile: str = "core",
             checks.append(item(name, "SKIP", False, f"Not required in {profile} profile"))
 
     # Web (Next.js) dependency cache checks
-    if profile in ("web", "all"):
+    if profile in ("backend", "all"):
         web_dir = repo / "clients" / "web-dashboard"
         pkg_ok = (web_dir / "package.json").is_file() and (web_dir / "package-lock.json").is_file()
         add("web_lockfile", pkg_ok, True,
@@ -483,7 +485,8 @@ def run_smoke_checks(repo: Path, profile: str) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", choices=PROFILES, default="core")
+    parser.add_argument("--profile", choices=(*PROFILES, *PROFILE_ALIASES), default="core",
+                        help="backend includes Web Dashboard; web is a legacy alias")
     parser.add_argument("--repo", type=Path, default=ROOT,
                         help="Target repository checkout path (defaults to trusted root)")
     parser.add_argument("--json", action="store_true", help="Machine-readable output")
@@ -492,9 +495,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--smoke", action="store_true",
                         help="Run read-only baseline smoke checks without modifying files")
     args = parser.parse_args(argv)
-    report = collect(repo=args.repo, profile=args.profile, check_auth=args.check_auth)
+    profile = PROFILE_ALIASES.get(args.profile, args.profile)
+    report = collect(repo=args.repo, profile=profile, check_auth=args.check_auth)
     if args.smoke:
-        smoke = run_smoke_checks(repo=args.repo, profile=args.profile)
+        smoke = run_smoke_checks(repo=args.repo, profile=profile)
         report["smoke"] = smoke
         if not smoke["passed"]:
             report["ready"] = False
@@ -504,7 +508,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
-        print(f"LoRa Harness doctor | profile={args.profile} | repo={report['repo']}")
+        print(f"LoRa Harness doctor | profile={profile} | repo={report['repo']}")
         for result in report["checks"]:
             print(f"[{result['status']}] {result['check']}: {result['detail']}")
             if result["status"] in ("FAIL", "WARN") and result["hint"]:

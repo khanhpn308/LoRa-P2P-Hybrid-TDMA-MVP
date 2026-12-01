@@ -41,8 +41,9 @@ tracked_pin_text() {
 plan_pinned_images() {
   local repo="$1" profile="$2" idf go_pin go_mod go_bin go_version image
   local -a wanted=()
+  [ "$profile" != web ] || profile=backend
   case "$profile" in
-    core|web|infra) return 0 ;;
+    core|infra) return 0 ;;
     firmware|backend|all) ;;
     *) return 1 ;;
   esac
@@ -110,10 +111,11 @@ bootstrap() (
   read -r provider || exit 1
   provider="${provider:-codex}"
   case "$provider" in codex|agy|both) ;; *) fail "Unknown provider" ;; esac
-  printf 'Development profile [core/firmware/backend/web/infra/all] (core): '
+  printf 'Development profile [core/firmware/backend/infra/all] (core; backend includes web): '
   read -r profile || exit 1
   profile="${profile:-core}"
-  case "$profile" in core|firmware|backend|web|infra|all) ;; *) fail "Unknown profile" ;; esac
+  [ "$profile" != web ] || profile=backend
+  case "$profile" in core|firmware|backend|infra|all) ;; *) fail "Unknown profile" ;; esac
   printf 'Configure optional read-only Harness MCP? [y/N]: '
   read -r mcp || exit 1
   case "$mcp" in y|Y|n|N|"") ;; *) fail "Answer y or n" ;; esac
@@ -227,7 +229,7 @@ bootstrap() (
 
 usage() {
   cat <<'HELP'
-Usage: bash scripts/setup_harness.sh [--profile core|firmware|backend|web|infra|all]
+Usage: bash scripts/setup_harness.sh [--profile core|firmware|backend|infra|all]
        [--repo PATH] [--json] [--smoke] [--check-auth] [--install-core] [--install-mcp] [--help]
        bash scripts/setup_harness.sh --bootstrap
 
@@ -239,8 +241,8 @@ Default: offline read-only diagnostics; no sudo, downloads, package installs, or
 --bootstrap: interactive Ubuntu 24.04 core/provider provisioning + pinned image pulls + profile diagnostics (standalone flag).
 --check-auth: opt in to gh auth status (may contact GitHub).
 Firmware profile checks local Docker engine + ESP-IDF v6.1 image + managed_components cache.
-Backend profile checks .go-version / go.mod pin + host/Docker Go 1.27.3 toolchain.
-Web profile checks package-lock.json + node/npm + node_modules dependency cache.
+Backend profile combines pinned Go toolchain and Web Dashboard (node/npm + lockfile + cache).
+Legacy --profile web is an alias for backend.
 Infra profile checks Docker engine and Docker Compose.
 HELP
 }
@@ -268,7 +270,8 @@ while [ "$#" -gt 0 ]; do
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
-case "$PROFILE" in core|firmware|backend|web|infra|all) ;; *)
+[ "$PROFILE" != web ] || PROFILE=backend
+case "$PROFILE" in core|firmware|backend|infra|all) ;; *)
   echo "Invalid profile: $PROFILE" >&2; exit 2 ;; esac
 
 if [ "$INSTALL_MCP" -eq 1 ] && { [ "$JSON" -eq 1 ] || [ "$SMOKE" -eq 1 ]; }; then

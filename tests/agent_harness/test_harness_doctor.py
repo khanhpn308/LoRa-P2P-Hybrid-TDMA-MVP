@@ -152,6 +152,11 @@ class HarnessDoctorTests(unittest.TestCase):
         (self.repo / "backend-go").mkdir()
         (self.repo / "backend-go/go.mod").write_text("module example\n\ngo 1.27.3\n", encoding="utf-8")
 
+        web = self.repo / "clients/web-dashboard"
+        (web / "node_modules").mkdir(parents=True)
+        for name in ("package.json", "package-lock.json", "node_modules/.package-lock.json"):
+            (web / name).write_text("{}\n", encoding="utf-8")
+
         def mock_stdout(argv, timeout=10):
             if Path(argv[0]).name == "go" and argv[1:] == ["version"]:
                 return (0, "go version go1.27.1 linux/amd64")
@@ -184,16 +189,27 @@ class HarnessDoctorTests(unittest.TestCase):
             blocked = doctor.collect(repo=self.repo, profile="backend")
         self.assertIn("go_toolchain", blocked["failed_required_checks"])
 
+    def test_backend_includes_web_and_legacy_alias(self):
+        backend, _ = self.report(profile="backend")
+        legacy, _ = self.report(profile="web")
+        self.assertEqual(backend, legacy)
+        self.assertEqual(backend["profile"], "backend")
+        for check in ("go_pin", "web_lockfile", "web_deps_cache"):
+            self.assertIn(check, backend["failed_required_checks"])
+        by_name = {entry["check"]: entry["status"] for entry in backend["checks"]}
+        self.assertEqual(by_name["esp_idf_image"], "SKIP")
+        self.assertEqual(by_name["docker_compose"], "SKIP")
+
     def test_web_and_firmware_dependency_caches_fail_closed_when_missing(self):
         (self.repo / "clients/web-dashboard").mkdir(parents=True)
         (self.repo / "clients/web-dashboard/package.json").write_text("{}\n", encoding="utf-8")
         (self.repo / "clients/web-dashboard/package-lock.json").write_text("{}\n", encoding="utf-8")
-        web_missing, _ = self.report(profile="web")
+        web_missing, _ = self.report(profile="backend")
         self.assertIn("web_deps_cache", web_missing["failed_required_checks"])
 
         (self.repo / "clients/web-dashboard/node_modules").mkdir()
         (self.repo / "clients/web-dashboard/node_modules/.package-lock.json").write_text("{}\n", encoding="utf-8")
-        web_ok, _ = self.report(profile="web")
+        web_ok, _ = self.report(profile="backend")
         self.assertNotIn("web_deps_cache", web_ok["failed_required_checks"])
 
         (self.repo / "firmware/gateway_master").mkdir(parents=True)
