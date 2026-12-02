@@ -18,14 +18,18 @@ import sys
 sys.dont_write_bytecode = True
 from harness_bootstrap import (
     detect_expected_codegraph_languages,
+    detect_host_platform,
     evaluate_codegraph_status,
     is_compatible_codegraph_version,
     parse_codegraph_semver,
     required_services,
     service_image_pins,
+    validate_docker_sources_file,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
+OS_RELEASE_PATH = Path("/etc/os-release")
+DOCKER_APT_SOURCES_DIR = Path("/etc/apt/sources.list.d")
 MIN_PYTHON = (3, 10)
 PROFILES = ("core", "firmware", "backend", "all")
 PROFILE_ALIASES = {"web": "backend", "infra": "backend"}
@@ -370,6 +374,11 @@ def collect(repo: Path = ROOT, profile: str = "core",
         "Python version supported", "Python 3.10 or newer required",
         "Install Python 3 with your OS package manager.")
 
+    platform = detect_host_platform(OS_RELEASE_PATH)
+    add("os_platform", bool(platform["supported"]), True,
+        str(platform["detail"]), str(platform["detail"]),
+        "Run on supported Ubuntu 24.04 (noble) or Ubuntu 26.04 (resolute) x86_64/aarch64 (including WSL2).")
+
     git = shutil.which("git")
     add("git", bool(git) and probe(["git", "--version"]), True,
         "Git executable available", "Git is unavailable",
@@ -477,6 +486,20 @@ def collect(repo: Path = ROOT, profile: str = "core",
     daemon = False
     esp_idf_image_ok = False
     if needs_docker:
+        if platform["supported"]:
+            src_status, src_detail = validate_docker_sources_file(
+                DOCKER_APT_SOURCES_DIR,
+                expected_suite=str(platform["codename"]),
+            )
+            if src_status == "SKIP":
+                checks.append(item("docker_apt_sources", "SKIP", False, src_detail))
+            else:
+                add("docker_apt_sources", src_status == "PASS", True,
+                    src_detail, src_detail,
+                    "Align /etc/apt/sources.list.d/docker.sources with host Ubuntu codename and remove legacy docker.list.")
+        else:
+            checks.append(item("docker_apt_sources", "SKIP", False,
+                               "Skipped Docker APT source suite check because host os_platform is unsupported"))
         add("docker_cli", bool(docker), True,
             "Docker CLI installed", "Docker CLI missing",
             "Install Docker Engine in WSL2/Linux; Docker Desktop is optional.")
@@ -536,7 +559,7 @@ def collect(repo: Path = ROOT, profile: str = "core",
             for name in ("esp_idf_pin", "esp_idf_image", "firmware_deps_cache"):
                 checks.append(item(name, "SKIP", False, f"Not required in {profile} profile"))
     else:
-        for name in ("docker_cli", "docker_daemon", "docker_compose",
+        for name in ("docker_apt_sources", "docker_cli", "docker_daemon", "docker_compose",
                      "esp_idf_pin", "esp_idf_image", "firmware_deps_cache"):
             checks.append(item(name, "SKIP", False, f"Not required in {profile} profile"))
 
@@ -676,6 +699,7 @@ def collect(repo: Path = ROOT, profile: str = "core",
 
     failures = [v["check"] for v in checks if v["required"] and v["status"] != "PASS"]
     return {"schema_version": 1, "profile": profile, "repo": str(repo),
+            "platform": platform,
             "ready": not failures, "failed_required_checks": failures,
             "checks": checks, "capabilities": capabilities,
             "limitations": [

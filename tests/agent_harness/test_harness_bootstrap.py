@@ -330,12 +330,64 @@ class ManifestAndProvisioningTests(unittest.TestCase):
                     if tool == "codegraph":
                         self.assertEqual(spec["version"], "1.6.2")
                         self.assertTrue(spec["target"].startswith("codegraph-linux-"))
-        for deb_arch in ("amd64", "arm64"):
-            with self.subTest(deb_arch=deb_arch):
-                dspec = self.bootstrap.resolve_docker_spec(manifest, deb_arch)
-                self.assertEqual(dspec["suite"], "noble")
-                self.assertEqual(len(dspec["packages"]), 5)
-                self.assertTrue(any(p.startswith("docker-compose-plugin=") for p in dspec["packages"]))
+        with tempfile.TemporaryDirectory() as tmp:
+            t_repo = Path(tmp)
+            (t_repo / "scripts").mkdir()
+            (t_repo / "scripts/harness_bootstrap_manifest.json").write_text(
+                (repo / "scripts/harness_bootstrap_manifest.json").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "init", "-q", str(t_repo)], check=True)
+            subprocess.run(["git", "-C", str(t_repo), "add", "."], check=True)
+            subprocess.run(
+                [
+                    "git", "-C", str(t_repo), "-c", "user.name=Test",
+                    "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+                    "commit", "-qm", "manifest",
+                ],
+                check=True,
+            )
+            for os_id, version_id, codename in (
+                ("ubuntu", "24.04", "noble"),
+                ("ubuntu", "26.04", "resolute"),
+            ):
+                for deb_arch in ("amd64", "arm64"):
+                    with self.subTest(version_id=version_id, codename=codename, deb_arch=deb_arch):
+                        dspec = self.bootstrap.resolve_docker_spec(
+                            manifest, deb_arch, os_id=os_id, version_id=version_id, codename=codename
+                        )
+                        self.assertEqual(dspec["suite"], codename)
+                        self.assertEqual(len(dspec["gpg_sha256"]), 64)
+                        self.assertEqual(len(dspec["gpg_sha512"]), 128)
+                        self.assertEqual(len(dspec["packages"]), 5)
+                        self.assertTrue(all(f"~ubuntu.{version_id}~{codename}" in p for p in dspec["packages"]))
+                        self.assertIn(f"docker-compose-plugin=5.5.1-1~ubuntu.{version_id}~{codename}", dspec["packages"])
+                        cli = subprocess.run(
+                            [
+                                sys.executable,
+                                str(SCRIPT.parent / "harness_bootstrap.py"),
+                                "--repo",
+                                str(t_repo),
+                                "--manifest-docker",
+                                "--os-id",
+                                os_id,
+                                "--version-id",
+                                version_id,
+                                "--codename",
+                                codename,
+                                "--arch",
+                                deb_arch,
+                            ],
+                            capture_output=True,
+                            text=True,
+                            timeout=10,
+                            check=False,
+                        )
+                        self.assertEqual(cli.returncode, 0, cli.stderr)
+                        lines = cli.stdout.splitlines()
+                        self.assertEqual(len(lines), 9)
+                        self.assertEqual(lines[1], codename)
+                        self.assertEqual(len(lines[5]), 128)
 
     def test_manifest_rejects_tampering_symlinks_and_unsafe_values(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -375,12 +427,35 @@ class ManifestAndProvisioningTests(unittest.TestCase):
             self.bootstrap.resolve_artifact_spec(bad_member, "agy", "x86_64")
 
         bad_docker = json.loads(tracked)
-        bad_docker["docker_ubuntu_24_04"]["packages"]["docker-ce"] = "latest"
+        bad_docker["docker_apt"]["ubuntu"]["noble"]["packages"]["docker-ce"] = "latest"
         with self.assertRaisesRegex(ValueError, "latest"):
-            self.bootstrap.resolve_docker_spec(bad_docker, "amd64")
+            self.bootstrap.resolve_docker_spec(
+                bad_docker, "amd64", os_id="ubuntu", version_id="24.04", codename="noble"
+            )
+
+        mixed_pin_docker = json.loads(tracked)
+        mixed_pin_docker["docker_apt"]["ubuntu"]["resolute"]["packages"]["docker-ce"] = "5:29.8.0-1~ubuntu.24.04~noble"
+        with self.assertRaisesRegex(ValueError, "suffix"):
+            self.bootstrap.resolve_docker_spec(
+                mixed_pin_docker, "amd64", os_id="ubuntu", version_id="26.04", codename="resolute"
+            )
+
+        bad_sha512_docker = json.loads(tracked)
+        bad_sha512_docker["docker_apt"]["ubuntu"]["resolute"]["gpg_sha512"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "SHA-512"):
+            self.bootstrap.resolve_docker_spec(
+                bad_sha512_docker, "amd64", os_id="ubuntu", version_id="26.04", codename="resolute"
+            )
 
         with self.assertRaisesRegex(ValueError, "Unsupported Docker"):
-            self.bootstrap.resolve_docker_spec(base, "riscv64")
+            self.bootstrap.resolve_docker_spec(
+                base, "riscv64", os_id="ubuntu", version_id="26.04", codename="resolute"
+            )
+
+        with self.assertRaisesRegex(ValueError, "Unsupported platform"):
+            self.bootstrap.resolve_docker_spec(
+                base, "amd64", os_id="ubuntu", version_id="26.04", codename="noble"
+            )
 
         bad_cg_ver = json.loads(tracked)
         bad_cg_ver["codegraph"]["version"] = "1.5.0"
@@ -496,7 +571,7 @@ class ManifestAndProvisioningTests(unittest.TestCase):
         helpers = self._extract_helpers()
         conflict_mock = (
             'dpkg-query() { if [ "${3:-}" = "docker.io" ]; then echo "install ok installed"; fi; }\n'
-            'check_docker_apt_safety https://download.docker.com/linux/ubuntu noble stable 0000 "docker.io podman-docker"\n'
+            'check_docker_apt_safety https://download.docker.com/linux/ubuntu noble stable 0000 1111 "docker.io podman-docker"\n'
         )
         res_conflict = subprocess.run(
             ["bash", "-c", helpers + conflict_mock],
@@ -701,6 +776,229 @@ class ManifestAndProvisioningTests(unittest.TestCase):
         self.assertIn("SHA-256", plan_section)
         self.assertIn("Storage/Network", plan_section)
         self.assertIn("INDEX", plan_section)
+
+    def test_parse_os_release_and_detect_host_platform(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            # Symlinked /etc/os-release (as on real Ubuntu) must be accepted.
+            real_26 = tdir / "usr-lib-os-release"
+            real_26.write_text(
+                'PRETTY_NAME="Ubuntu 26.04 LTS"\nNAME="Ubuntu"\nVERSION_ID="26.04"\n'
+                'ID=ubuntu\nVERSION_CODENAME=resolute\n',
+                encoding="utf-8",
+            )
+            link_26 = tdir / "os-release"
+            link_26.symlink_to(real_26)
+
+            for m_arch, exp_deb in (("x86_64", "amd64"), ("aarch64", "arm64")):
+                info = self.bootstrap.detect_host_platform(link_26, machine_arch=m_arch)
+                self.assertTrue(info["supported"])
+                self.assertEqual(info["os_id"], "ubuntu")
+                self.assertEqual(info["version_id"], "26.04")
+                self.assertEqual(info["codename"], "resolute")
+                self.assertEqual(info["deb_arch"], exp_deb)
+
+            noble_path = tdir / "noble-os-release"
+            noble_path.write_text('ID=ubuntu\nVERSION_ID="24.04"\nVERSION_CODENAME=noble\n', encoding="utf-8")
+            info_24 = self.bootstrap.detect_host_platform(noble_path, machine_arch="x86_64")
+            self.assertTrue(info_24["supported"])
+            self.assertEqual(info_24["codename"], "noble")
+
+            # Unsupported OS/version rejected as NOT_READY.
+            for label, content in (
+                ("ubuntu_22_04", 'ID=ubuntu\nVERSION_ID="22.04"\nVERSION_CODENAME=jammy\n'),
+                ("debian_12", 'ID=debian\nVERSION_ID="12"\nVERSION_CODENAME=bookworm\n'),
+            ):
+                p = tdir / label
+                p.write_text(content, encoding="utf-8")
+                bad = self.bootstrap.detect_host_platform(p, machine_arch="x86_64")
+                self.assertFalse(bad["supported"])
+                self.assertIn("NOT_READY", bad["detail"])
+
+            # Mismatched version_id and codename rejected as BLOCKED.
+            mismatch = tdir / "mismatch"
+            mismatch.write_text('ID=ubuntu\nVERSION_ID="26.04"\nVERSION_CODENAME=noble\n', encoding="utf-8")
+            bad_mismatch = self.bootstrap.detect_host_platform(mismatch, machine_arch="x86_64")
+            self.assertFalse(bad_mismatch["supported"])
+            self.assertIn("BLOCKED", bad_mismatch["detail"])
+
+            # Unsupported or mismatched arch rejected.
+            bad_arch = self.bootstrap.detect_host_platform(link_26, machine_arch="riscv64")
+            self.assertFalse(bad_arch["supported"])
+            bad_pair = self.bootstrap.detect_host_platform(link_26, machine_arch="x86_64", deb_arch="arm64")
+            self.assertFalse(bad_pair["supported"])
+
+            # Missing os-release fails closed.
+            missing = self.bootstrap.detect_host_platform(tdir / "missing", machine_arch="x86_64")
+            self.assertFalse(missing["supported"])
+
+    def test_validate_docker_sources_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp)
+            # Absent docker.sources -> SKIP (preserve existing Docker).
+            status, _ = self.bootstrap.validate_docker_sources_file(sdir, expected_suite="resolute")
+            self.assertEqual(status, "SKIP")
+
+            # Valid resolute docker.sources -> PASS.
+            src = sdir / "docker.sources"
+            src.write_text(
+                "Types: deb\n"
+                "URIs: https://download.docker.com/linux/ubuntu\n"
+                "Suites: resolute\n"
+                "Components: stable\n"
+                "Architectures: amd64\n"
+                "Signed-By: /etc/apt/keyrings/docker.asc\n",
+                encoding="utf-8",
+            )
+            status, _ = self.bootstrap.validate_docker_sources_file(
+                sdir,
+                expected_suite="resolute",
+                expected_repo_uri="https://download.docker.com/linux/ubuntu",
+                expected_component="stable",
+                expected_keyring="/etc/apt/keyrings/docker.asc",
+            )
+            self.assertEqual(status, "PASS")
+
+            # Wrong suite (noble on resolute) -> FAIL.
+            src.write_text(
+                "Types: deb\nURIs: https://download.docker.com/linux/ubuntu\n"
+                "Suites: noble\nComponents: stable\nSigned-By: /etc/apt/keyrings/docker.asc\n",
+                encoding="utf-8",
+            )
+            status, detail = self.bootstrap.validate_docker_sources_file(sdir, expected_suite="resolute")
+            self.assertEqual(status, "FAIL")
+            self.assertIn("noble", detail)
+
+            # Mixed suites (noble resolute or multi-line) -> FAIL.
+            for mixed in (
+                "Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSuites: noble resolute\nComponents: stable\n",
+                "Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSuites:\n resolute\n noble\nComponents: stable\n",
+                "Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSuites: resolute\nComponents: stable\n\n"
+                "Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSuites: noble\nComponents: stable\n",
+            ):
+                src.write_text(mixed, encoding="utf-8")
+                status, _ = self.bootstrap.validate_docker_sources_file(sdir, expected_suite="resolute")
+                self.assertEqual(status, "FAIL")
+
+            # Comments-only bypass -> FAIL.
+            src.write_text("# Suites: resolute\n", encoding="utf-8")
+            status, _ = self.bootstrap.validate_docker_sources_file(sdir, expected_suite="resolute")
+            self.assertEqual(status, "FAIL")
+
+            # URI / component / keyring mismatch -> FAIL.
+            src.write_text(
+                "Types: deb\nURIs: https://mirror.invalid/docker\nSuites: resolute\nComponents: stable\n"
+                "Signed-By: /etc/apt/keyrings/docker.asc\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                self.bootstrap.validate_docker_sources_file(
+                    sdir, expected_suite="resolute", expected_repo_uri="https://download.docker.com/linux/ubuntu"
+                )[0],
+                "FAIL",
+            )
+
+            # Symlinked docker.sources -> FAIL.
+            real = Path(tmp) / "real.sources"
+            real.write_text("Types: deb\nSuites: resolute\n", encoding="utf-8")
+            src.unlink()
+            src.symlink_to(real)
+            self.assertEqual(self.bootstrap.validate_docker_sources_file(sdir, expected_suite="resolute")[0], "FAIL")
+
+            # Legacy docker.list -> FAIL.
+            src.unlink()
+            (sdir / "docker.list").write_text("deb https://download.docker.com/linux/ubuntu noble stable\n", encoding="utf-8")
+            self.assertEqual(self.bootstrap.validate_docker_sources_file(sdir, expected_suite="resolute")[0], "FAIL")
+
+    def test_shell_detect_ubuntu_platform_and_docker_sources_guards(self):
+        helpers = self._extract_helpers()
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            pwn = tdir / "pwned"
+            real_26 = tdir / "os-release-real"
+            real_26.write_text(
+                f'PRETTY_NAME="$(touch {pwn})"\nID="ubuntu"\nVERSION_ID="26.04"\nVERSION_CODENAME=resolute\n',
+                encoding="utf-8",
+            )
+            link_26 = tdir / "os-release"
+            link_26.symlink_to(real_26)
+
+            res_26 = subprocess.run(
+                ["bash", "-c", helpers + f'\ndetect_ubuntu_platform "{link_26}"'],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            self.assertEqual(res_26.returncode, 0, res_26.stderr)
+            self.assertEqual(res_26.stdout.strip(), "ubuntu 26.04 resolute")
+            self.assertFalse(pwn.exists(), "os-release parsing must never execute shell expansions")
+
+            mismatch = tdir / "os-release-mismatch"
+            mismatch.write_text('ID=ubuntu\nVERSION_ID="26.04"\nVERSION_CODENAME=noble\n', encoding="utf-8")
+            res_mm = subprocess.run(
+                ["bash", "-c", helpers + f'\ndetect_ubuntu_platform "{mismatch}"'],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            self.assertNotEqual(res_mm.returncode, 0)
+            self.assertIn("NOT_READY", res_mm.stderr)
+
+            # check_docker_sources_suite_matches_host: absent -> 0, matching -> 0, mixed/wrong/comments -> blocked.
+            sdir = tdir / "sources.list.d"
+            sdir.mkdir()
+            res_absent = subprocess.run(
+                ["bash", "-c", helpers + f'\ncheck_docker_sources_suite_matches_host resolute "{sdir}"'],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            self.assertEqual(res_absent.returncode, 0, res_absent.stderr)
+
+            src = sdir / "docker.sources"
+            src.write_text("Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSuites: resolute\nComponents: stable\n", encoding="utf-8")
+            res_match = subprocess.run(
+                ["bash", "-c", helpers + f'\ncheck_docker_sources_suite_matches_host resolute "{sdir}"'],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            self.assertEqual(res_match.returncode, 0, res_match.stderr)
+
+            for bad_content in (
+                "Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSuites: noble\nComponents: stable\n",
+                "Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSuites: noble resolute\nComponents: stable\n",
+                "# Suites: resolute\n",
+            ):
+                src.write_text(bad_content, encoding="utf-8")
+                res_bad = subprocess.run(
+                    ["bash", "-c", helpers + f'\ncheck_docker_sources_suite_matches_host resolute "{sdir}"'],
+                    capture_output=True, text=True, timeout=5, check=False,
+                )
+                self.assertNotEqual(res_bad.returncode, 0)
+                self.assertIn("BLOCKED", res_bad.stderr)
+
+            # Verify bootstrap() calls check_docker_sources_suite_matches_host even when docker is already installed.
+            script_text = SCRIPT.read_text(encoding="utf-8")
+            self.assertIn('check_docker_sources_suite_matches_host "$os_codename"', script_text)
+
+            # verify_docker_gpg_key verifies GPG SHA-512 as well as SHA-256.
+            gpg_file = tdir / "docker.asc"
+            gpg_bytes = b"MOCK_GPG_KEY\n"
+            gpg_file.write_bytes(gpg_bytes)
+            gpg_256 = hashlib.sha256(gpg_bytes).hexdigest()
+            gpg_512 = hashlib.sha512(gpg_bytes).hexdigest()
+            bad_512 = "0" * 128
+            res_bad_512 = subprocess.run(
+                [
+                    "bash", "-c",
+                    helpers + f'\nverify_docker_gpg_key "{gpg_file}" "{gpg_256}" "{bad_512}"',
+                ],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            self.assertNotEqual(res_bad_512.returncode, 0)
+            self.assertIn("SHA-512 checksum mismatch", res_bad_512.stderr)
+
+            res_ok_512 = subprocess.run(
+                [
+                    "bash", "-c",
+                    helpers + f'\nverify_docker_gpg_key "{gpg_file}" "{gpg_256}" "{gpg_512}"',
+                ],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            self.assertEqual(res_ok_512.returncode, 0, res_ok_512.stderr)
 
 
 if __name__ == "__main__":

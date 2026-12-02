@@ -38,6 +38,21 @@ class HarnessDoctorTests(unittest.TestCase):
         version.parent.mkdir(parents=True, exist_ok=True)
         version.write_text("v6.1\n", encoding="utf-8")
 
+        self.os_release_file = self.repo / ".test_etc/os-release"
+        self.os_release_file.parent.mkdir(parents=True, exist_ok=True)
+        self.os_release_file.write_text(
+            'ID=ubuntu\nVERSION_ID="24.04"\nVERSION_CODENAME=noble\n',
+            encoding="utf-8",
+        )
+        self.apt_sources_dir = self.repo / ".test_etc/sources.list.d"
+        self.apt_sources_dir.mkdir(parents=True, exist_ok=True)
+        os_patch = patch.object(doctor, "OS_RELEASE_PATH", self.os_release_file)
+        src_patch = patch.object(doctor, "DOCKER_APT_SOURCES_DIR", self.apt_sources_dir)
+        os_patch.start()
+        src_patch.start()
+        self.addCleanup(os_patch.stop)
+        self.addCleanup(src_patch.stop)
+
     @staticmethod
     def which(name):
         return None if name == "agy" else "/usr/bin/" + name
@@ -618,6 +633,83 @@ class HarnessDoctorTests(unittest.TestCase):
         )
         self.assertFalse(rep["ready"])
         self.assertFalse((self.repo / ".codegraph").exists())
+
+    def test_os_platform_and_docker_apt_sources_ubuntu_24_and_26(self):
+        # Golden Journey compatibility: manifest file is absent from repo fixture.
+        self.assertFalse((self.repo / "scripts/harness_bootstrap_manifest.json").exists())
+
+        for version_id, codename in (("24.04", "noble"), ("26.04", "resolute")):
+            with self.subTest(version_id=version_id, codename=codename):
+                self.os_release_file.write_text(
+                    f'ID=ubuntu\nVERSION_ID="{version_id}"\nVERSION_CODENAME={codename}\n',
+                    encoding="utf-8",
+                )
+                # Core profile skips docker_apt_sources even if absent.
+                core_rep, _ = self.report(profile="core")
+                self.assertTrue(core_rep["ready"])
+                self.assertEqual(core_rep["platform"]["codename"], codename)
+                core_checks = {c["check"]: c["status"] for c in core_rep["checks"]}
+                self.assertEqual(core_checks["os_platform"], "PASS")
+                self.assertEqual(core_checks["docker_apt_sources"], "SKIP")
+
+                # Firmware profile with absent docker.sources preserves working Docker (SKIP).
+                src_file = self.apt_sources_dir / "docker.sources"
+                if src_file.exists():
+                    src_file.unlink()
+                fw_absent, _ = self.report(profile="firmware")
+                self.assertTrue(fw_absent["ready"])
+                self.assertEqual(
+                    {c["check"]: c["status"] for c in fw_absent["checks"]}["docker_apt_sources"],
+                    "SKIP",
+                )
+
+                # Matching docker.sources passes.
+                src_file.write_text(
+                    "Types: deb\n"
+                    "URIs: https://download.docker.com/linux/ubuntu\n"
+                    f"Suites: {codename}\n"
+                    "Components: stable\n"
+                    "Signed-By: /etc/apt/keyrings/docker.asc\n",
+                    encoding="utf-8",
+                )
+                fw_ok, _ = self.report(profile="firmware")
+                self.assertTrue(fw_ok["ready"])
+                self.assertEqual(
+                    {c["check"]: c["status"] for c in fw_ok["checks"]}["docker_apt_sources"],
+                    "PASS",
+                )
+
+                # Mixed or wrong suite fails required check.
+                wrong_suite = "resolute" if codename == "noble" else "noble"
+                for bad in (
+                    f"Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSuites: {wrong_suite}\nComponents: stable\n",
+                    "Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSuites: noble resolute\nComponents: stable\n",
+                ):
+                    src_file.write_text(bad, encoding="utf-8")
+                    fw_bad, _ = self.report(profile="firmware")
+                    self.assertFalse(fw_bad["ready"])
+                    self.assertIn("docker_apt_sources", fw_bad["failed_required_checks"])
+
+                # Legacy docker.list fails required check.
+                src_file.unlink()
+                (self.apt_sources_dir / "docker.list").write_text("deb https://example.invalid x y\n", encoding="utf-8")
+                fw_legacy, _ = self.report(profile="firmware")
+                self.assertIn("docker_apt_sources", fw_legacy["failed_required_checks"])
+                (self.apt_sources_dir / "docker.list").unlink()
+
+    def test_unsupported_os_or_mismatched_codename_blocks_doctor(self):
+        for label, content in (
+            ("debian", 'ID=debian\nVERSION_ID="12"\nVERSION_CODENAME=bookworm\n'),
+            ("ubuntu_22", 'ID=ubuntu\nVERSION_ID="22.04"\nVERSION_CODENAME=jammy\n'),
+            ("mismatch", 'ID=ubuntu\nVERSION_ID="26.04"\nVERSION_CODENAME=noble\n'),
+        ):
+            with self.subTest(case=label):
+                self.os_release_file.write_text(content, encoding="utf-8")
+                rep, _ = self.report(profile="firmware")
+                self.assertFalse(rep["ready"])
+                self.assertIn("os_platform", rep["failed_required_checks"])
+                by_name = {c["check"]: c["status"] for c in rep["checks"]}
+                self.assertEqual(by_name["docker_apt_sources"], "SKIP")
 
 
 if __name__ == "__main__":

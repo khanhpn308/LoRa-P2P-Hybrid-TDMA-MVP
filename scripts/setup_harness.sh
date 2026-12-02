@@ -110,9 +110,8 @@ bootstrap() (
   fail() { printf 'NOT_READY: %s\n' "$*" >&2; exit 1; }
   [ -t 0 ] && [ -t 1 ] || fail "--bootstrap requires an interactive terminal"
   [ "$EUID" -ne 0 ] || fail "Run bootstrap as your normal Ubuntu/WSL user, not root"
-  [ -r /etc/os-release ] || fail "Ubuntu 24.04 required"
-  . /etc/os-release
-  [ "${ID:-}" = ubuntu ] && [ "${VERSION_ID:-}" = 24.04 ] || fail "Automatic bootstrap supports Ubuntu 24.04 (including WSL2)"
+  platform_info="$(detect_ubuntu_platform)" || exit $?
+  read -r os_id os_version_id os_codename <<< "$platform_info"
   command -v apt-get >/dev/null || fail "apt-get unavailable"
   command -v git >/dev/null || fail "Install Git and clone the trusted repository first"
   [ "$(git -C "$ROOT" rev-parse --show-toplevel)" = "$ROOT" ] || fail "Run from a trusted repository checkout"
@@ -232,18 +231,19 @@ bootstrap() (
   need_docker_pkg=0
   need_compose_pkg=0
   docker_ready_now=0
-  docker_repo_uri=""; docker_suite=""; docker_component=""; docker_gpg_url=""; docker_gpg_sha256=""; docker_gpg_fp=""
+  docker_repo_uri=""; docker_suite=""; docker_component=""; docker_gpg_url=""; docker_gpg_sha256=""; docker_gpg_sha512=""; docker_gpg_fp=""
   docker_pkg_line=""; docker_conflict_line=""
   docker_pkgs=()
   if [[ "$profile" != core ]]; then
     if ! command -v docker >/dev/null; then
       need_docker_pkg=1
       deb_arch="$(dpkg --print-architecture 2>/dev/null || true)"
-      read_docker_manifest "$ROOT" "$deb_arch" docker_repo_uri docker_suite docker_component docker_gpg_url docker_gpg_sha256 docker_gpg_fp docker_pkg_line docker_conflict_line ||
-        block "No approved Docker package manifest for architecture '${deb_arch:-unknown}'; install Docker manually per https://docs.docker.com/engine/install/ubuntu/"
-      check_docker_apt_safety "$docker_repo_uri" "$docker_suite" "$docker_component" "$docker_gpg_sha256" "$docker_conflict_line"
+      read_docker_manifest "$ROOT" "$os_id" "$os_version_id" "$os_codename" "$deb_arch" docker_repo_uri docker_suite docker_component docker_gpg_url docker_gpg_sha256 docker_gpg_sha512 docker_gpg_fp docker_pkg_line docker_conflict_line ||
+        block "No approved Docker package manifest for ${os_id} ${os_version_id} (${os_codename}) architecture '${deb_arch:-unknown}'; install Docker manually per https://docs.docker.com/engine/install/ubuntu/"
+      check_docker_apt_safety "$docker_repo_uri" "$docker_suite" "$docker_component" "$docker_gpg_sha256" "$docker_gpg_sha512" "$docker_conflict_line"
       read -r -a docker_pkgs <<< "$docker_pkg_line"
     else
+      check_docker_sources_suite_matches_host "$os_codename"
       if docker info --format '{{.ServerVersion}}' >/dev/null 2>&1; then
         if [[ "$profile" == firmware ]] || docker compose version >/dev/null 2>&1; then
           docker_ready_now=1
@@ -251,7 +251,7 @@ bootstrap() (
           # Existing Docker Engine without Compose: only add pinned compose plugin if exact manifest docker-ce is installed.
           installed_ce="$(dpkg-query -W -f='${Status} ${Version}\n' docker-ce 2>/dev/null || true)"
           deb_arch="$(dpkg --print-architecture 2>/dev/null || true)"
-          if read_docker_manifest "$ROOT" "$deb_arch" docker_repo_uri docker_suite docker_component docker_gpg_url docker_gpg_sha256 docker_gpg_fp docker_pkg_line docker_conflict_line &&
+          if read_docker_manifest "$ROOT" "$os_id" "$os_version_id" "$os_codename" "$deb_arch" docker_repo_uri docker_suite docker_component docker_gpg_url docker_gpg_sha256 docker_gpg_sha512 docker_gpg_fp docker_pkg_line docker_conflict_line &&
              [[ "$installed_ce" == "install ok installed "* ]]; then
             expected_ce=""
             for spec in $docker_pkg_line; do
@@ -261,7 +261,7 @@ bootstrap() (
               esac
             done
             if [ "${installed_ce#install ok installed }" = "$expected_ce" ] && [ -n "${compose_spec:-}" ]; then
-              check_docker_apt_safety "$docker_repo_uri" "$docker_suite" "$docker_component" "$docker_gpg_sha256" "$docker_conflict_line"
+              check_docker_apt_safety "$docker_repo_uri" "$docker_suite" "$docker_component" "$docker_gpg_sha256" "$docker_gpg_sha512" "$docker_conflict_line"
               need_compose_pkg=1
               docker_pkgs=("$compose_spec")
             else
@@ -327,7 +327,7 @@ bootstrap() (
   fi
   printf '  CodeGraph index: read-only check of %s/.codegraph (separate INDEX consent only if missing/stale)\n' "$ROOT"
   if ((need_docker_pkg)); then
-    printf '  Docker Engine & Compose (official signed Ubuntu 24.04 repo %s, key SHA-256 %s):\n    %s\n' "$docker_repo_uri" "$docker_gpg_sha256" "${docker_pkgs[*]}"
+    printf '  Docker Engine & Compose (official signed Ubuntu %s (%s) repo %s, key SHA-256 %s):\n    %s\n' "$os_version_id" "$os_codename" "$docker_repo_uri" "$docker_gpg_sha256" "${docker_pkgs[*]}"
     printf '    Auto-start: after INSTALL, will run sudo systemctl enable --now containerd.service docker.service (if systemd is active)\n'
     printf '    Privilege boundary: DOCKER_GROUP (root-equivalent) still requires separate confirmation; no chmod 666 or WSL restart\n'
   elif ((need_compose_pkg)); then
@@ -381,7 +381,7 @@ bootstrap() (
     block "BLOCKED_CODEGRAPH: CodeGraph read-only smoke query failed"
   if ((need_docker_pkg)) || ((need_compose_pkg)); then
     command -v sudo >/dev/null || fail "sudo unavailable"
-    configure_docker_apt_and_install "$docker_repo_uri" "$docker_suite" "$docker_component" "$docker_gpg_url" "$docker_gpg_sha256" "$docker_gpg_fp" "${docker_pkgs[@]}"
+    configure_docker_apt_and_install "$docker_repo_uri" "$docker_suite" "$docker_component" "$docker_gpg_url" "$docker_gpg_sha256" "$docker_gpg_sha512" "$docker_gpg_fp" "${docker_pkgs[@]}"
   fi
   if [[ "$profile" != core ]]; then
     ensure_docker_daemon_and_group "$need_docker_pkg"
@@ -461,6 +461,47 @@ if plan["sdk"] != "READY":
 )
 
 # Bootstrap provisioning helpers:
+detect_ubuntu_platform() {
+  local os_release_path="${1:-/etc/os-release}"
+  local line key val os_id="" version_id="" codename=""
+  [ -f "$os_release_path" ] && [ -r "$os_release_path" ] ||
+    fail "Ubuntu 24.04 (noble) or Ubuntu 26.04 (resolute) required (missing $os_release_path)"
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    if [ -z "$line" ] || [[ "$line" == \#* ]]; then
+      continue
+    fi
+    if [[ "$line" != *=* ]]; then
+      continue
+    fi
+    key="${line%%=*}"
+    key="${key%"${key##*[![:space:]]}"}"
+    val="${line#*=}"
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+    if [ "${#val}" -ge 2 ]; then
+      if [[ "$val" == \"*\" ]] || [[ "$val" == \'*\' ]]; then
+        val="${val:1:${#val}-2}"
+      fi
+    fi
+    case "$key" in
+      ID) os_id="${val,,}" ;;
+      VERSION_ID) version_id="$val" ;;
+      VERSION_CODENAME) codename="${val,,}" ;;
+    esac
+  done < "$os_release_path"
+  case "${os_id}:${version_id}:${codename}" in
+    ubuntu:24.04:noble|ubuntu:26.04:resolute)
+      printf '%s %s %s\n' "$os_id" "$version_id" "$codename"
+      return 0
+      ;;
+    *)
+      fail "Automatic bootstrap supports Ubuntu 24.04 (noble) and Ubuntu 26.04 (resolute) (including WSL2); detected ID='${os_id:-unknown}' VERSION_ID='${version_id:-unknown}' VERSION_CODENAME='${codename:-unknown}'"
+      ;;
+  esac
+}
+
 read_tool_manifest() {
   local repo="$1" tool="$2" arch="$3" out_ver="$4" out_url="$5" out_256="$6" out_512="$7" out_target="$8"
   local raw
@@ -475,15 +516,17 @@ read_tool_manifest() {
 }
 
 read_docker_manifest() {
-  local repo="$1" arch="$2" out_uri="$3" out_suite="$4" out_comp="$5" out_gpg_url="$6" out_gpg_256="$7" out_gpg_fp="$8" out_pkgs="$9" out_conflicts="${10}"
+  local repo="$1" os_id="$2" version_id="$3" codename="$4" arch="$5"
+  local out_uri="$6" out_suite="$7" out_comp="$8" out_gpg_url="$9" out_gpg_256="${10}" out_gpg_512="${11}" out_gpg_fp="${12}" out_pkgs="${13}" out_conflicts="${14}"
   local raw
-  raw="$(python3 "$ROOT/scripts/harness_bootstrap.py" --repo "$repo" --manifest-docker --arch "$arch")" || return 1
+  raw="$(python3 "$ROOT/scripts/harness_bootstrap.py" --repo "$repo" --manifest-docker --os-id "$os_id" --version-id "$version_id" --codename "$codename" --arch "$arch")" || return 1
   {
     IFS= read -r "${out_uri?}"
     IFS= read -r "${out_suite?}"
     IFS= read -r "${out_comp?}"
     IFS= read -r "${out_gpg_url?}"
     IFS= read -r "${out_gpg_256?}"
+    IFS= read -r "${out_gpg_512?}"
     IFS= read -r "${out_gpg_fp?}"
     IFS= read -r "${out_pkgs?}"
     IFS= read -r "${out_conflicts?}"
@@ -657,9 +700,155 @@ ensure_codegraph_index() {
   printf 'CodeGraph index: %s\n' "$cg_detail"
 }
 
+_validate_docker_sources_stanza() {
+  local sources_file="$1" expected_suite="$2" expected_uri="$3" expected_component="$4" expected_keyring="$5"
+  local suites_val="$6" uris_val="$7" comps_val="$8" signed_val="$9"
+  local tok_count=0 tok_item u_norm
+  if [ -z "$suites_val" ]; then
+    block "Existing $sources_file stanza is missing Suites:; inspect it rather than overwriting."
+  fi
+  for tok_item in $suites_val; do
+    tok_count=$((tok_count + 1))
+    if [ "$tok_item" != "$expected_suite" ]; then
+      block "Existing $sources_file uses Docker APT suite '$tok_item' instead of host suite '$expected_suite' (mixed or mismatched suites are blocked); inspect it rather than overwriting."
+    fi
+  done
+  if [ "$tok_count" -eq 0 ]; then
+    block "Existing $sources_file stanza has empty Suites:; inspect it rather than overwriting."
+  fi
+  if [ -n "$expected_uri" ]; then
+    tok_count=0
+    for tok_item in $uris_val; do
+      tok_count=$((tok_count + 1))
+      u_norm="${tok_item%/}"
+      if [ "$u_norm" != "${expected_uri%/}" ]; then
+        block "Existing $sources_file differs from pinned Docker repository URI '$expected_uri'; inspect it rather than overwriting."
+      fi
+    done
+    if [ "$tok_count" -eq 0 ]; then
+      block "Existing $sources_file stanza is missing URIs:; inspect it rather than overwriting."
+    fi
+  fi
+  if [ -n "$expected_component" ]; then
+    tok_count=0
+    for tok_item in $comps_val; do
+      tok_count=$((tok_count + 1))
+      if [ "$tok_item" != "$expected_component" ]; then
+        block "Existing $sources_file differs from pinned Docker component '$expected_component'; inspect it rather than overwriting."
+      fi
+    done
+    if [ "$tok_count" -eq 0 ]; then
+      block "Existing $sources_file stanza is missing Components:; inspect it rather than overwriting."
+    fi
+  fi
+  if [ -n "$expected_keyring" ]; then
+    signed_val="${signed_val#"${signed_val%%[![:space:]]*}"}"
+    signed_val="${signed_val%"${signed_val##*[![:space:]]}"}"
+    if [ "$signed_val" != "$expected_keyring" ]; then
+      block "Existing $sources_file Signed-By differs from pinned '$expected_keyring'; inspect it rather than overwriting."
+    fi
+  fi
+}
+
+_validate_docker_sources_deb822() {
+  local sources_file="$1" expected_suite="$2" expected_uri="${3:-}" expected_component="${4:-}" expected_keyring="${5:-}"
+  local line trimmed key val current_key=""
+  local stanza_count=0 has_fields=0
+  local st_suites="" st_uris="" st_components="" st_signed_by=""
+
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    trimmed="${line#"${line%%[![:space:]]*}"}"
+    if [[ "$trimmed" == \#* ]]; then
+      continue
+    fi
+    if [ -z "$trimmed" ]; then
+      if [ "$has_fields" -eq 1 ]; then
+        stanza_count=$((stanza_count + 1))
+        _validate_docker_sources_stanza "$sources_file" "$expected_suite" "$expected_uri" "$expected_component" "$expected_keyring" \
+          "$st_suites" "$st_uris" "$st_components" "$st_signed_by"
+        has_fields=0
+        current_key=""
+        st_suites=""
+        st_uris=""
+        st_components=""
+        st_signed_by=""
+      fi
+      continue
+    fi
+    if [[ "$line" =~ ^[[:space:]]+ ]]; then
+      if [ -z "$current_key" ]; then
+        block "Existing $sources_file has malformed DEB822 continuation line; inspect it rather than overwriting."
+      fi
+      val="$trimmed"
+      case "$current_key" in
+        suites) st_suites="$st_suites $val" ;;
+        uris) st_uris="$st_uris $val" ;;
+        components) st_components="$st_components $val" ;;
+        signed-by) st_signed_by="$st_signed_by $val" ;;
+      esac
+      continue
+    fi
+    if [[ ! "$line" =~ ^([A-Za-z0-9-]+):[[:space:]]*(.*)$ ]]; then
+      block "Existing $sources_file has malformed DEB822 line; inspect it rather than overwriting."
+    fi
+    key="${BASH_REMATCH[1],,}"
+    val="${BASH_REMATCH[2]}"
+    val="${val%"${val##*[![:space:]]}"}"
+    has_fields=1
+    current_key="$key"
+    case "$key" in
+      suites) st_suites="$val" ;;
+      uris) st_uris="$val" ;;
+      components) st_components="$val" ;;
+      signed-by) st_signed_by="$val" ;;
+    esac
+  done < "$sources_file"
+
+  if [ "$has_fields" -eq 1 ]; then
+    stanza_count=$((stanza_count + 1))
+    _validate_docker_sources_stanza "$sources_file" "$expected_suite" "$expected_uri" "$expected_component" "$expected_keyring" \
+      "$st_suites" "$st_uris" "$st_components" "$st_signed_by"
+  fi
+  if [ "$stanza_count" -eq 0 ]; then
+    block "Existing $sources_file contains no valid APT stanzas (comments-only or empty); inspect it rather than overwriting."
+  fi
+}
+
+check_docker_sources_suite_matches_host() {
+  local expected_suite="$1" sources_dir="${2:-/etc/apt/sources.list.d}"
+  if [ -e "$sources_dir/docker.list" ] || [ -L "$sources_dir/docker.list" ]; then
+    block "Legacy $sources_dir/docker.list exists; inspect it rather than overwriting."
+  fi
+  if [ ! -e "$sources_dir/docker.sources" ] && [ ! -L "$sources_dir/docker.sources" ]; then
+    return 0
+  fi
+  if [ ! -f "$sources_dir/docker.sources" ] || [ -L "$sources_dir/docker.sources" ] || [ ! -r "$sources_dir/docker.sources" ]; then
+    block "Existing $sources_dir/docker.sources is unreadable, symlinked or non-regular; inspect it rather than overwriting."
+  fi
+  _validate_docker_sources_deb822 "$sources_dir/docker.sources" "$expected_suite"
+}
+
+verify_docker_gpg_key() {
+  local key_path="$1" gpg_sha256="$2" gpg_sha512="$3" gpg_fp="${4:-}" label="${5:-Docker GPG key}"
+  local actual_sha actual_sha512
+  actual_sha="$(sha256sum "$key_path" | awk '{print $1}')"
+  [ "$actual_sha" = "$gpg_sha256" ] ||
+    block "$label SHA-256 checksum mismatch."
+  if [ -n "$gpg_sha512" ]; then
+    actual_sha512="$(sha512sum "$key_path" | awk '{print $1}')"
+    [ "$actual_sha512" = "$gpg_sha512" ] ||
+      block "$label SHA-512 checksum mismatch."
+  fi
+  if [ -n "$gpg_fp" ] && command -v gpg >/dev/null 2>&1; then
+    gpg --show-keys --with-colons "$key_path" 2>/dev/null | grep -Fq "fpr:::::::::$gpg_fp:" ||
+      fail "$label fingerprint mismatch"
+  fi
+}
+
 check_docker_apt_safety() {
-  local repo_uri="$1" suite="$2" component="$3" gpg_sha256="$4" conflicts="$5"
-  local pkg status actual_sha src_text
+  local repo_uri="$1" suite="$2" component="$3" gpg_sha256="$4" gpg_sha512="$5" conflicts="$6"
+  local pkg status
   for pkg in $conflicts; do
     status="$(dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null || true)"
     if [ "$status" = "install ok installed" ]; then
@@ -672,37 +861,25 @@ check_docker_apt_safety() {
   if [ -e /etc/apt/keyrings/docker.asc ] || [ -L /etc/apt/keyrings/docker.asc ]; then
     [ -f /etc/apt/keyrings/docker.asc ] && [ ! -L /etc/apt/keyrings/docker.asc ] && [ -r /etc/apt/keyrings/docker.asc ] ||
       block "Existing /etc/apt/keyrings/docker.asc is unreadable, symlinked or non-regular; inspect it rather than overwriting."
-    actual_sha="$(sha256sum /etc/apt/keyrings/docker.asc | awk '{print $1}')"
-    [ "$actual_sha" = "$gpg_sha256" ] ||
-      block "Existing /etc/apt/keyrings/docker.asc does not match pinned official Docker key SHA-256."
+    verify_docker_gpg_key /etc/apt/keyrings/docker.asc "$gpg_sha256" "$gpg_sha512" "" "Existing /etc/apt/keyrings/docker.asc"
   fi
   if [ -e /etc/apt/sources.list.d/docker.sources ] || [ -L /etc/apt/sources.list.d/docker.sources ]; then
     [ -f /etc/apt/sources.list.d/docker.sources ] && [ ! -L /etc/apt/sources.list.d/docker.sources ] && [ -r /etc/apt/sources.list.d/docker.sources ] ||
       block "Existing /etc/apt/sources.list.d/docker.sources is unreadable, symlinked or non-regular; inspect it rather than overwriting."
-    src_text="$(cat /etc/apt/sources.list.d/docker.sources)"
-    grep -Fq -- "$repo_uri" <<< "$src_text" &&
-      grep -Fq -- "$suite" <<< "$src_text" &&
-      grep -Fq -- "$component" <<< "$src_text" &&
-      grep -Fq -- "/etc/apt/keyrings/docker.asc" <<< "$src_text" ||
-      block "Existing /etc/apt/sources.list.d/docker.sources differs from pinned Docker repository; inspect it rather than overwriting."
+    _validate_docker_sources_deb822 /etc/apt/sources.list.d/docker.sources "$suite" "$repo_uri" "$component" "/etc/apt/keyrings/docker.asc"
   fi
 }
 
 configure_docker_apt_and_install() {
-  local repo_uri="$1" suite="$2" component="$3" gpg_url="$4" gpg_sha256="$5" gpg_fp="$6"
-  shift 6
+  local repo_uri="$1" suite="$2" component="$3" gpg_url="$4" gpg_sha256="$5" gpg_sha512="$6" gpg_fp="$7"
+  shift 7
   local tmp arch
   if [ ! -e /etc/apt/keyrings/docker.asc ]; then
     tmp="$(mktemp -d)" || fail "Cannot create temporary directory for Docker GPG key"
     _BOOTSTRAP_TMP+=("$tmp")
     curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 60 -o "$tmp/docker.asc" "$gpg_url" ||
       fail "Docker GPG key download failed"
-    printf '%s  %s\n' "$gpg_sha256" "$tmp/docker.asc" | sha256sum -c - >/dev/null ||
-      fail "Docker GPG key SHA-256 mismatch"
-    if command -v gpg >/dev/null 2>&1; then
-      gpg --show-keys --with-colons "$tmp/docker.asc" 2>/dev/null | grep -Fq "fpr:::::::::$gpg_fp:" ||
-        fail "Docker GPG key fingerprint mismatch"
-    fi
+    verify_docker_gpg_key "$tmp/docker.asc" "$gpg_sha256" "$gpg_sha512" "$gpg_fp" "Docker GPG key"
     sudo install -m 0755 -d /etc/apt/keyrings || fail "Cannot create /etc/apt/keyrings"
     sudo install -m 0644 -- "$tmp/docker.asc" /etc/apt/keyrings/docker.asc || fail "Cannot install Docker GPG key"
     rm -rf -- "$tmp"
@@ -767,7 +944,7 @@ Default: offline read-only diagnostics; no sudo, downloads, package installs, or
 --onboarding: run the same smoke checks, report environment and task quality separately; task acceptance is never implied.
 --install-core: explicitly opt in to apt packages python3/git/gh (interactive confirmation).
 --install-mcp: explicitly opt in to install pinned optional MCP SDK v2.3.0 and register Codex/AGY.
---bootstrap: interactive Ubuntu 24.04 core/provider provisioning + pinned image pulls + profile diagnostics (standalone flag).
+--bootstrap: interactive Ubuntu 24.04/26.04 core/provider provisioning + pinned image pulls + profile diagnostics (standalone flag).
 --check-auth: opt in to gh auth status (may contact GitHub).
 Firmware profile checks local Docker engine + ESP-IDF v6.1 image + managed_components cache.
 Backend profile combines pinned Go, Web Dashboard, Docker/Compose and PostgreSQL/MQTT/Nginx images.

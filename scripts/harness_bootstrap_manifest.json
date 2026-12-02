@@ -1,5 +1,23 @@
 {
   "schema_version": 1,
+  "supported_platforms": {
+    "ubuntu": {
+      "24.04": {
+        "codename": "noble",
+        "architectures": [
+          "x86_64",
+          "aarch64"
+        ]
+      },
+      "26.04": {
+        "codename": "resolute",
+        "architectures": [
+          "x86_64",
+          "aarch64"
+        ]
+      }
+    }
+  },
   "codex": {
     "version": "0.172.0",
     "source": "https://github.com/openai/codex/releases/tag/rust-v0.172.0",
@@ -71,33 +89,70 @@
       }
     }
   },
-  "docker_ubuntu_24_04": {
-    "source": "https://docs.docker.com/engine/install/ubuntu/",
-    "repo_uri": "https://download.docker.com/linux/ubuntu",
-    "suite": "noble",
-    "component": "stable",
-    "gpg_url": "https://download.docker.com/linux/ubuntu/gpg",
-    "gpg_sha256": "1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570",
-    "gpg_fingerprint": "9DC858229FC7DD38854AE2D88D81803C0EBFCD88",
-    "architectures": [
-      "amd64",
-      "arm64"
-    ],
-    "packages": {
-      "docker-ce": "5:29.8.0-1~ubuntu.24.04~noble",
-      "docker-ce-cli": "5:29.8.0-1~ubuntu.24.04~noble",
-      "containerd.io": "2.3.5-1~ubuntu.24.04~noble",
-      "docker-buildx-plugin": "0.37.1-1~ubuntu.24.04~noble",
-      "docker-compose-plugin": "5.5.1-1~ubuntu.24.04~noble"
-    },
-    "conflicting_packages": [
-      "docker.io",
-      "docker-doc",
-      "docker-compose",
-      "docker-compose-v2",
-      "podman-docker",
-      "containerd",
-      "runc"
-    ]
+  "docker_apt": {
+    "ubuntu": {
+      "noble": {
+        "version_id": "24.04",
+        "source": "https://docs.docker.com/engine/install/ubuntu/",
+        "repo_uri": "https://download.docker.com/linux/ubuntu",
+        "suite": "noble",
+        "component": "stable",
+        "gpg_url": "https://download.docker.com/linux/ubuntu/gpg",
+        "gpg_sha256": "1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570",
+        "gpg_sha512": "d07607e3119181026e3309fb828882a13621960c54290416c2f897e1834f36abdb48d11b6f71aba1d2b9e7dac3f3fe8281c248500cfe13705674a5446826b699",
+        "gpg_fingerprint": "9DC858229FC7DD38854AE2D88D81803C0EBFCD88",
+        "architectures": [
+          "amd64",
+          "arm64"
+        ],
+        "packages": {
+          "docker-ce": "5:29.8.0-1~ubuntu.24.04~noble",
+          "docker-ce-cli": "5:29.8.0-1~ubuntu.24.04~noble",
+          "containerd.io": "2.3.5-1~ubuntu.24.04~noble",
+          "docker-buildx-plugin": "0.37.1-1~ubuntu.24.04~noble",
+          "docker-compose-plugin": "5.5.1-1~ubuntu.24.04~noble"
+        },
+        "conflicting_packages": [
+          "docker.io",
+          "docker-doc",
+          "docker-compose",
+          "docker-compose-v2",
+          "podman-docker",
+          "containerd",
+          "runc"
+        ]
+      },
+      "resolute": {
+        "version_id": "26.04",
+        "source": "https://docs.docker.com/engine/install/ubuntu/",
+        "repo_uri": "https://download.docker.com/linux/ubuntu",
+        "suite": "resolute",
+        "component": "stable",
+        "gpg_url": "https://download.docker.com/linux/ubuntu/gpg",
+        "gpg_sha256": "1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570",
+        "gpg_sha512": "d07607e3119181026e3309fb828882a13621960c54290416c2f897e1834f36abdb48d11b6f71aba1d2b9e7dac3f3fe8281c248500cfe13705674a5446826b699",
+        "gpg_fingerprint": "9DC858229FC7DD38854AE2D88D81803C0EBFCD88",
+        "architectures": [
+          "amd64",
+          "arm64"
+        ],
+        "packages": {
+          "docker-ce": "5:29.8.0-1~ubuntu.26.04~resolute",
+          "docker-ce-cli": "5:29.8.0-1~ubuntu.26.04~resolute",
+          "containerd.io": "2.3.5-1~ubuntu.26.04~resolute",
+          "docker-buildx-plugin": "0.37.1-1~ubuntu.26.04~resolute",
+          "docker-compose-plugin": "5.5.1-1~ubuntu.26.04~resolute"
+        },
+        "conflicting_packages": [
+          "docker.io",
+          "docker-doc",
+          "docker-compose",
+          "docker-compose-v2",
+          "podman-docker",
+          "containerd",
+          "runc"
+        ]
+      }
+    }
   }
 }
