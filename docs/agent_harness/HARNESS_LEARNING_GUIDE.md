@@ -34,7 +34,7 @@ flowchart TD
 
 ## 2. Execution flow
 
-Default: `Chạy Issue #N`. See [Native Fast Lane](workflows/harness-fast-lane.md) and [Quality Gates](workflows/harness-quality-gates.md).
+Three separate operator routes: `Tạo Issue, yêu cầu: ...` (pre-implementation CodeGraph-first Issue Authoring; see [Issue Creation](workflows/harness-issue-creation.md) and `.agents/agents/harness-issue-creator.md`), `Chạy Issue #N` (default implementation route; see [Native Fast Lane](workflows/harness-fast-lane.md) and [Quality Gates](workflows/harness-quality-gates.md)), and `Nghiệm thu PR #N` (read-only PR review; see [PR Review](workflows/harness-pr-review.md)).
 
 | Gate | Input → output |
 |---|---|
@@ -56,11 +56,13 @@ Paths relative to repository root.
 |---|---|
 | `AGENTS.md` | Global invariants, authority, G0, selective routing, stop rules. |
 | `.agents/agents/harness-coordinator.md` | Coordinator workflow and role boundaries. |
+| `.agents/agents/harness-issue-creator.md` | CodeGraph-first pre-implementation Issue Authoring role (`Tạo Issue, yêu cầu: ...`). |
 | `.agents/agents/worker.md`, `.agents/agents/auditor.md` | Maker and read-only Checker instructions. |
 | `.agents/skills/README.md` | Version-pinned skill policy; no automatic third-party activation. |
 | `docs/agent_harness/README.md` | Canonical documentation index and relocation ledger. |
 | `docs/agent_harness/governance/` | SPEC, MASTER_PLAN, Advanced Pack, provider decision, pattern assessment, ADR 0005. |
-| `docs/agent_harness/workflows/` | Fast Lane, quality gates, PR review, onboarding, MCP; AI_TASK_START_PROTOCOL is DRAFT. |
+| `docs/agent_harness/workflows/harness-issue-creation.md` | Pre-implementation Issue Creation SOP (`Tạo Issue, yêu cầu: ...`). |
+| `docs/agent_harness/workflows/` | Issue creation, Fast Lane, quality gates, PR review, onboarding, MCP; AI_TASK_START_PROTOCOL is DRAFT. |
 | `docs/agent_harness/standards/` | Canonical C v2 (112 rules) and Go v2 (156 rules); migration crosswalk. |
 | `docs/agent_harness/knowledge/firmware/` | Selective engineering playbook and skill-gap analysis. |
 | `docs/agent_harness/references/harness-engineering/` | Coursebook knowledge and REFERENCE_INDEX. |

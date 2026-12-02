@@ -76,7 +76,7 @@ class HarnessCoordinatorConfigTests(unittest.TestCase):
         paths = sorted(self.agent_dir.glob("*.md")) + sorted(self.agent_dir.glob("*/agent.md"))
         self.assertEqual(
             [p.name for p in paths],
-            ["auditor.md", "harness-coordinator.md", "worker.md"],
+            ["auditor.md", "harness-coordinator.md", "harness-issue-creator.md", "worker.md"],
         )
         names = set()
         for path in paths:
@@ -165,6 +165,7 @@ class HarnessCoordinatorConfigTests(unittest.TestCase):
         active_docs = (
             "AGENTS.md",
             ".agents/agents/harness-coordinator.md",
+            ".agents/agents/harness-issue-creator.md",
             ".agents/agents/worker.md",
             ".agents/agents/auditor.md",
             "docs/README.md",
@@ -182,6 +183,7 @@ class HarnessCoordinatorConfigTests(unittest.TestCase):
             "docs/agent_harness/governance/provider-decision.md",
             "docs/agent_harness/governance/adr/0005-verified-bounded-mandatory-rule-partitions.md",
             "docs/agent_harness/workflows/harness-fast-lane.md",
+            "docs/agent_harness/workflows/harness-issue-creation.md",
             "docs/agent_harness/workflows/harness-quality-gates.md",
             "docs/agent_harness/workflows/harness-pr-review.md",
             "docs/agent_harness/workflows/harness-onboarding.md",
