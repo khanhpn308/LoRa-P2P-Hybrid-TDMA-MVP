@@ -926,15 +926,48 @@ def run_golden_journey(
     prev_path = os.environ.get("PATH")
     prev_gh_cfg = os.environ.get("GH_CONFIG_DIR")
     try:
+        cand = (temp_root / "candidate").resolve()
+        cand.mkdir(parents=True)
+
         # Provide hermetic runner prerequisites outside cand when executing on headless CI runners
-        # without interactive AI CLIs or user GitHub auth config, without weakening harness_doctor gates.
+        # without interactive AI CLIs, user GitHub auth config, or an initialized disposable .codegraph,
+        # without weakening harness_doctor gates.
+        fixture_bin = temp_root / "fixture_bin"
+        fixture_bin.mkdir(mode=0o700, parents=True)
         if not shutil.which("codex") and not shutil.which("agy"):
-            fixture_bin = temp_root / "fixture_bin"
-            fixture_bin.mkdir(mode=0o700, parents=True)
             stub_codex = fixture_bin / "codex"
             stub_codex.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             stub_codex.chmod(0o700)
-            os.environ["PATH"] = f"{fixture_bin}{os.pathsep}{prev_path or ''}"
+        cg_stub_body = (
+            f"#!{sys.executable}\n"
+            "import json, pathlib, sys\n"
+            f"cand = pathlib.Path({str(cand)!r}).resolve()\n"
+            "args = sys.argv[1:]\n"
+            "if args == ['--version']:\n"
+            "    print('1.6.2')\n"
+            "    raise SystemExit(0)\n"
+            "if len(args) >= 3 and args[0] == 'status' and '--json' in args:\n"
+            "    target = pathlib.Path(args[1]).resolve()\n"
+            "    if target != cand:\n"
+            "        print(json.dumps({'initialized': False, 'version': '1.6.2', 'projectPath': str(target), 'indexPath': str(target / '.codegraph')}))\n"
+            "    else:\n"
+            "        print(json.dumps({'initialized': True, 'version': '1.6.2', 'projectPath': str(cand), 'indexPath': str(cand / '.codegraph'), 'fileCount': 3, 'nodeCount': 6, 'edgeCount': 4, 'languages': ['python'], 'pendingChanges': {'added': 0, 'modified': 0, 'removed': 0}, 'worktreeMismatch': None, 'index': {'state': 'complete', 'reindexRecommended': False}}))\n"
+            "    raise SystemExit(0)\n"
+            "if args and args[0] == 'query':\n"
+            "    print(json.dumps([{'node': {'name': 'main', 'filePath': 'scripts/verify_structure.py'}}]))\n"
+            "    raise SystemExit(0)\n"
+            "if args and args[0] == 'callers':\n"
+            "    print(json.dumps({'symbol': 'main', 'callers': []}))\n"
+            "    raise SystemExit(0)\n"
+            "if args and args[0] == 'files':\n"
+            "    print(json.dumps([{'path': 'scripts/verify_structure.py'}]))\n"
+            "    raise SystemExit(0)\n"
+            "raise SystemExit(1)\n"
+        )
+        stub_codegraph = fixture_bin / "codegraph"
+        stub_codegraph.write_text(cg_stub_body, encoding="utf-8")
+        stub_codegraph.chmod(0o700)
+        os.environ["PATH"] = f"{fixture_bin}{os.pathsep}{prev_path or ''}"
 
         gh_cfg_base = (
             pathlib.Path(prev_gh_cfg).expanduser()
@@ -947,8 +980,6 @@ def run_golden_journey(
             (fixture_gh / "hosts.yml").write_text("github.com:\n    user: fixture-runner\n", encoding="utf-8")
             os.environ["GH_CONFIG_DIR"] = str(fixture_gh)
 
-        cand = temp_root / "candidate"
-        cand.mkdir(parents=True)
         _git(cand, "init", "-q")
         _git(cand, "config", "user.name", "Harness Golden Journey")
         _git(cand, "config", "user.email", "harness@example.invalid")

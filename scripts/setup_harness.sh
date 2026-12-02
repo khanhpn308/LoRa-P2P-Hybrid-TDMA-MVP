@@ -205,6 +205,30 @@ bootstrap() (
     fi
   fi
 
+  need_codegraph=0
+  cg_version=""; cg_url=""; cg_sha256=""; cg_sha512=""; cg_top_dir=""; cg_existing_bin=""; cg_existing_ver=""
+  if detect_codegraph_requirement "$ROOT"; then
+    need_codegraph=0
+    cg_existing_bin="$(command -v codegraph)"
+    cg_existing_ver="$("$cg_existing_bin" --version 2>/dev/null || true)"
+  else
+    rc=$?
+    if [ "$rc" -eq 2 ]; then
+      cg_existing_bin="$(command -v codegraph || true)"
+      block "BLOCKED_CODEGRAPH: Existing 'codegraph' at ${cg_existing_bin:-PATH} is incompatible or unrelated (require @colbymchenry/codegraph >=1.6.2,<2.0.0); resolve it manually without silent overwrite."
+    fi
+    if [ -e "$HOME/.local/bin/codegraph" ] || [ -L "$HOME/.local/bin/codegraph" ]; then
+      fail "Existing local CodeGraph path $HOME/.local/bin/codegraph is not executable; inspect it rather than overwriting"
+    fi
+    need_codegraph=1
+    read_tool_manifest "$ROOT" codegraph "$machine_arch" cg_version cg_url cg_sha256 cg_sha512 cg_top_dir ||
+      block "BLOCKED_CODEGRAPH: No approved CodeGraph release manifest for architecture '${machine_arch:-unknown}'."
+    cg_dest="$HOME/.local/share/lora-harness/codegraph-v${cg_version}-${cg_top_dir}"
+    if [ -e "$cg_dest" ] || [ -L "$cg_dest" ]; then
+      fail "Existing local CodeGraph directory $cg_dest cannot be overwritten; inspect it first"
+    fi
+  fi
+
   need_docker_pkg=0
   need_compose_pkg=0
   docker_ready_now=0
@@ -251,12 +275,12 @@ bootstrap() (
     fi
   fi
 
-  if ((need_codex)) || ((need_agy)) || ((need_node)) || ((need_docker_pkg)); then
+  if ((need_codex)) || ((need_agy)) || ((need_node)) || ((need_codegraph)) || ((need_docker_pkg)); then
     command -v curl >/dev/null || packages+=(curl)
     command -v tar >/dev/null || packages+=(tar)
     command -v sha256sum >/dev/null || packages+=(coreutils)
   fi
-  if ((need_node)); then
+  if ((need_node)) || ((need_codegraph)); then
     command -v gzip >/dev/null || packages+=(gzip)
   fi
   if ((need_docker_pkg)) || ((need_compose_pkg)); then
@@ -294,6 +318,14 @@ bootstrap() (
   elif [[ "$profile" == backend || "$profile" == all ]]; then
     printf '  Node.js/npm: compatible host runtime already present; preserve existing version\n'
   fi
+  if ((need_codegraph)); then
+    printf '  CodeGraph %s (@colbymchenry/codegraph CLI, mandatory all profiles): %s\n    SHA-256: %s\n    Storage/Network: ~63 MB HTTPS download, ~160 MB extracted in %s/.local/share/lora-harness/codegraph-v%s-%s + ~/.local/bin/codegraph (no sudo; bundled Node runtime)\n' \
+      "$cg_version" "$cg_url" "$cg_sha256" "$HOME" "$cg_version" "$cg_top_dir"
+  else
+    printf '  CodeGraph %s: compatible existing installation preserved (%s); do not upgrade automatically\n' \
+      "$cg_existing_ver" "$cg_existing_bin"
+  fi
+  printf '  CodeGraph index: read-only check of %s/.codegraph (separate INDEX consent only if missing/stale)\n' "$ROOT"
   if ((need_docker_pkg)); then
     printf '  Docker Engine & Compose (official signed Ubuntu 24.04 repo %s, key SHA-256 %s):\n    %s\n' "$docker_repo_uri" "$docker_gpg_sha256" "${docker_pkgs[*]}"
     printf '    Auto-start: after INSTALL, will run sudo systemctl enable --now containerd.service docker.service (if systemd is active)\n'
@@ -339,6 +371,14 @@ bootstrap() (
     install_node_runtime "$node_url" "$node_sha256" "$node_top_dir"
     hash -r
   fi
+  if ((need_codegraph)); then
+    install_codegraph_runtime "$cg_version" "$cg_url" "$cg_sha256" "$cg_top_dir"
+    hash -r
+  fi
+  codegraph --version >/dev/null || block "BLOCKED_CODEGRAPH: CodeGraph version probe failed"
+  ensure_codegraph_index "$ROOT" "$ROOT/scripts/harness_bootstrap.py"
+  codegraph query --path "$ROOT" --limit 1 --json main >/dev/null ||
+    block "BLOCKED_CODEGRAPH: CodeGraph read-only smoke query failed"
   if ((need_docker_pkg)) || ((need_compose_pkg)); then
     command -v sudo >/dev/null || fail "sudo unavailable"
     configure_docker_apt_and_install "$docker_repo_uri" "$docker_suite" "$docker_component" "$docker_gpg_url" "$docker_gpg_sha256" "$docker_gpg_fp" "${docker_pkgs[@]}"
@@ -512,6 +552,109 @@ install_node_runtime() {
     ln -s -- "$dest/bin/$exe" "$HOME/.local/bin/$exe" || fail "Cannot link $exe to ~/.local/bin"
   done
   rm -rf -- "$stage" "$tmp"
+}
+
+detect_codegraph_requirement() {
+  local repo="${1:-$PWD}" ver major minor patch status_json
+  if ! command -v codegraph >/dev/null 2>&1; then
+    return 1
+  fi
+  ver="$(codegraph --version 2>/dev/null || true)"
+  ver="${ver#"${ver%%[![:space:]]*}"}"
+  ver="${ver%"${ver##*[![:space:]]}"}"
+  if [[ ! "$ver" =~ ^v?([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+    return 2
+  fi
+  major="${BASH_REMATCH[1]}"
+  minor="${BASH_REMATCH[2]}"
+  patch="${BASH_REMATCH[3]}"
+  if [ "$major" -ne 1 ] || [ "$minor" -lt 6 ] || { [ "$minor" -eq 6 ] && [ "$patch" -lt 2 ]; }; then
+    return 2
+  fi
+  status_json="$(codegraph status "$repo" --json 2>/dev/null || true)"
+  if [[ "$status_json" != *'"initialized":'* ]] ||
+     [[ "$status_json" != *'"version":'* ]] ||
+     [[ "$status_json" != *'"projectPath":'* ]] ||
+     [[ "$status_json" != *'"indexPath":'* ]]; then
+    return 2
+  fi
+  return 0
+}
+
+install_codegraph_runtime() {
+  local version="$1" url="$2" sha256="$3" top_dir="$4"
+  local tmp stage share_root="$HOME/.local/share/lora-harness" dest
+  tmp="$(mktemp -d)" || fail "Cannot create temporary download directory for CodeGraph"
+  _BOOTSTRAP_TMP+=("$tmp")
+  curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 300 -o "$tmp/codegraph.tar.gz" "$url" || fail "CodeGraph download failed"
+  printf '%s  %s\n' "$sha256" "$tmp/codegraph.tar.gz" | sha256sum -c - >/dev/null || fail "CodeGraph SHA-256 checksum mismatch"
+  [ ! -L "$HOME/.local" ] && [ ! -L "$HOME/.local/bin" ] && [ ! -L "$HOME/.local/share" ] && [ ! -L "$share_root" ] ||
+    fail "Refusing symlinked local install directory"
+  mkdir -p -- "$HOME/.local/bin" "$share_root" || fail "Cannot create local CodeGraph directories"
+  stage="$(mktemp -d "$share_root/.codegraph-stage.XXXXXX")" || fail "Cannot create CodeGraph staging directory"
+  _BOOTSTRAP_TMP+=("$stage")
+  tar -xzf "$tmp/codegraph.tar.gz" -C "$stage" || fail "Unexpected CodeGraph archive layout"
+  [ -f "$stage/$top_dir/bin/codegraph" ] && [ ! -L "$stage/$top_dir/bin/codegraph" ] && [ -x "$stage/$top_dir/bin/codegraph" ] ||
+    fail "Missing CodeGraph executable $top_dir/bin/codegraph in archive"
+  [ ! -e "$HOME/.local/bin/codegraph" ] && [ ! -L "$HOME/.local/bin/codegraph" ] ||
+    fail "Local codegraph path appeared during staging"
+  dest="$share_root/codegraph-v${version}-${top_dir}"
+  mv -T --no-clobber -- "$stage/$top_dir" "$dest" || fail "CodeGraph destination exists or cannot be published"
+  ln -s -- "$dest/bin/codegraph" "$HOME/.local/bin/codegraph" || fail "Cannot link codegraph to ~/.local/bin"
+  rm -rf -- "$stage" "$tmp"
+}
+
+ensure_codegraph_index() {
+  local repo="$1" harness_py="$2"
+  local status_json eval_out cg_state cg_detail
+  [ ! -L "$repo/.codegraph" ] || block "BLOCKED_CODEGRAPH: symlinked $repo/.codegraph is not allowed"
+  git -C "$repo" check-ignore -q .codegraph/ || block "BLOCKED_CODEGRAPH: .codegraph/ must be gitignored in $repo"
+  status_json="$(codegraph status "$repo" --json 2>/dev/null || true)"
+  eval_out="$(printf '%s' "$status_json" | python3 "$harness_py" --repo "$repo" --codegraph-check)" ||
+    block "BLOCKED_CODEGRAPH: cannot evaluate CodeGraph status"
+  {
+    IFS= read -r cg_state
+    IFS= read -r cg_detail
+  } <<< "$eval_out"
+  case "$cg_state" in
+    READY)
+      printf 'CodeGraph index: %s (reused without mutation)\n' "$cg_detail"
+      return 0
+      ;;
+    WRONG_ROOT|INVALID_TOOL|INCOMPATIBLE_VERSION)
+      block "BLOCKED_CODEGRAPH: $cg_detail"
+      ;;
+    INDEX_MISSING)
+      printf '\nCodeGraph index missing for %s.\n  Storage/side effects: creates gitignored .codegraph/ local SQLite cache (~40-60 MB); tracked source and working-tree edits are untouched.\n' "$repo"
+      confirm_action INDEX "Build CodeGraph index for $repo" ||
+        block "BLOCKED_CODEGRAPH: CodeGraph index initialization declined; run 'codegraph init -y $repo' or rerun bootstrap."
+      codegraph init -y "$repo" || fail "CodeGraph index initialization failed"
+      ;;
+    INDEX_STALE)
+      printf '\nCodeGraph index stale for %s (%s).\n  Updates gitignored .codegraph/ cache only; working-tree changes are preserved.\n' "$repo" "$cg_detail"
+      confirm_action INDEX "Sync CodeGraph index for $repo" ||
+        block "BLOCKED_CODEGRAPH: CodeGraph index sync declined; run 'codegraph sync $repo' or rerun bootstrap."
+      codegraph sync "$repo" || fail "CodeGraph index sync failed"
+      ;;
+    INDEX_INCOMPLETE|COVERAGE_EMPTY|UNSUPPORTED_COVERAGE)
+      printf '\nCodeGraph index requires rebuild for %s (%s).\n  Rebuilds gitignored .codegraph/ cache only; working-tree changes are preserved.\n' "$repo" "$cg_detail"
+      confirm_action INDEX "Rebuild CodeGraph index for $repo" ||
+        block "BLOCKED_CODEGRAPH: CodeGraph index rebuild declined; run 'codegraph index $repo' or rerun bootstrap."
+      codegraph index "$repo" || fail "CodeGraph index rebuild failed"
+      ;;
+    *)
+      block "BLOCKED_CODEGRAPH: unexpected CodeGraph state '$cg_state'"
+      ;;
+  esac
+  status_json="$(codegraph status "$repo" --json 2>/dev/null || true)"
+  eval_out="$(printf '%s' "$status_json" | python3 "$harness_py" --repo "$repo" --codegraph-check)" ||
+    block "BLOCKED_CODEGRAPH: cannot verify CodeGraph status after indexing"
+  {
+    IFS= read -r cg_state
+    IFS= read -r cg_detail
+  } <<< "$eval_out"
+  [ "$cg_state" = "READY" ] || block "BLOCKED_CODEGRAPH: $cg_detail"
+  printf 'CodeGraph index: %s\n' "$cg_detail"
 }
 
 check_docker_apt_safety() {

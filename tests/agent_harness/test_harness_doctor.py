@@ -42,11 +42,41 @@ class HarnessDoctorTests(unittest.TestCase):
     def which(name):
         return None if name == "agy" else "/usr/bin/" + name
 
+    def _healthy_codegraph_stdout(self, argv, timeout=10, *, max_output=8192):
+        exe = Path(argv[0]).name
+        if exe == "codegraph":
+            if argv[1:] == ["--version"]:
+                return (0, "1.6.2\n")
+            if len(argv) >= 4 and argv[1] == "status" and argv[3] == "--json":
+                repo_path = str(self.repo.resolve())
+                return (0, json.dumps({
+                    "initialized": True,
+                    "version": "1.6.2",
+                    "projectPath": repo_path,
+                    "indexPath": str(self.repo.resolve() / ".codegraph"),
+                    "fileCount": 10,
+                    "nodeCount": 50,
+                    "edgeCount": 80,
+                    "languages": ["c", "go", "python", "tsx", "typescript", "kotlin"],
+                    "pendingChanges": {"added": 0, "modified": 0, "removed": 0},
+                    "worktreeMismatch": None,
+                    "index": {"state": "complete", "reindexRecommended": False},
+                }))
+            if len(argv) >= 2 and argv[1] == "query":
+                return (0, json.dumps([{"node": {"name": "main", "filePath": "scripts/harness_doctor.py"}}]))
+            if len(argv) >= 2 and argv[1] == "callers":
+                return (0, json.dumps({"symbol": "main", "callers": []}))
+            if len(argv) >= 2 and argv[1] == "files":
+                return (0, json.dumps([{"path": "scripts/harness_doctor.py"}]))
+        return (1, "")
+
     def report(self, profile="core", probe=None, auth=True, which=None,
-               check_auth=False):
+               check_auth=False, probe_stdout=None):
         with patch.object(doctor.shutil, "which", side_effect=which or self.which), \
              patch.object(doctor, "probe", side_effect=probe or (lambda *a, **k: True)) as called, \
+             patch.object(doctor, "probe_stdout", side_effect=probe_stdout or self._healthy_codegraph_stdout), \
              patch.object(doctor, "auth_configured", return_value=auth), \
+             patch.object(doctor, "detect_expected_codegraph_languages", return_value=set()), \
              patch.object(doctor.subprocess, "run") as run:
             run.return_value.returncode = 0
             run.return_value.stdout = b""
@@ -135,6 +165,8 @@ class HarnessDoctorTests(unittest.TestCase):
         sentinel.write_text("preserve", encoding="utf-8")
         with patch.object(doctor.shutil, "which", side_effect=self.which), \
              patch.object(doctor, "probe", return_value=True), \
+             patch.object(doctor, "probe_stdout", side_effect=self._healthy_codegraph_stdout), \
+             patch.object(doctor, "detect_expected_codegraph_languages", return_value=set()), \
              patch.object(doctor, "auth_configured", return_value=True), \
              patch.object(doctor.subprocess, "run") as run:
             run.return_value.returncode = 0
@@ -183,14 +215,15 @@ class HarnessDoctorTests(unittest.TestCase):
         for name in ("package.json", "package-lock.json", "node_modules/.package-lock.json"):
             (web / name).write_text("{}\n", encoding="utf-8")
 
-        def mock_stdout(argv, timeout=10):
+        def mock_stdout(argv, timeout=10, *, max_output=8192):
             if Path(argv[0]).name == "go" and argv[1:] == ["version"]:
                 return (0, "go version go1.27.1 linux/amd64")
-            return (1, "")
+            return self._healthy_codegraph_stdout(argv, timeout=timeout, max_output=max_output)
 
         with patch.object(doctor.shutil, "which", side_effect=self.which), \
              patch.object(doctor, "probe", return_value=True), \
              patch.object(doctor, "probe_stdout", side_effect=mock_stdout), \
+             patch.object(doctor, "detect_expected_codegraph_languages", return_value=set()), \
              patch.object(doctor, "auth_configured", return_value=True), \
              patch.object(doctor.subprocess, "run") as run:
             run.return_value.returncode = 0
@@ -208,6 +241,7 @@ class HarnessDoctorTests(unittest.TestCase):
         with patch.object(doctor.shutil, "which", side_effect=self.which), \
              patch.object(doctor, "probe", side_effect=mock_probe), \
              patch.object(doctor, "probe_stdout", side_effect=mock_stdout), \
+             patch.object(doctor, "detect_expected_codegraph_languages", return_value=set()), \
              patch.object(doctor, "auth_configured", return_value=True), \
              patch.object(doctor.subprocess, "run") as run:
             run.return_value.returncode = 0
@@ -404,16 +438,17 @@ class HarnessDoctorTests(unittest.TestCase):
         self.assertEqual(by_name["node_cli"]["status"], "FAIL")
         self.assertIn("off-PATH", by_name["node_cli"]["detail"])
 
-        def old_node_stdout(argv, timeout=10):
+        def old_node_stdout(argv, timeout=10, *, max_output=8192):
             if Path(argv[0]).name == "node" and argv[1:] == ["--version"]:
                 return (0, "v18.19.1\n")
             if Path(argv[0]).name == "go" and argv[1:] == ["version"]:
                 return (0, "go version go1.27.3 linux/amd64\n")
-            return (1, "")
+            return self._healthy_codegraph_stdout(argv, timeout=timeout, max_output=max_output)
 
         with patch.object(doctor.shutil, "which", side_effect=self.which), \
              patch.object(doctor, "probe", return_value=True), \
              patch.object(doctor, "probe_stdout", side_effect=old_node_stdout), \
+             patch.object(doctor, "detect_expected_codegraph_languages", return_value=set()), \
              patch.object(doctor, "auth_configured", return_value=True), \
              patch.object(doctor.subprocess, "run") as run:
             run.return_value.returncode = 0
@@ -421,22 +456,168 @@ class HarnessDoctorTests(unittest.TestCase):
             old_report = doctor.collect(repo=self.repo, profile="backend")
         self.assertIn("node_cli", old_report["failed_required_checks"])
 
-        def modern_node_stdout(argv, timeout=10):
+        def modern_node_stdout(argv, timeout=10, *, max_output=8192):
             if Path(argv[0]).name == "node" and argv[1:] == ["--version"]:
                 return (0, "v24.22.3\n")
             if Path(argv[0]).name == "go" and argv[1:] == ["version"]:
                 return (0, "go version go1.27.3 linux/amd64\n")
-            return (1, "")
+            return self._healthy_codegraph_stdout(argv, timeout=timeout, max_output=max_output)
 
         with patch.object(doctor.shutil, "which", side_effect=self.which), \
              patch.object(doctor, "probe", return_value=True), \
              patch.object(doctor, "probe_stdout", side_effect=modern_node_stdout), \
+             patch.object(doctor, "detect_expected_codegraph_languages", return_value=set()), \
              patch.object(doctor, "auth_configured", return_value=True), \
              patch.object(doctor.subprocess, "run") as run:
             run.return_value.returncode = 0
             run.return_value.stdout = b""
             ok_report = doctor.collect(repo=self.repo, profile="backend")
         self.assertNotIn("node_cli", ok_report["failed_required_checks"])
+
+    def test_codegraph_required_in_every_profile_never_skipped(self):
+        for profile in ("core", "firmware", "backend", "all"):
+            with self.subTest(profile=profile):
+                report, _ = self.report(profile=profile)
+                by_name = {c["check"]: c for c in report["checks"]}
+                for name in ("codegraph_cli", "codegraph_index", "codegraph_coverage", "codegraph_query"):
+                    self.assertTrue(by_name[name]["required"])
+                    self.assertEqual(by_name[name]["status"], "PASS")
+                cap = next(c for c in report["capabilities"] if c["role"] == "codegraph")
+                self.assertEqual(cap["status"], "AVAILABLE")
+
+    def test_codegraph_missing_or_off_path_blocks_ready_and_onboarding(self):
+        missing_report, _ = self.report(
+            which=lambda name: None if name == "codegraph" else self.which(name)
+        )
+        self.assertFalse(missing_report["ready"])
+        for name in ("codegraph_cli", "codegraph_index", "codegraph_coverage", "codegraph_query"):
+            self.assertIn(name, missing_report["failed_required_checks"])
+        smoke = {
+            "executed": True,
+            "passed": True,
+            "checks": [
+                {"smoke": "g0_agent_context", "status": "PASS", "exit_code": 0},
+                {"smoke": "verify_structure", "status": "PASS", "exit_code": 0},
+                {"smoke": "quality_gates_head", "status": "PASS", "exit_code": 0, "quality_status": "TASK_QUALITY_PASS"},
+            ],
+        }
+        classified = doctor.classify_readiness(dict(missing_report), smoke)
+        self.assertFalse(classified["environment_ready"])
+        self.assertFalse(classified["onboarding_ready"])
+
+        fake_home = Path(self.tmp.name) / "cg_home"
+        lbin = fake_home / ".local" / "bin"
+        lbin.mkdir(parents=True)
+        cg_file = lbin / "codegraph"
+        cg_file.write_text("#!/bin/sh\n", encoding="utf-8")
+        cg_file.chmod(0o755)
+        with patch.object(doctor.Path, "home", return_value=fake_home):
+            off_path, _ = self.report(
+                which=lambda name: None if name == "codegraph" else self.which(name)
+            )
+        by_name = {c["check"]: c for c in off_path["checks"]}
+        self.assertEqual(by_name["codegraph_cli"]["status"], "FAIL")
+        self.assertIn("off-PATH", by_name["codegraph_cli"]["detail"])
+
+    def test_codegraph_unrelated_or_old_version_blocks(self):
+        def old_ver(argv, timeout=10, *, max_output=8192):
+            if Path(argv[0]).name == "codegraph" and argv[1:] == ["--version"]:
+                return (0, "1.5.0\n")
+            return self._healthy_codegraph_stdout(argv, timeout=timeout, max_output=max_output)
+
+        old_report, _ = self.report(probe_stdout=old_ver)
+        self.assertIn("codegraph_cli", old_report["failed_required_checks"])
+
+        def unrelated_tool(argv, timeout=10, *, max_output=8192):
+            if Path(argv[0]).name == "codegraph" and argv[1:] == ["--version"]:
+                return (0, "1.6.2\n")
+            if Path(argv[0]).name == "codegraph" and argv[1] == "status":
+                return (0, "unrelated codegraph output\n")
+            return (1, "")
+
+        bad_tool, _ = self.report(probe_stdout=unrelated_tool)
+        self.assertIn("codegraph_cli", bad_tool["failed_required_checks"])
+        self.assertIn("codegraph_index", bad_tool["failed_required_checks"])
+
+    def test_codegraph_missing_stale_wrong_root_coverage_and_query_failures(self):
+        repo_path = str(self.repo.resolve())
+        cases = [
+            ("missing", {"initialized": False, "version": "1.6.2", "projectPath": repo_path, "indexPath": repo_path + "/.codegraph"}, "codegraph_index", "missing"),
+            ("stale", {
+                "initialized": True, "version": "1.6.2", "projectPath": repo_path, "indexPath": repo_path + "/.codegraph",
+                "fileCount": 10, "nodeCount": 50, "languages": ["c", "go", "python"],
+                "pendingChanges": {"added": 0, "modified": 2, "removed": 0}, "worktreeMismatch": None,
+                "index": {"state": "complete", "reindexRecommended": False},
+            }, "codegraph_index", "stale"),
+            ("wrong_root", {
+                "initialized": True, "version": "1.6.2", "projectPath": "/other/repo", "indexPath": "/other/repo/.codegraph",
+                "fileCount": 10, "nodeCount": 50, "languages": ["c", "go", "python"],
+                "pendingChanges": {"added": 0, "modified": 0, "removed": 0}, "worktreeMismatch": None,
+                "index": {"state": "complete", "reindexRecommended": False},
+            }, "codegraph_index", "mismatch"),
+        ]
+        for label, status_payload, expected_check, expected_text in cases:
+            with self.subTest(case=label):
+                def custom_stdout(argv, timeout=10, *, max_output=8192, payload=status_payload):
+                    if Path(argv[0]).name == "codegraph" and argv[1] == "status":
+                        return (0, json.dumps(payload))
+                    return self._healthy_codegraph_stdout(argv, timeout=timeout, max_output=max_output)
+
+                rep, _ = self.report(probe_stdout=custom_stdout)
+                self.assertFalse(rep["ready"])
+                self.assertIn(expected_check, rep["failed_required_checks"])
+                chk = next(c for c in rep["checks"] if c["check"] == expected_check)
+                self.assertIn(expected_text, chk["detail"].lower())
+
+        # Unsupported/missing language coverage: index passes, coverage and query fail.
+        with patch.object(doctor.shutil, "which", side_effect=self.which), \
+             patch.object(doctor, "probe", return_value=True), \
+             patch.object(doctor, "probe_stdout", side_effect=lambda argv, timeout=10, *, max_output=8192: (
+                 (0, json.dumps({
+                     "initialized": True, "version": "1.6.2", "projectPath": repo_path,
+                     "indexPath": repo_path + "/.codegraph", "fileCount": 10, "nodeCount": 50,
+                     "languages": ["python"], "pendingChanges": {"added": 0, "modified": 0, "removed": 0},
+                     "worktreeMismatch": None, "index": {"state": "complete", "reindexRecommended": False},
+                 })) if Path(argv[0]).name == "codegraph" and argv[1] == "status"
+                 else self._healthy_codegraph_stdout(argv, timeout=timeout, max_output=max_output)
+             )), \
+             patch.object(doctor, "detect_expected_codegraph_languages", return_value={"c", "go", "python"}), \
+             patch.object(doctor, "auth_configured", return_value=True), \
+             patch.object(doctor.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = b""
+            cov_fail = doctor.collect(repo=self.repo, profile="core")
+        cov_checks = {c["check"]: c for c in cov_fail["checks"]}
+        self.assertEqual(cov_checks["codegraph_index"]["status"], "PASS")
+        self.assertEqual(cov_checks["codegraph_coverage"]["status"], "FAIL")
+        self.assertIn("c, go", cov_checks["codegraph_coverage"]["detail"])
+        self.assertEqual(cov_checks["codegraph_query"]["status"], "FAIL")
+
+        # Query failure blocks ready & onboarding.
+        def broken_query(argv, timeout=10, *, max_output=8192):
+            if Path(argv[0]).name == "codegraph" and argv[1] == "query":
+                return (1, "")
+            return self._healthy_codegraph_stdout(argv, timeout=timeout, max_output=max_output)
+
+        q_fail, _ = self.report(probe_stdout=broken_query)
+        self.assertFalse(q_fail["ready"])
+        self.assertIn("codegraph_query", q_fail["failed_required_checks"])
+        self.assertEqual(next(c for c in q_fail["checks"] if c["check"] == "codegraph_coverage")["status"], "PASS")
+
+    def test_codegraph_doctor_never_creates_index_when_missing(self):
+        self.assertFalse((self.repo / ".codegraph").exists())
+        rep, _ = self.report(
+            probe_stdout=lambda argv, timeout=10, *, max_output=8192: (
+                (0, json.dumps({
+                    "initialized": False, "version": "1.6.2",
+                    "projectPath": str(self.repo.resolve()),
+                    "indexPath": str(self.repo.resolve() / ".codegraph"),
+                })) if Path(argv[0]).name == "codegraph" and argv[1] == "status"
+                else self._healthy_codegraph_stdout(argv, timeout=timeout, max_output=max_output)
+            )
+        )
+        self.assertFalse(rep["ready"])
+        self.assertFalse((self.repo / ".codegraph").exists())
 
 
 if __name__ == "__main__":
