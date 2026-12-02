@@ -1,74 +1,68 @@
-# Harness MCP onboarding — Codex + AGY (Issue #95)
+# Harness MCP Onboarding — Codex + AGY (Issue #95)
 
-> **Status:** proposed implementation, pending WSL2 real-client testing and Human Security Review.  
-> **Dependencies:** MCP Python SDK v2.3.0, Python 3.11+, GitHub CLI for preflight only.  
-> **Security boundary:** the MCP tool surface is read-only P1 Host inspection; it **does not** run Native Fast Lane coding tasks or activate Draft PR #84's signed execution.
+> **Status:** PROPOSED_OPTIONAL_BRIDGE (pending real WSL2 multi-client verification & Human Security Review).
+> **Security Boundary:** Optional read-only P1 Host inspection (`harness_preflight`, `harness_status`, `harness_verify_candidate`); does **not** run Native Fast Lane coding tasks or authorize autonomous/signed execution.
 
-## One command on a new WSL2/Linux checkout
+## TRIGGER
+- Explicit operator opt-in (`bash scripts/setup_harness.sh --install-mcp` or choosing MCP inside `--bootstrap`) to expose the 3 read-only P1 tools to installed Codex/AGY CLIs.
 
+## INPUT
+- Interactive operator confirmation (`INSTALL MCP`) or dry-run `--plan` (`python3 scripts/harness_mcp_setup.py --plan`).
+- Existing Codex / AGY local MCP configuration files.
+
+## REQUIRED_CONTEXT
+- **Tier 1 (Hot):** [`AGENTS.md`](../../../AGENTS.md).
+- **Tier 2 (Task):** This SOP + [`harness-onboarding.md`](harness-onboarding.md).
+- **Tier 4 (Human-facing):** [`HARNESS_USER_GUIDE.md`](../HARNESS_USER_GUIDE.md).
+
+## PRECONDITIONS
+1. Python 3.11+ (`python3 -m venv` available) and optional `gh auth` (required only for `harness_preflight`).
+2. Existing Codex (`codex mcp add`) and/or AGY (`~/.gemini/config/mcp_config.json`) installation; absent CLIs are recorded as `SKIP`.
+3. Never run `--install-mcp` noninteractively (`--json` and noninteractive runs stay read-only) or as `root`.
+
+## EXECUTE
+
+### 1. Plan & Explicit Install
 ```bash
 cd ~/projects/iot/LoRa-P2P-Hybrid-TDMA-MVP
-bash scripts/setup_harness.sh
+python3 scripts/harness_mcp_setup.py --plan    # dry-run without mutations
+bash scripts/setup_harness.sh --install-mcp    # interactive confirmation: INSTALL MCP
 ```
+1. Creates/reuses isolated user venv at `~/.local/share/lora-harness/mcp-venv` (never inside Git working tree).
+2. Installs pinned `mcp==2.3.0` with `pip --no-input` (requires network on first install; no `sudo`).
+3. Launches temporary **stdio** MCP server to verify protocol negotiation, exact 3 tools in `tools/list`, and fail-closed `BLOCKED` on invalid Issue `#0` (offline, zero GitHub requests).
+4. Registers `lora_harness`:
+   - **Codex:** `codex mcp add lora_harness -- <venv-python> <server.py>` then re-reads config.
+   - **AGY:** Updates only `mcpServers.lora_harness` in `~/.gemini/config/mcp_config.json` (creates `0600` backup and writes atomically `0600`).
 
-In an interactive terminal, if Codex or AGY is installed and MCP is absent, the setup shows an explicit plan and asks you to enter `INSTALL MCP` before making **any** user configuration change. Decline to continue with plain Doctor checks. Noninteractive execution and `--json` remain read-only. A developer can explicitly request installation later:
-
-```bash
-bash scripts/setup_harness.sh --install-mcp
-```
-
-For a **dry-run plan without changing anything**:
-
-```bash
-python3 scripts/harness_mcp_setup.py --plan
-```
-
-## What is installed and how it is registered
-
-1. Create/reuse isolated user venv at `~/.local/share/lora-harness/mcp-venv` (never write a venv to Git working tree).
-2. Install **pinned** SDK `mcp==2.3.0` using `pip --no-input`. Requires network on the first install; does not require sudo. Review dependency/provenance risks before confirmation.
-3. Launch a temporary **stdio** MCP server with the venv Python and verify protocol negotiation, exactly three tools in `tools/list` and an invalid Issue #0 returning `BLOCKED`. The negative call is offline and must not trigger any GitHub request.
-4. Register `lora_harness` in **Codex** via the supported `codex mcp add lora_harness -- <venv-python> <server.py>` command, then re-read the config. Existing unrelated MCP servers remain unchanged.
-5. Register `lora_harness` in **AGY** `~/.gemini/config/mcp_config.json`, modifying only `mcpServers.lora_harness`. Original entries are preserved, a 0600 backup is created for existing config, and new config is written atomically (0600).
-6. If Codex or AGY is absent, skip that client with an explicit `SKIP`. Conflicting `lora_harness` entries, malformed AGY JSON and symlinked configs are **BLOCKED**, never overwritten automatically.
-
-**The installer will not:** install Codex/AGY, request account passwords/tokens, change shell profiles, use root, add Docker permissions, initialize signer, start firmware/Go services or push/merge a PR.
-
-## MCP tools and limits
-
-| MCP tool | Allowed operation | Not implied |
+### 2. MCP Tool Surface & Limits
+| MCP Tool | Allowed Operation | Not Implied |
 |---|---|---|
-| `harness_preflight(issue_number)` | P1 `prepare` dry-run for a scoped OPEN Issue; needs local `gh auth` | No worktree, no code, no approval |
-| `harness_status(run_id)` | Read existing Host SQLite journal (may touch SQLite WAL metadata outside repo) | No agent execution |
+| `harness_preflight(issue_number)` | P1 `prepare` dry-run for scoped OPEN Issue (needs local `gh auth`) | No worktree, no code, no approval |
+| `harness_status(run_id)` | Read existing Host SQLite journal (may touch WAL metadata outside repo) | No agent execution |
 | `harness_verify_candidate(run_id)` | Read scope/hash check with trusted `host_gate.py` | No build/audit/security sign-off |
 
-MCP does **not** automatically create an Agent. With Codex or AGY you can still type **`Chạy Issue #N`**; this invokes the existing Native Fast Lane Coordinator under `AGENTS.md` and SOP, **not** the read-only MCP tools. MCP lets both clients call the same P1 read tools. Full execution through MCP remains unmerged and not authorized in this onboarding change.
+MCP does **not** create an Agent; `Chạy Issue #N` still runs via the Native Fast Lane Coordinator under `AGENTS.md` and [`harness-fast-lane.md`](harness-fast-lane.md).
 
-## After installation: client connection verification
-
-Exit existing CLI sessions and **restart** both Codex and AGY so they reload MCP configs. In Codex run `codex mcp list` and open `/mcp` in the TUI. In AGY use `/mcp` and inspect `lora_harness`. The setup smoke proves that the server works from an isolated MCP SDK **client**, but it cannot prove live connection inside both interactive clients; record these as `NOT_VERIFIED` until checked separately.
-
-Re-run the safe local smoke after install:
-
+### 3. Client Verification
+Restart existing Codex/AGY sessions to reload MCP configs, check `codex mcp list` / `/mcp` in Codex TUI and `/mcp` in AGY, and run offline stdio smoke:
 ```bash
 ~/.local/share/lora-harness/mcp-venv/bin/python scripts/agent_harness/mcp_smoke.py scripts/agent_harness/mcp_server.py
 ```
+Expected: `MCP_STDIO_SMOKE_PASS` (zero Issue mutations, Docker, edits, or RF tests).
 
-Expected: `MCP_STDIO_SMOKE_PASS`. No issue mutation, Docker, code editing or RF test occurs.
+## MUST_NOT
+- Never overwrite conflicting `lora_harness` entries, malformed AGY JSON, or symlinked config files (`BLOCKED`).
+- Never install Codex/AGY, request passwords/tokens, edit shell profiles, use `root` / `sudo pip`, add Docker permissions, initialize signers, start services, or push/merge PRs.
+- Never treat separate CLI conversations or setup smoke as filesystem/credential/provider isolation or CI/Build/HIL/RF PASS.
 
-## Troubleshooting and security
+## STOP_CONDITIONS
+- Conflicting `lora_harness` config, malformed AGY JSON, symlinked config, or failed stdio smoke => **`BLOCKED`** (existing unrelated MCP configs preserved; client config untouched if smoke fails).
 
-- `python3 -m venv` fails: install `python3-venv` through approved package management; never use `sudo pip`.
-- Missing `codex` or `agy`: install from that provider's official instructions and rerun.
-- Config conflict: inspect existing entry and resolve manually; do not reset/delete unrelated MCPs.
-- `gh auth` missing: only `harness_preflight` needs authenticated GitHub; the offline smoke still runs.
-- Installer abort after successful SDK install: venv remains reusable; client config remains unchanged until smoke succeeds.
-- Python SDK/transitive dependencies: **pin and review** upgrades separately; exact top-level SDK pin is not an entire transitive lockfile.
-- MCP server runs as the current OS user. Separate CLI conversations are **not** filesystem, credential or provider isolation.
-- No claims of CI, Firmware Build, HIL, RF or penetration-test PASS from setup/handshake.
+## OUTPUT_CONTRACT
+- Setup plan/result summary reporting `SKIP` for missing CLIs, backup paths, `MCP_STDIO_SMOKE_PASS`, and `NOT_VERIFIED` for live interactive `/mcp` client connections until checked separately.
 
-## Developer verification before merging
-
+## VERIFICATION
 ```bash
 bash -n scripts/setup_harness.sh
 python3 -m unittest discover -s tests/agent_harness -p test_mcp_host.py -v
@@ -77,5 +71,7 @@ python3 -m unittest discover -s tests/agent_harness -v
 python3 scripts/harness_mcp_setup.py --plan
 git diff --check
 ```
+*(Real WSL2 acceptance additionally requires live Codex/AGY `/mcp` evidence, config backup check, and independent security review; `OWNER_WAIVED` GitHub Actions != `CI_PASS`.)*
 
-**Acceptance needs additional real WSL2 testing** with installed Codex/AGY, a genuine stdio client smoke, config backup verification, independent security review, and evidence of CLI `/mcp` connection. GitHub Actions `OWNER_WAIVED` does not mean `CI_PASS`.
+## HANDOFF
+- Restart Codex/AGY, verify `/mcp` shows `lora_harness`, and proceed with Native Fast Lane commands (`Tạo Issue, yêu cầu: ...`, `Chạy Issue #N`, `Nghiệm thu PR #N`).

@@ -45,6 +45,37 @@ EXPECTED_TEMPLATES = (
 )
 
 
+def _recover_codegraph_index_stale(
+    repo: Path,
+    *,
+    expected_langs: set[str] | None = None,
+    runner=subprocess.run,
+) -> dict[str, object]:
+    """Reference offline CodeGraph readiness + bounded INDEX_STALE sync helper."""
+    initial_cmd = ["codegraph", "status", str(repo), "--json"]
+    initial_res = runner(initial_cmd, check=True, capture_output=True, text=True, timeout=15)
+    initial_status = harness_bootstrap.evaluate_codegraph_status(
+        initial_res.stdout, repo, expected_langs=expected_langs
+    )
+    if initial_status["state"] == "READY":
+        return {"status": "READY", "sync_calls": 0, "codegraph": initial_status}
+    if initial_status["state"] != "INDEX_STALE":
+        return {"status": "BLOCKED_CODEGRAPH", "sync_calls": 0, "codegraph": initial_status}
+
+    sync_cmd = ["codegraph", "sync", str(repo)]
+    sync_res = runner(sync_cmd, check=False, capture_output=True, text=True, timeout=30)
+    if sync_res.returncode != 0:
+        return {"status": "BLOCKED_CODEGRAPH", "sync_calls": 1, "codegraph": initial_status}
+
+    recheck_res = runner(initial_cmd, check=True, capture_output=True, text=True, timeout=15)
+    final_status = harness_bootstrap.evaluate_codegraph_status(
+        recheck_res.stdout, repo, expected_langs=expected_langs
+    )
+    if final_status["state"] == "READY":
+        return {"status": "READY", "sync_calls": 1, "codegraph": final_status}
+    return {"status": "BLOCKED_CODEGRAPH", "sync_calls": 1, "codegraph": final_status}
+
+
 def _create_issue_with_owner_gate(
     *,
     owner_scope_approved: bool,
@@ -308,6 +339,92 @@ class IssueCreationConformanceTests(unittest.TestCase):
             self.assertEqual(called_cmd[:3], ["gh", "issue", "create"])
             self.assertNotIn("ghp_", " ".join(called_cmd))
             self.assertNotIn("github_pat_", " ".join(called_cmd))
+
+    def test_codegraph_index_stale_self_recovery_policy_and_fail_closed(self):
+        policy_docs = (
+            "AGENTS.md",
+            ".agents/agents/harness-coordinator.md",
+            ".agents/agents/harness-issue-creator.md",
+            "docs/agent_harness/workflows/harness-issue-creation.md",
+            "docs/agent_harness/workflows/harness-fast-lane.md",
+            "docs/agent_harness/HARNESS_USER_GUIDE.md",
+        )
+        for rel in policy_docs:
+            content = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            with self.subTest(doc=rel):
+                for marker in ("INDEX_STALE", "codegraph sync", "READY", "BLOCKED_CODEGRAPH"):
+                    self.assertIn(marker, content)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            (repo / ".codegraph").mkdir()
+            stale_payload = {
+                "initialized": True,
+                "version": "1.6.2",
+                "projectPath": str(repo),
+                "indexPath": str(repo / ".codegraph"),
+                "worktreeMismatch": None,
+                "index": {"state": "complete", "reindexRecommended": False},
+                "pendingChanges": {"added": 1, "modified": 2, "removed": 0},
+                "fileCount": 446,
+                "nodeCount": 8888,
+                "edgeCount": 23474,
+                "languages": ["c", "go", "python"],
+            }
+            ready_payload = {
+                **stale_payload,
+                "pendingChanges": {"added": 0, "modified": 0, "removed": 0},
+            }
+
+            with mock.patch("subprocess.run") as mock_run:
+                mock_run.side_effect = [
+                    subprocess.CompletedProcess(["codegraph", "status"], 0, json.dumps(stale_payload), ""),
+                    subprocess.CompletedProcess(["codegraph", "sync"], 0, "synced\n", ""),
+                    subprocess.CompletedProcess(["codegraph", "status"], 0, json.dumps(ready_payload), ""),
+                ]
+                res = _recover_codegraph_index_stale(
+                    repo, expected_langs={"c", "go", "python"}, runner=mock_run
+                )
+                self.assertEqual(res["status"], "READY")
+                self.assertEqual(res["sync_calls"], 1)
+                self.assertEqual(
+                    [call.args[0][1] for call in mock_run.call_args_list],
+                    ["status", "sync", "status"],
+                )
+
+            for non_ready_after in (
+                stale_payload,
+                {**ready_payload, "index": {"state": "partial", "reindexRecommended": True}},
+                {**ready_payload, "worktreeMismatch": "main"},
+            ):
+                with mock.patch("subprocess.run") as mock_run:
+                    mock_run.side_effect = [
+                        subprocess.CompletedProcess(["codegraph", "status"], 0, json.dumps(stale_payload), ""),
+                        subprocess.CompletedProcess(["codegraph", "sync"], 0, "synced\n", ""),
+                        subprocess.CompletedProcess(["codegraph", "status"], 0, json.dumps(non_ready_after), ""),
+                    ]
+                    res = _recover_codegraph_index_stale(
+                        repo, expected_langs={"c", "go", "python"}, runner=mock_run
+                    )
+                    self.assertEqual(res["status"], "BLOCKED_CODEGRAPH")
+                    self.assertEqual(res["sync_calls"], 1)
+
+            for non_recoverable in (
+                {**ready_payload, "initialized": False},
+                {**ready_payload, "version": "1.6.1"},
+                {**ready_payload, "worktreeMismatch": "main"},
+                {**ready_payload, "index": {"state": "partial", "reindexRecommended": True}},
+            ):
+                with mock.patch("subprocess.run") as mock_run:
+                    mock_run.return_value = subprocess.CompletedProcess(
+                        ["codegraph", "status"], 0, json.dumps(non_recoverable), ""
+                    )
+                    res = _recover_codegraph_index_stale(
+                        repo, expected_langs={"c", "go", "python"}, runner=mock_run
+                    )
+                    self.assertEqual(res["status"], "BLOCKED_CODEGRAPH")
+                    self.assertEqual(res["sync_calls"], 0)
 
 
 if __name__ == "__main__":

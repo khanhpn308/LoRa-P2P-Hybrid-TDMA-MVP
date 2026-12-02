@@ -1,8 +1,8 @@
 # Harness V2 — Learning & Implementation Guide
 
-**Repository:** `khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP`  
-**Baseline:** `34fcdbfa9516b3c18864cb5d6b91a1150a9833e1` (sau PR #469).  
-**Purpose:** Bản đồ kiến thức cho người học, NotebookLM và Agent nghiên cứu read-only. Không phải instruction router, SOP hay policy mới; không nạp mặc định vào Worker. Nguồn chính thức: [AGENTS.md](../../AGENTS.md), [Harness Map](README.md). Khi khác biệt, kiểm tra source và commit hiện hành.
+**Repository:** `khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP`
+**Baseline:** `3d74f74634200593b8e03e308d4cf73d4b5b08cb` (chuẩn hóa tài liệu theo Issue `#480`, sau PR `#479`).
+**Tier & Purpose:** **Tier 4 — Cold Context.** Bản đồ kiến thức cho người học, NotebookLM và Agent nghiên cứu read-only; hướng dẫn vận hành hằng ngày xem [`HARNESS_USER_GUIDE.md`](HARNESS_USER_GUIDE.md). Không phải instruction router, SOP hay policy mới; không nạp mặc định vào Worker. Nguồn chính thức: [AGENTS.md](../../AGENTS.md), [Harness Map](README.md). Khi khác biệt, kiểm tra source và commit hiện hành.
 
 ## 1. System overview
 
@@ -59,16 +59,17 @@ Paths relative to repository root.
 | `.agents/agents/harness-issue-creator.md` | CodeGraph-first pre-implementation Issue Authoring role (`Tạo Issue, yêu cầu: ...`). |
 | `.agents/agents/worker.md`, `.agents/agents/auditor.md` | Maker and read-only Checker instructions. |
 | `.agents/skills/README.md` | Version-pinned skill policy; no automatic third-party activation. |
-| `docs/agent_harness/README.md` | Canonical documentation index and relocation ledger. |
+| `docs/agent_harness/README.md` | Canonical documentation map, 7-category & 4-tier context layering, relocation ledger. |
+| `docs/agent_harness/HARNESS_USER_GUIDE.md` | Human operator guide (install, CodeGraph, Codex/AGY, 3 routes, troubleshooting; Cold Context). |
 | `docs/agent_harness/governance/` | SPEC, MASTER_PLAN, Advanced Pack, provider decision, pattern assessment, ADR 0005. |
 | `docs/agent_harness/workflows/harness-issue-creation.md` | Pre-implementation Issue Creation SOP (`Tạo Issue, yêu cầu: ...`). |
-| `docs/agent_harness/workflows/` | Issue creation, Fast Lane, quality gates, PR review, onboarding, MCP; AI_TASK_START_PROTOCOL is DRAFT. |
+| `docs/agent_harness/workflows/` | Active 10-section SOPs: Issue creation, Fast Lane, quality gates, PR review, onboarding, MCP. |
 | `docs/agent_harness/standards/` | Canonical C v2 (112 rules) and Go v2 (156 rules); migration crosswalk. |
 | `docs/agent_harness/knowledge/firmware/` | Selective engineering playbook and skill-gap analysis. |
 | `docs/agent_harness/references/harness-engineering/` | Coursebook knowledge and REFERENCE_INDEX. |
-| `docs/agent_harness/verification/` | Acceptance, quality score, overhead, experiments and conformance. |
+| `docs/agent_harness/verification/` | Active contracts (`QUALITY_SCORE`, PR review acceptance) + historical reports (`FINAL_ACCEPTANCE`, `OVERHEAD`, `EXPERIMENT_LOG`, `CONTEXT_OPTIMIZATION_REPORT`). |
 | `docs/agent_harness/state/features/schema.json` | Durable feature-state schema. |
-| `docs/agent_harness/archive/` | Historical provenance; not hot Worker context. |
+| `docs/agent_harness/archive/` | Historical provenance (`AI_TASK_START_PROTOCOL.md` `1.0.0-DRAFT`, `phase-01/`, superseded SOPs); not hot Worker context. |
 | `docs/README.md`, `docs/adr/`, `contracts/` | Product documentation and interfaces, separate from Harness. |
 
 ## 4. Runtime map — theory to implementation
@@ -105,7 +106,7 @@ Tests: `tests/agent_harness/`. Global entrypoints: `scripts/setup_harness.sh`, `
 - **Evidence:** source SHA, candidate/diff fingerprints, frozen command identity, exit code, tool version, log hash. Mandatory missing/failed checks block acceptance. CI, audit, build, HIL and RF are distinct dimensions.
 - **State & recovery:** SQLite external Journal, CAS transitions, atomic admission, global WIP=1 in current control-plane policy. Bounded Maker–Checker loops stop on budget/no progress/blocked decision.
 - **Security:** scope guard, secret scan, read-only audit, no auto-merge. Logical ACL and same-host CLI sandbox do not establish independent OS/network isolation.
-- **CodeGraph:** optional for ordinary tasks, mandatory for structural refactors with verified graph freshness/coverage.
+- **CodeGraph:** optional for ordinary tasks, mandatory for Issue Authoring (`Tạo Issue, yêu cầu: ...`) and structural refactors (`INDEX_STALE` may self-recover via `codegraph sync` scoped to `.codegraph/` + revalidation; other failures remain `BLOCKED_CODEGRAPH`).
 - **Evaluation:** compare verified throughput and quality against coordination overhead, not number of agents. Graph/Fleet deferred; avoid expanding Harness unless product work is blocked.
 
 ## 6. Learning sequence — read selectively
