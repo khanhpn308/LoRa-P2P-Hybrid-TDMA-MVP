@@ -410,6 +410,23 @@ class IssueCreationConformanceTests(unittest.TestCase):
                     self.assertEqual(res["status"], "BLOCKED_CODEGRAPH")
                     self.assertEqual(res["sync_calls"], 1)
 
+            with self.subTest(case="sync_nonzero_fails_closed"):
+                with mock.patch("subprocess.run") as mock_run:
+                    mock_run.side_effect = [
+                        subprocess.CompletedProcess(["codegraph", "status"], 0, json.dumps(stale_payload), ""),
+                        subprocess.CompletedProcess(["codegraph", "sync"], 1, "", "sync failed\n"),
+                    ]
+                    res = _recover_codegraph_index_stale(
+                        repo, expected_langs={"c", "go", "python"}, runner=mock_run
+                    )
+                    self.assertEqual(res["status"], "BLOCKED_CODEGRAPH")
+                    self.assertEqual(res["sync_calls"], 1)
+                    self.assertEqual(mock_run.call_count, 2)
+                    self.assertEqual(
+                        [call.args[0][1] for call in mock_run.call_args_list],
+                        ["status", "sync"],
+                    )
+
             for non_recoverable in (
                 {**ready_payload, "initialized": False},
                 {**ready_payload, "version": "1.6.1"},
