@@ -17,6 +17,19 @@ _ARCH_ALIASES = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "a
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SHA512_RE = re.compile(r"^[0-9a-f]{128}$")
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:/+~=-]+$")
+_SEMVER_RE = re.compile(r"^\s*v?(\d+)\.(\d+)\.(\d+)\s*$")
+CODEGRAPH_MIN_VERSION = (1, 6, 2)
+CODEGRAPH_MAX_MAJOR = 2
+_CODEGRAPH_EXT_LANGS = {
+    ".c": "c",
+    ".h": "c",
+    ".go": "go",
+    ".ts": "ts_family",
+    ".tsx": "ts_family",
+    ".kt": "kotlin",
+    ".kts": "kotlin",
+    ".py": "python",
+}
 SERVICE_REPOS = {
     "postgres": "postgres",
     "mqtt-dev": "eclipse-mosquitto",
@@ -124,7 +137,7 @@ def load_install_manifest(repo: Path) -> dict:
 
 
 def resolve_artifact_spec(manifest: dict, tool: str, machine_arch: str) -> dict[str, str]:
-    if tool not in ("codex", "agy", "node"):
+    if tool not in ("codex", "agy", "node", "codegraph"):
         raise ValueError(f"Unsupported manifest tool: {tool}")
     arch = _ARCH_ALIASES.get(machine_arch)
     if not arch:
@@ -133,6 +146,10 @@ def resolve_artifact_spec(manifest: dict, tool: str, machine_arch: str) -> dict[
     if not isinstance(entry, dict):
         raise ValueError(f"Missing manifest section for {tool}")
     version = _require_safe_token(entry.get("version"), f"{tool}.version")
+    if tool == "codegraph":
+        min_ver = _require_safe_token(entry.get("min_version"), "codegraph.min_version")
+        if parse_codegraph_semver(min_ver) is None or not is_compatible_codegraph_version(version):
+            raise ValueError("Invalid CodeGraph version pin in manifest")
     artifacts = entry.get("artifacts")
     if not isinstance(artifacts, dict) or not isinstance(artifacts.get(arch), dict):
         raise ValueError(f"Missing {tool} artifact pin for {arch}")
@@ -148,11 +165,154 @@ def resolve_artifact_spec(manifest: dict, tool: str, machine_arch: str) -> dict[
         sha512 = _require_safe_token(art.get("sha512"), f"{tool}.{arch}.sha512")
         if not _SHA512_RE.fullmatch(sha512):
             raise ValueError(f"Invalid SHA-512 for {tool}")
-    target_key = "top_dir" if tool == "node" else "archive_member"
+    target_key = "top_dir" if tool in ("node", "codegraph") else "archive_member"
     target = _require_safe_token(art.get(target_key), f"{tool}.{arch}.{target_key}")
     if ".." in Path(target).parts or "/" in target:
         raise ValueError(f"Unsafe archive target for {tool}")
     return {"version": version, "url": url, "sha256": sha256, "sha512": sha512, "target": target}
+
+
+def parse_codegraph_semver(text: str) -> tuple[int, int, int] | None:
+    if not isinstance(text, str):
+        return None
+    match = _SEMVER_RE.fullmatch(text)
+    if not match:
+        return None
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def is_compatible_codegraph_version(text: str) -> bool:
+    ver = parse_codegraph_semver(text)
+    return ver is not None and CODEGRAPH_MIN_VERSION <= ver < (CODEGRAPH_MAX_MAJOR, 0, 0)
+
+
+def detect_expected_codegraph_languages(repo: Path) -> set[str]:
+    """Infer required CodeGraph languages from tracked Git index paths without bulk source reads."""
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(repo), "ls-files", "-z"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=10, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
+    if res.returncode != 0 or not res.stdout:
+        return set()
+    expected: set[str] = set()
+    for raw in res.stdout.split(b"\0"):
+        if not raw:
+            continue
+        ext = Path(raw.decode("utf-8", errors="ignore")).suffix.lower()
+        lang = _CODEGRAPH_EXT_LANGS.get(ext)
+        if lang:
+            expected.add(lang)
+    return expected
+
+
+def evaluate_codegraph_status(
+    status_json: str,
+    repo: Path,
+    expected_langs: set[str] | None = None,
+) -> dict[str, object]:
+    """Classify read-only `codegraph status --json` output without mutating the repo."""
+    repo_resolved = repo.resolve()
+    cg_dir = repo / ".codegraph"
+    if cg_dir.is_symlink():
+        return {"state": "WRONG_ROOT", "detail": "Symlinked .codegraph directory is not allowed"}
+    try:
+        data = json.loads(status_json)
+    except (ValueError, TypeError, RecursionError):
+        return {"state": "INVALID_TOOL", "detail": "CodeGraph status output is not valid JSON"}
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("initialized"), bool)
+        or not isinstance(data.get("version"), str)
+        or not isinstance(data.get("projectPath"), str)
+        or not isinstance(data.get("indexPath"), str)
+    ):
+        return {"state": "INVALID_TOOL", "detail": "CodeGraph status schema does not match @colbymchenry/codegraph"}
+    version = data["version"]
+    if not is_compatible_codegraph_version(version):
+        return {
+            "state": "INCOMPATIBLE_VERSION",
+            "version": version,
+            "detail": f"CodeGraph version {version} is incompatible (require >=1.6.2,<2.0.0)",
+        }
+    if not data["initialized"]:
+        return {"state": "INDEX_MISSING", "version": version, "detail": f"CodeGraph index missing for {repo_resolved}"}
+    if data.get("worktreeMismatch"):
+        return {
+            "state": "WRONG_ROOT",
+            "version": version,
+            "detail": f"CodeGraph worktree mismatch: {data.get('worktreeMismatch')}",
+        }
+    try:
+        project_resolved = Path(data["projectPath"]).resolve()
+        index_resolved = Path(data["indexPath"]).resolve()
+    except OSError:
+        return {"state": "WRONG_ROOT", "version": version, "detail": "Cannot resolve CodeGraph projectPath/indexPath"}
+    if project_resolved != repo_resolved or index_resolved != (repo_resolved / ".codegraph"):
+        return {
+            "state": "WRONG_ROOT",
+            "version": version,
+            "detail": f"CodeGraph index root mismatch (index points to {project_resolved}, expected {repo_resolved})",
+        }
+    idx = data.get("index")
+    if isinstance(idx, dict):
+        if idx.get("reindexRecommended") is True or idx.get("state") != "complete":
+            return {
+                "state": "INDEX_INCOMPLETE",
+                "version": version,
+                "detail": f"CodeGraph index incomplete (state={idx.get('state')!r}, reindexRecommended={idx.get('reindexRecommended')!r})",
+            }
+    pending = data.get("pendingChanges")
+    if isinstance(pending, dict):
+        added = int(pending.get("added", 0) or 0)
+        modified = int(pending.get("modified", 0) or 0)
+        removed = int(pending.get("removed", 0) or 0)
+        if added + modified + removed > 0:
+            return {
+                "state": "INDEX_STALE",
+                "version": version,
+                "pending": {"added": added, "modified": modified, "removed": removed},
+                "detail": f"CodeGraph index is stale (added={added}, modified={modified}, removed={removed})",
+            }
+    file_count = int(data.get("fileCount", 0) or 0)
+    node_count = int(data.get("nodeCount", 0) or 0)
+    edge_count = int(data.get("edgeCount", 0) or 0)
+    langs_raw = data.get("languages")
+    langs = {str(x) for x in langs_raw} if isinstance(langs_raw, list) else set()
+    if file_count <= 0 or node_count <= 0:
+        return {
+            "state": "COVERAGE_EMPTY",
+            "version": version,
+            "detail": f"CodeGraph index has insufficient graph coverage (files={file_count}, nodes={node_count})",
+        }
+    if expected_langs:
+        missing: list[str] = []
+        for req in sorted(expected_langs):
+            if req == "ts_family":
+                if not ("typescript" in langs or "tsx" in langs):
+                    missing.append("typescript/tsx")
+            elif req not in langs:
+                missing.append(req)
+        if missing:
+            return {
+                "state": "UNSUPPORTED_COVERAGE",
+                "version": version,
+                "missing_languages": missing,
+                "languages": sorted(langs),
+                "detail": "CodeGraph index missing required language coverage: " + ", ".join(missing),
+            }
+    return {
+        "state": "READY",
+        "version": version,
+        "file_count": file_count,
+        "node_count": node_count,
+        "edge_count": edge_count,
+        "languages": sorted(langs),
+        "detail": f"CodeGraph {version} index ready ({file_count} files, {node_count} nodes, {edge_count} edges; languages={','.join(sorted(langs))})",
+    }
 
 
 def resolve_docker_spec(manifest: dict, deb_arch: str) -> dict[str, object]:
@@ -413,11 +573,19 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--cache-plan", action="store_true")
     mode.add_argument("--hydrate-cache", choices=CACHES)
-    mode.add_argument("--manifest-tool", choices=("codex", "agy", "node"))
+    mode.add_argument("--manifest-tool", choices=("codex", "agy", "node", "codegraph"))
     mode.add_argument("--manifest-docker", action="store_true")
+    mode.add_argument("--codegraph-check", action="store_true")
     args = parser.parse_args()
     try:
         repo = args.repo.resolve(strict=True)
+        if args.codegraph_check:
+            raw_status = sys.stdin.read()
+            expected_langs = detect_expected_codegraph_languages(repo)
+            result = evaluate_codegraph_status(raw_status, repo, expected_langs)
+            print(result["state"])
+            print(result["detail"])
+            return 0
         if args.manifest_tool:
             if not args.arch:
                 raise ValueError("--arch is required with --manifest-tool")

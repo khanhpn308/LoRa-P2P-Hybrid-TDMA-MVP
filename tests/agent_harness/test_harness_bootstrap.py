@@ -318,8 +318,8 @@ class ManifestAndProvisioningTests(unittest.TestCase):
 
     def test_tracked_manifest_resolves_codex_agy_node_and_docker(self):
         repo = SCRIPT.parents[1]
-        manifest = self.bootstrap.load_install_manifest(repo)
-        for tool in ("codex", "agy", "node"):
+        manifest = json.loads((repo / "scripts/harness_bootstrap_manifest.json").read_text(encoding="utf-8"))
+        for tool in ("codex", "agy", "node", "codegraph"):
             for arch in ("x86_64", "aarch64"):
                 with self.subTest(tool=tool, arch=arch):
                     spec = self.bootstrap.resolve_artifact_spec(manifest, tool, arch)
@@ -327,6 +327,9 @@ class ManifestAndProvisioningTests(unittest.TestCase):
                     self.assertEqual(len(spec["sha256"]), 64)
                     if tool == "agy":
                         self.assertEqual(len(spec["sha512"]), 128)
+                    if tool == "codegraph":
+                        self.assertEqual(spec["version"], "1.6.2")
+                        self.assertTrue(spec["target"].startswith("codegraph-linux-"))
         for deb_arch in ("amd64", "arm64"):
             with self.subTest(deb_arch=deb_arch):
                 dspec = self.bootstrap.resolve_docker_spec(manifest, deb_arch)
@@ -378,6 +381,19 @@ class ManifestAndProvisioningTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "Unsupported Docker"):
             self.bootstrap.resolve_docker_spec(base, "riscv64")
+
+        bad_cg_ver = json.loads(tracked)
+        bad_cg_ver["codegraph"]["version"] = "1.5.0"
+        with self.assertRaisesRegex(ValueError, "Invalid CodeGraph version pin"):
+            self.bootstrap.resolve_artifact_spec(bad_cg_ver, "codegraph", "x86_64")
+
+        bad_cg_dir = json.loads(tracked)
+        bad_cg_dir["codegraph"]["artifacts"]["x86_64"]["top_dir"] = "../evil"
+        with self.assertRaisesRegex(ValueError, "Unsafe archive target"):
+            self.bootstrap.resolve_artifact_spec(bad_cg_dir, "codegraph", "x86_64")
+
+        with self.assertRaisesRegex(ValueError, "Unsupported architecture"):
+            self.bootstrap.resolve_artifact_spec(base, "codegraph", "riscv64")
 
     def test_detect_node_requirement_preserves_compatible_and_flags_bad(self):
         helpers = self._extract_helpers()
@@ -533,6 +549,158 @@ class ManifestAndProvisioningTests(unittest.TestCase):
             capture_output=True, text=True, timeout=5, check=False,
         )
         self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+
+    def test_detect_codegraph_requirement_preserves_compatible_and_rejects_bad(self):
+        helpers = self._extract_helpers()
+        valid_status = json.dumps({
+            "initialized": True,
+            "version": "1.6.2",
+            "projectPath": "/repo",
+            "indexPath": "/repo/.codegraph",
+        })
+        cases = [
+            ("missing", 'command() { return 1; }\n', 1),
+            ("compatible_1_6_2", f'command() {{ return 0; }}\ncodegraph() {{ if [ "$1" = "--version" ]; then echo "1.6.2"; else printf \'%s\\n\' \'{valid_status}\'; fi; }}\n', 0),
+            ("old_version", f'command() {{ return 0; }}\ncodegraph() {{ if [ "$1" = "--version" ]; then echo "1.5.0"; else printf \'%s\\n\' \'{valid_status}\'; fi; }}\n', 2),
+            ("unrelated_tool", 'command() { return 0; }\ncodegraph() { if [ "$1" = "--version" ]; then echo "1.6.2"; else echo "unrelated output"; fi; }\n', 2),
+        ]
+        for name, mocks, expected_rc in cases:
+            with self.subTest(name=name):
+                res = subprocess.run(
+                    ["bash", "-c", helpers + "\n" + mocks + "\nset +e\ndetect_codegraph_requirement /repo\nexit $?\n"],
+                    capture_output=True, text=True, timeout=5, check=False,
+                )
+                self.assertEqual(res.returncode, expected_rc, res.stderr)
+
+    def test_install_codegraph_runtime_verifies_checksum_and_links_bin(self):
+        helpers = self._extract_helpers()
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            home = tdir / "home"
+            home.mkdir()
+            tgz = tdir / "codegraph.tar.gz"
+            top_dir = "codegraph-linux-x64"
+            payload = b"#!/bin/sh\necho 1.6.2\n"
+            with tarfile.open(tgz, "w:gz") as tf:
+                info = tarfile.TarInfo(f"{top_dir}/bin/codegraph")
+                info.size = len(payload)
+                info.mode = 0o755
+                tf.addfile(info, io.BytesIO(payload))
+            sha256 = hashlib.sha256(tgz.read_bytes()).hexdigest()
+            mock_curl = f'curl() {{ out=""; while [ "$#" -gt 0 ]; do if [ "$1" = -o ]; then out="$2"; shift 2; else shift; fi; done; cp "{tgz}" "$out"; }}\n'
+
+            bad_res = subprocess.run(
+                ["bash", "-c", helpers + mock_curl + f'\nHOME="{home}"\ninstall_codegraph_runtime 1.6.2 https://example.invalid/cg.tar.gz "{"f" * 64}" "{top_dir}"'],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            self.assertNotEqual(bad_res.returncode, 0)
+            self.assertIn("SHA-256 checksum mismatch", bad_res.stderr)
+            self.assertFalse((home / ".local/bin/codegraph").exists())
+
+            ok_res = subprocess.run(
+                ["bash", "-c", helpers + mock_curl + f'\nHOME="{home}"\ninstall_codegraph_runtime 1.6.2 https://example.invalid/cg.tar.gz "{sha256}" "{top_dir}"'],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
+            link = home / ".local/bin/codegraph"
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(link.resolve(), (home / ".local/share/lora-harness" / f"codegraph-v1.6.2-{top_dir}" / "bin" / "codegraph").resolve())
+
+            dup_res = subprocess.run(
+                ["bash", "-c", helpers + mock_curl + f'\nHOME="{home}"\ninstall_codegraph_runtime 1.6.2 https://example.invalid/cg.tar.gz "{sha256}" "{top_dir}"'],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            self.assertNotEqual(dup_res.returncode, 0)
+            self.assertIn("appeared", dup_res.stderr)
+
+    def test_evaluate_codegraph_status_and_index_consent_idempotency(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            (repo / ".gitignore").write_text(".codegraph/\n", encoding="utf-8")
+            (repo / "app.c").write_text("int main(void) { return 0; }\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=t@example.invalid",
+                            "-c", "commit.gpgsign=false", "commit", "-qm", "init"], check=True)
+
+            expected = self.bootstrap.detect_expected_codegraph_languages(repo)
+            self.assertEqual(expected, {"c"})
+
+            ready_payload = {
+                "initialized": True,
+                "version": "1.6.2",
+                "projectPath": str(repo),
+                "indexPath": str(repo / ".codegraph"),
+                "fileCount": 1,
+                "nodeCount": 1,
+                "edgeCount": 0,
+                "languages": ["c"],
+                "pendingChanges": {"added": 0, "modified": 0, "removed": 0},
+                "worktreeMismatch": None,
+                "index": {"state": "complete", "reindexRecommended": False},
+            }
+            self.assertEqual(self.bootstrap.evaluate_codegraph_status(json.dumps(ready_payload), repo, expected)["state"], "READY")
+
+            missing_payload = {"initialized": False, "version": "1.6.2", "projectPath": str(repo), "indexPath": str(repo / ".codegraph")}
+            self.assertEqual(self.bootstrap.evaluate_codegraph_status(json.dumps(missing_payload), repo, expected)["state"], "INDEX_MISSING")
+
+            stale_payload = {**ready_payload, "pendingChanges": {"added": 0, "modified": 1, "removed": 0}}
+            self.assertEqual(self.bootstrap.evaluate_codegraph_status(json.dumps(stale_payload), repo, expected)["state"], "INDEX_STALE")
+
+            wrong_root_payload = {**ready_payload, "projectPath": "/other/checkout"}
+            self.assertEqual(self.bootstrap.evaluate_codegraph_status(json.dumps(wrong_root_payload), repo, expected)["state"], "WRONG_ROOT")
+
+            cov_payload = {**ready_payload, "languages": ["python"]}
+            self.assertEqual(self.bootstrap.evaluate_codegraph_status(json.dumps(cov_payload), repo, expected)["state"], "UNSUPPORTED_COVERAGE")
+
+            # Test ensure_codegraph_index shell flow: reuse, decline INDEX -> BLOCKED_CODEGRAPH, approve stale sync preserves dirty files.
+            helpers = self._extract_helpers()
+            harness_py = SCRIPT.parent / "harness_bootstrap.py"
+
+            reuse_mock = f'codegraph() {{ printf \'%s\\n\' \'{json.dumps(ready_payload)}\'; }}\n'
+            res_reuse = subprocess.run(
+                ["bash", "-c", helpers + reuse_mock + f'\nensure_codegraph_index "{repo}" "{harness_py}"'],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            self.assertEqual(res_reuse.returncode, 0, res_reuse.stderr)
+            self.assertIn("reused without mutation", res_reuse.stdout)
+
+            decline_mock = f'codegraph() {{ if [ "$1" = status ]; then printf \'%s\\n\' \'{json.dumps(missing_payload)}\'; else echo "UNEXPECTED_INIT"; return 99; fi; }}\n'
+            res_decline = subprocess.run(
+                ["bash", "-c", helpers + decline_mock + f'\nensure_codegraph_index "{repo}" "{harness_py}"'],
+                input="n\n", capture_output=True, text=True, timeout=5, check=False,
+            )
+            self.assertNotEqual(res_decline.returncode, 0)
+            self.assertIn("BLOCKED_CODEGRAPH", res_decline.stderr)
+            self.assertNotIn("UNEXPECTED_INIT", res_decline.stdout)
+
+            # Stale index with uncommitted Owner change -> sync preserves dirty change.
+            (repo / "app.c").write_text("int main(void) { return 42; }\n", encoding="utf-8")
+            state_flag = repo / ".codegraph"
+            state_flag.mkdir()
+            sync_mock = (
+                f'synced="{state_flag}/synced"\n'
+                f'codegraph() {{\n'
+                f'  if [ "$1" = sync ]; then touch "$synced"; return 0; fi\n'
+                f'  if [ "$1" = status ] && [ -f "$synced" ]; then printf \'%s\\n\' \'{json.dumps(ready_payload)}\'; return 0; fi\n'
+                f'  printf \'%s\\n\' \'{json.dumps(stale_payload)}\'\n'
+                f'}}\n'
+            )
+            res_sync = subprocess.run(
+                ["bash", "-c", helpers + sync_mock + f'\nensure_codegraph_index "{repo}" "{harness_py}"'],
+                input="INDEX\n", capture_output=True, text=True, timeout=5, check=False,
+            )
+            self.assertEqual(res_sync.returncode, 0, res_sync.stderr)
+            self.assertTrue((state_flag / "synced").exists())
+            self.assertEqual((repo / "app.c").read_text(encoding="utf-8"), "int main(void) { return 42; }\n")
+
+    def test_bootstrap_plan_requires_codegraph_for_all_profiles(self):
+        script_text = SCRIPT.read_text(encoding="utf-8")
+        plan_section = script_text.split('printf \'\\nBootstrap plan', 1)[1].split('confirm_action INSTALL "Approve this plan"', 1)[0]
+        self.assertIn("CodeGraph", plan_section)
+        self.assertIn("SHA-256", plan_section)
+        self.assertIn("Storage/Network", plan_section)
+        self.assertIn("INDEX", plan_section)
 
 
 if __name__ == "__main__":

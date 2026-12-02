@@ -52,6 +52,25 @@
       }
     }
   },
+  "codegraph": {
+    "version": "1.6.2",
+    "min_version": "1.6.2",
+    "package": "@colbymchenry/codegraph",
+    "source": "https://github.com/colbymchenry/codegraph/releases/tag/v1.6.2",
+    "checksums_url": "https://github.com/colbymchenry/codegraph/releases/download/v1.6.2/SHA256SUMS",
+    "artifacts": {
+      "x86_64": {
+        "url": "https://github.com/colbymchenry/codegraph/releases/download/v1.6.2/codegraph-linux-x64.tar.gz",
+        "sha256": "ef0af416092128fb1ccc723786000b7edf4a6971fe604acd08bf966e4f37b828",
+        "top_dir": "codegraph-linux-x64"
+      },
+      "aarch64": {
+        "url": "https://github.com/colbymchenry/codegraph/releases/download/v1.6.2/codegraph-linux-arm64.tar.gz",
+        "sha256": "c8c6be292be21d00dea26bad8b28d434731cf612fb8cc475dc10f5b3038b5b64",
+        "top_dir": "codegraph-linux-arm64"
+      }
+    }
+  },
   "docker_ubuntu_24_04": {
     "source": "https://docs.docker.com/engine/install/ubuntu/",
     "repo_uri": "https://download.docker.com/linux/ubuntu",

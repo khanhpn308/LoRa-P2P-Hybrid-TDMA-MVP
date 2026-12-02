@@ -16,7 +16,14 @@ import sys
 
 # Preserve the read-only diagnostic contract when importing the local helper.
 sys.dont_write_bytecode = True
-from harness_bootstrap import required_services, service_image_pins
+from harness_bootstrap import (
+    detect_expected_codegraph_languages,
+    evaluate_codegraph_status,
+    is_compatible_codegraph_version,
+    parse_codegraph_semver,
+    required_services,
+    service_image_pins,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 MIN_PYTHON = (3, 10)
@@ -121,8 +128,13 @@ def build_role_capabilities(
     docker_ok: bool,
     esp_idf_ok: bool,
     mcp_sdk_ok: bool,
+    codegraph_ok: bool | None = None,
 ) -> list[dict]:
     """Publish explicit role capability, invocation, prerequisites and isolation boundaries (H2-TOL-01/OD-04)."""
+    if codegraph_ok is None:
+        cg_status = "NOT_CHECKED"
+    else:
+        cg_status = "AVAILABLE" if codegraph_ok else "UNAVAILABLE_BLOCKED"
     return [
         {
             "role": "coordinator",
@@ -178,7 +190,167 @@ def build_role_capabilities(
             "isolation_mode": "read_only_3_tools_no_write",
             "status": "AVAILABLE_OPTIONAL" if mcp_sdk_ok else "OPTIONAL_NOT_CONFIGURED",
         },
+        {
+            "role": "codegraph",
+            "owner": "Mandatory Graph-First Discovery (@colbymchenry/codegraph)",
+            "invocation": "codegraph CLI (status/query/callers/callees/impact) for Codex & AGY",
+            "prerequisites": ["codegraph >=1.6.2,<2.0.0 on PATH", "valid .codegraph/ index for repo root"],
+            "permissions": {"read": "indexed repo graph (.codegraph/codegraph.db)", "write": "NONE in doctor (bootstrap init/sync requires explicit INDEX consent)", "network": "none", "credentials": "none"},
+            "isolation_mode": "offline_local_sqlite_graph_not_whole_repo_llm_scan",
+            "status": cg_status,
+        },
     ]
+
+
+def _check_codegraph(repo: Path, add) -> bool:
+    """Verify mandatory offline CodeGraph CLI, index freshness/root, language coverage, and query capability."""
+    cg_bin = shutil.which("codegraph")
+    cg_off_path = None if cg_bin else _find_off_path_binary(Path.home() / ".local" / "bin" / "codegraph")
+    if not cg_bin:
+        if cg_off_path:
+            add("codegraph_cli", False, True, "",
+                f"CodeGraph CLI not on PATH (found off-PATH at {cg_off_path})",
+                "Add ~/.local/bin to PATH so Codex, AGY, and doctor can invoke codegraph.")
+        else:
+            add("codegraph_cli", False, True, "",
+                "CodeGraph CLI missing (BLOCKED_CODEGRAPH)",
+                "Run 'bash scripts/setup_harness.sh --bootstrap' to install pinned CodeGraph 1.6.2 (no sudo).")
+        for check_name, msg in (
+            ("codegraph_index", "CodeGraph CLI unavailable; cannot verify repository index (BLOCKED_CODEGRAPH)"),
+            ("codegraph_coverage", "CodeGraph CLI unavailable; cannot verify language coverage (BLOCKED_CODEGRAPH)"),
+            ("codegraph_query", "CodeGraph CLI unavailable; cannot verify graph query capability (BLOCKED_CODEGRAPH)"),
+        ):
+            add(check_name, False, True, "", msg, "Install CodeGraph 1.6.2 via --bootstrap, then build index.")
+        return False
+
+    rc_ver, ver_out = probe_stdout([cg_bin, "--version"], timeout=10)
+    cg_ver = parse_codegraph_semver(ver_out)
+    if rc_ver != 0 or cg_ver is None:
+        add("codegraph_cli", False, True, "",
+            f"Unrecognized or broken CodeGraph executable at {cg_bin} (BLOCKED_CODEGRAPH)",
+            "Ensure @colbymchenry/codegraph >= 1.6.2 is installed (do not use an unrelated package named codegraph).")
+        for check_name, msg in (
+            ("codegraph_index", "CodeGraph CLI unrecognized; cannot verify index (BLOCKED_CODEGRAPH)"),
+            ("codegraph_coverage", "CodeGraph CLI unrecognized; cannot verify language coverage (BLOCKED_CODEGRAPH)"),
+            ("codegraph_query", "CodeGraph CLI unrecognized; cannot verify graph query capability (BLOCKED_CODEGRAPH)"),
+        ):
+            add(check_name, False, True, "", msg, "Verify @colbymchenry/codegraph >= 1.6.2 on PATH.")
+        return False
+
+    if not is_compatible_codegraph_version(ver_out):
+        add("codegraph_cli", False, True, "",
+            f"Unsupported CodeGraph version {ver_out.strip()} at {cg_bin}; require >=1.6.2,<2.0.0 (BLOCKED_CODEGRAPH)",
+            "Upgrade/replace existing CodeGraph with pinned v1.6.2 without silent overwrite.")
+        for check_name, msg in (
+            ("codegraph_index", "CodeGraph CLI version unsupported; cannot verify index (BLOCKED_CODEGRAPH)"),
+            ("codegraph_coverage", "CodeGraph CLI version unsupported; cannot verify language coverage (BLOCKED_CODEGRAPH)"),
+            ("codegraph_query", "CodeGraph CLI version unsupported; cannot verify graph query capability (BLOCKED_CODEGRAPH)"),
+        ):
+            add(check_name, False, True, "", msg, "Resolve CodeGraph version to >=1.6.2,<2.0.0.")
+        return False
+
+    expected_langs = detect_expected_codegraph_languages(repo)
+    rc_st, status_out = probe_stdout([cg_bin, "status", str(repo), "--json"], timeout=15, max_output=65536)
+    eval_res = (
+        evaluate_codegraph_status(status_out, repo, expected_langs)
+        if rc_st == 0
+        else {"state": "INVALID_TOOL", "detail": "codegraph status --json failed"}
+    )
+    state = str(eval_res.get("state", "INVALID_TOOL"))
+    detail = str(eval_res.get("detail", ""))
+    if state in ("INVALID_TOOL", "INCOMPATIBLE_VERSION"):
+        add("codegraph_cli", False, True, "",
+            f"CodeGraph CLI incompatible ({detail}) (BLOCKED_CODEGRAPH)",
+            "Ensure @colbymchenry/codegraph >= 1.6.2 is installed on PATH.")
+        for check_name in ("codegraph_index", "codegraph_coverage", "codegraph_query"):
+            add(check_name, False, True, "",
+                f"Cannot run {check_name}: {detail} (BLOCKED_CODEGRAPH)",
+                "Verify @colbymchenry/codegraph installation.")
+        return False
+
+    add("codegraph_cli", True, True,
+        f"CodeGraph {ver_out.strip()} available ({cg_bin})", "", "")
+
+    index_ok = state in ("READY", "COVERAGE_EMPTY", "UNSUPPORTED_COVERAGE")
+    index_hints = {
+        "INDEX_MISSING": f"Run 'codegraph init -y {repo}' (or rerun bootstrap and approve INDEX).",
+        "WRONG_ROOT": f"Initialize a dedicated index for this worktree: codegraph init -y {repo}",
+        "INDEX_STALE": f"Run 'codegraph sync {repo}' to update .codegraph/ without discarding repo changes.",
+        "INDEX_INCOMPLETE": f"Run 'codegraph index {repo}' to rebuild .codegraph/ without discarding repo changes.",
+    }
+    add("codegraph_index", index_ok, True,
+        f"CodeGraph index valid for {repo}",
+        f"{detail} (BLOCKED_CODEGRAPH)",
+        index_hints.get(state, "Inspect .codegraph/ index state."))
+
+    if not index_ok:
+        add("codegraph_coverage", False, True, "",
+            f"Cannot verify language coverage until index is valid ({state}) (BLOCKED_CODEGRAPH)",
+            index_hints.get(state, ""))
+        add("codegraph_query", False, True, "",
+            f"Cannot verify graph query capability until index is valid ({state}) (BLOCKED_CODEGRAPH)",
+            index_hints.get(state, ""))
+        return False
+
+    coverage_ok = state == "READY"
+    add("codegraph_coverage", coverage_ok, True,
+        f"Language coverage verified ({', '.join(eval_res.get('languages', []))}); non-graph files (*.sh, *.md, *.sql) remain outside graph scope",
+        f"{detail} (BLOCKED_CODEGRAPH)",
+        f"Run 'codegraph index {repo}' and verify tracked code languages; shell/markdown/sql files are outside graph scope.")
+
+    if not coverage_ok:
+        add("codegraph_query", False, True, "",
+            f"Cannot verify graph query capability until coverage is valid ({state}) (BLOCKED_CODEGRAPH)",
+            f"Run 'codegraph index {repo}' to populate graph coverage.")
+        return False
+
+    rc_q, out_q = probe_stdout(
+        [cg_bin, "query", "--path", str(repo), "--limit", "1", "--json", "main"],
+        timeout=15, max_output=65536,
+    )
+    query_ok = False
+    query_detail = ""
+    if rc_q == 0:
+        try:
+            q_items = json.loads(out_q)
+        except (ValueError, TypeError, RecursionError):
+            q_items = None
+        if isinstance(q_items, list) and q_items and isinstance(q_items[0], dict):
+            node = q_items[0].get("node")
+            sym = node.get("name") if isinstance(node, dict) else None
+            file_path = node.get("filePath") if isinstance(node, dict) else None
+            if isinstance(sym, str) and sym:
+                callers_cmd = [cg_bin, "callers", "--path", str(repo)]
+                if isinstance(file_path, str) and file_path:
+                    callers_cmd.extend(["--file", file_path])
+                callers_cmd.extend(["--limit", "1", "--json", sym])
+                rc_c, out_c = probe_stdout(callers_cmd, timeout=15, max_output=65536)
+                if rc_c == 0:
+                    try:
+                        c_data = json.loads(out_c)
+                    except (ValueError, TypeError, RecursionError):
+                        c_data = None
+                    if isinstance(c_data, dict) and isinstance(c_data.get("callers"), list):
+                        query_ok = True
+                        query_detail = f"Graph query and caller traversal verified (symbol={sym})"
+        elif isinstance(q_items, list):
+            rc_f, out_f = probe_stdout(
+                [cg_bin, "files", "--path", str(repo), "--max-depth", "1", "--json"],
+                timeout=15, max_output=65536,
+            )
+            if rc_f == 0:
+                try:
+                    f_items = json.loads(out_f)
+                except (ValueError, TypeError, RecursionError):
+                    f_items = None
+                if isinstance(f_items, list) and len(f_items) > 0:
+                    query_ok = True
+                    query_detail = "Graph index file query verified"
+    add("codegraph_query", query_ok, True,
+        query_detail,
+        "CodeGraph read-only query/callers probe failed (BLOCKED_CODEGRAPH)",
+        f"Verify .codegraph/ integrity with 'codegraph status {repo}' and 'codegraph index {repo}'.")
+    return query_ok
 
 
 def collect(repo: Path = ROOT, profile: str = "core",
@@ -297,6 +469,8 @@ def collect(repo: Path = ROOT, profile: str = "core",
     env_ok, env_detail = _env_isolation_ok()
     add("env_isolation", env_ok, True, env_detail, env_detail,
         "Unset production DB / RF TX overrides before running Harness bootstrap or verification.")
+
+    codegraph_ok = _check_codegraph(repo, add)
 
     needs_docker = profile in ("firmware", "backend", "all")
     docker = shutil.which("docker") if needs_docker else None
@@ -497,6 +671,7 @@ def collect(repo: Path = ROOT, profile: str = "core",
         docker_ok=bool(docker) and daemon,
         esp_idf_ok=esp_idf_image_ok,
         mcp_sdk_ok=mcp_sdk_ok,
+        codegraph_ok=codegraph_ok,
     )
 
     failures = [v["check"] for v in checks if v["required"] and v["status"] != "PASS"]
