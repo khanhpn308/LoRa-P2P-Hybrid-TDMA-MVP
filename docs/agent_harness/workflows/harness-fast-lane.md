@@ -22,6 +22,11 @@
 
 ## 1. Mỗi task: chỉ một câu
 
+Phân tách rõ 3 câu lệnh vận hành:
+- `Tạo Issue, yêu cầu: ...` → pre-implementation Issue Authoring theo [`harness-issue-creation.md`](harness-issue-creation.md) / [`.agents/agents/harness-issue-creator.md`](../../../.agents/agents/harness-issue-creator.md) (CodeGraph-first, không sửa file/branch/PR, chỉ tạo 1 Issue sau khi Owner duyệt scope).
+- `Chạy Issue #N` → luồng implementation **Native Fast Lane** trong SOP này.
+- `Nghiệm thu PR #N` → luồng đánh giá PR read-only theo [`harness-pr-review.md`](harness-pr-review.md).
+
 `Chạy Issue #N`
 
 **G0 mandatory AGENTS context gate:** Trước khi Worker sửa bất cứ file nào, Host chạy `python3 scripts/agent_harness/agent_context.py --repo <candidate>`; yêu cầu `status=HOST_CONTEXT_LOADED`, đúng tracked HEAD blob và SHA-256, rồi chuyển **toàn bộ** `agent_input` vào request Worker. Fresh Auditor nhận đúng version/hash này. Missing, unreadable, symlink, dirty hoặc hash drift → `BLOCKED` (fail closed); ghi context SHA và receipt. Agent tự khẳng định đã đọc là không đủ chứng cứ. Chạy native `agy`/`codex` không qua Host giám sát chỉ là instruction routing, **không** được báo là hard-enforced hay E2E PASS.
