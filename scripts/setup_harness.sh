@@ -296,6 +296,8 @@ bootstrap() (
   fi
   if ((need_docker_pkg)); then
     printf '  Docker Engine & Compose (official signed Ubuntu 24.04 repo %s, key SHA-256 %s):\n    %s\n' "$docker_repo_uri" "$docker_gpg_sha256" "${docker_pkgs[*]}"
+    printf '    Auto-start: after INSTALL, will run sudo systemctl enable --now containerd.service docker.service (if systemd is active)\n'
+    printf '    Privilege boundary: DOCKER_GROUP (root-equivalent) still requires separate confirmation; no chmod 666 or WSL restart\n'
   elif ((need_compose_pkg)); then
     printf '  Docker Compose plugin (pinned): %s\n' "${docker_pkgs[*]}"
   elif [[ "$profile" != core ]]; then
@@ -342,7 +344,7 @@ bootstrap() (
     configure_docker_apt_and_install "$docker_repo_uri" "$docker_suite" "$docker_component" "$docker_gpg_url" "$docker_gpg_sha256" "$docker_gpg_fp" "${docker_pkgs[@]}"
   fi
   if [[ "$profile" != core ]]; then
-    ensure_docker_daemon_and_group
+    ensure_docker_daemon_and_group "$need_docker_pkg"
     if [[ "$profile" == backend || "$profile" == all ]]; then
       docker compose version >/dev/null 2>&1 || block "Docker Compose plugin unavailable; inspect Docker installation and rerun"
     fi
@@ -573,13 +575,18 @@ configure_docker_apt_and_install() {
 }
 
 ensure_docker_daemon_and_group() {
+  local auto_start_daemon="${1:-0}"
   if docker info --format '{{.ServerVersion}}' >/dev/null 2>&1; then
     return 0
   fi
   if [ "$(ps -p 1 -o comm= 2>/dev/null || true)" = "systemd" ] && command -v systemctl >/dev/null 2>&1; then
     if ! systemctl is-active --quiet docker 2>/dev/null; then
-      confirm_action DAEMON "Start and enable containerd.service and docker.service via systemd" ||
-        block "Docker daemon is not running; start it manually or approve systemd service activation."
+      if [ "$auto_start_daemon" -ne 1 ]; then
+        confirm_action DAEMON "Start and enable containerd.service and docker.service via systemd" ||
+          block "Docker daemon is not running; start it manually or approve systemd service activation."
+      else
+        printf 'Starting and enabling containerd.service and docker.service via systemd (approved in INSTALL plan)...\n'
+      fi
       command -v sudo >/dev/null || fail "sudo unavailable"
       sudo systemctl enable --now containerd.service docker.service ||
         fail "Failed to start Docker systemd service"

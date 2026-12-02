@@ -489,11 +489,12 @@ class ManifestAndProvisioningTests(unittest.TestCase):
         self.assertNotEqual(res_conflict.returncode, 0)
         self.assertIn("Conflicting package 'docker.io'", res_conflict.stderr)
 
+        # Existing Docker installation preserves separate DAEMON prompt.
         daemon_decline_mock = (
             'docker() { return 1; }\n'
             'ps() { echo "systemd"; }\n'
             'systemctl() { return 1; }\n'
-            'ensure_docker_daemon_and_group\n'
+            'ensure_docker_daemon_and_group 0\n'
         )
         res_daemon = subprocess.run(
             ["bash", "-c", helpers + daemon_decline_mock],
@@ -502,6 +503,29 @@ class ManifestAndProvisioningTests(unittest.TestCase):
         self.assertNotEqual(res_daemon.returncode, 0)
         self.assertIn("DAEMON", res_daemon.stdout)
         self.assertIn("BLOCKED", res_daemon.stderr)
+
+        # Fresh Docker Engine install auto-starts systemd daemon without DAEMON prompt once INSTALL plan approved.
+        auto_start_mock = (
+            'started=0\n'
+            'docker() { [ "$started" -eq 1 ]; }\n'
+            'ps() { echo "systemd"; }\n'
+            'systemctl() { return 1; }\n'
+            'sudo() { if [ "$*" = "systemctl enable --now containerd.service docker.service" ]; then started=1; echo "SUDO:$*"; return 0; fi; return 99; }\n'
+            'ensure_docker_daemon_and_group 1\n'
+        )
+        res_auto = subprocess.run(
+            ["bash", "-c", helpers + auto_start_mock],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        self.assertEqual(res_auto.returncode, 0, res_auto.stderr)
+        self.assertNotIn("DAEMON", res_auto.stdout)
+        self.assertIn("SUDO:systemctl enable --now containerd.service docker.service", res_auto.stdout)
+
+        # Plan explicitly announces daemon auto-start and separate DOCKER_GROUP before INSTALL prompt.
+        script_text = SCRIPT.read_text(encoding="utf-8")
+        plan_section = script_text.split('printf \'\\nBootstrap plan', 1)[1].split('confirm_action INSTALL "Approve this plan"', 1)[0]
+        self.assertIn("systemctl enable --now containerd.service docker.service", plan_section)
+        self.assertIn("DOCKER_GROUP", plan_section)
 
         working_mock = 'docker() { return 0; }\nensure_docker_daemon_and_group\n'
         res_ok = subprocess.run(
