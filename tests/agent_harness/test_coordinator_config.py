@@ -182,13 +182,16 @@ class HarnessCoordinatorConfigTests(unittest.TestCase):
             "docs/agent_harness/governance/PATTERN_ASSESSMENT.md",
             "docs/agent_harness/governance/provider-decision.md",
             "docs/agent_harness/governance/adr/0005-verified-bounded-mandatory-rule-partitions.md",
+            "README.md",
+            "docs/agent_harness/HARNESS_USER_GUIDE.md",
+            "docs/agent_harness/HARNESS_LEARNING_GUIDE.md",
             "docs/agent_harness/workflows/harness-fast-lane.md",
             "docs/agent_harness/workflows/harness-issue-creation.md",
             "docs/agent_harness/workflows/harness-quality-gates.md",
             "docs/agent_harness/workflows/harness-pr-review.md",
             "docs/agent_harness/workflows/harness-onboarding.md",
             "docs/agent_harness/workflows/harness-mcp-onboarding.md",
-            "docs/agent_harness/workflows/AI_TASK_START_PROTOCOL.md",
+            "docs/agent_harness/verification/CONTEXT_OPTIMIZATION_REPORT.md",
             "docs/agent_harness/knowledge/firmware/ESP32_LORA_ENGINEERING_PLAYBOOK.md",
             "docs/agent_harness/knowledge/firmware/ESP32_SKILL_GAP_ANALYSIS_PLAN.md",
             "docs/agent_harness/references/harness-engineering/README.md",
@@ -261,6 +264,53 @@ class HarnessCoordinatorConfigTests(unittest.TestCase):
         self.assertIn("GO_BACKEND_ENGINEERING_STANDARD_V2.md", coord)
         self.assertFalse((self.agent_dir / "c-structural-refactor.md").exists())
         self.assertFalse((self.agent_dir / "gocars-refactor").exists())
+
+    def test_roles_and_active_workflows_standardized_ten_sections_and_archive(self):
+        required_sections = (
+            "## TRIGGER",
+            "## INPUT",
+            "## REQUIRED_CONTEXT",
+            "## PRECONDITIONS",
+            "## EXECUTE",
+            "## MUST_NOT",
+            "## STOP_CONDITIONS",
+            "## OUTPUT_CONTRACT",
+            "## VERIFICATION",
+            "## HANDOFF",
+        )
+        standardized_docs = (
+            ".agents/agents/harness-coordinator.md",
+            ".agents/agents/harness-issue-creator.md",
+            ".agents/agents/worker.md",
+            ".agents/agents/auditor.md",
+            "docs/agent_harness/workflows/harness-fast-lane.md",
+            "docs/agent_harness/workflows/harness-issue-creation.md",
+            "docs/agent_harness/workflows/harness-quality-gates.md",
+            "docs/agent_harness/workflows/harness-pr-review.md",
+            "docs/agent_harness/workflows/harness-onboarding.md",
+            "docs/agent_harness/workflows/harness-mcp-onboarding.md",
+        )
+        for rel in standardized_docs:
+            content = (self.repo_root / rel).read_text(encoding="utf-8")
+            with self.subTest(doc=rel):
+                for section in required_sections:
+                    self.assertIn(section, content, f"{rel} missing {section}")
+
+        archived = self.repo_root / "docs/agent_harness/archive/AI_TASK_START_PROTOCOL.md"
+        old_workflow = self.repo_root / "docs/agent_harness/workflows/AI_TASK_START_PROTOCOL.md"
+        self.assertTrue(archived.is_file())
+        self.assertFalse(archived.is_symlink())
+        self.assertFalse(old_workflow.exists())
+
+        user_guide = self.repo_root / "docs/agent_harness/HARNESS_USER_GUIDE.md"
+        self.assertTrue(user_guide.is_file())
+        for linker in (
+            "README.md",
+            "docs/README.md",
+            "docs/agent_harness/README.md",
+            "docs/agent_harness/workflows/harness-onboarding.md",
+        ):
+            self.assertIn("HARNESS_USER_GUIDE.md", (self.repo_root / linker).read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

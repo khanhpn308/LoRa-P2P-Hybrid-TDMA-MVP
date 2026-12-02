@@ -14,7 +14,7 @@
 - Every Issue (including manually created and AI-generated tasks) MUST specify `Target Directories (allowed paths)` using repo-root-relative paths.
 - Engineers and AI may modify only the paths listed. Update Issue scope and obtain owner/cross-team review **before** adding any other path, including tests, docs, migrations and contracts.
 - PR authors must repeat allowed paths; reviewers compare the PR `Files changed` to the Issue, not just the label.
-- Current checks validate templates and structure, NOT full automatic enforcement of per-Issue path allowances. See `docs/development/task-breakdown-readiness.md`.
+- Current checks validate templates and structure; `scripts/agent_harness/core/scope.py` enforces `Target Directories (allowed paths)` in Harness-controlled flows. See [`task-breakdown-readiness.md`](../../development/task-breakdown-readiness.md).
 
 ## Mandatory standards & tooling baseline (Owner #137 / ADR-0003 / ADR-0004)
 

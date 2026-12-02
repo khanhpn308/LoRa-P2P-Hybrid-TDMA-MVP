@@ -2,7 +2,7 @@
 
 This directory contains the human- and product-facing documentation for the **LoRa P2P Event-Only MVP** (ESP32-WROOM-32E + SX1276 firmware, Go Modular Monolith + PostgreSQL + Mosquitto MQTT 5.0 backend, and Web/Android clients).
 
-> **Agent Harness Documentation:** AI coding agent workflows, standards, governance, knowledge playbooks, reference corpus, verification evidence, and archives live separately under [`docs/agent_harness/`](agent_harness/README.md). Ordinary product tasks do **not** need to load the Harness reference corpus or archive.
+> **Agent Harness Documentation:** AI coding agent workflows, standards, governance, knowledge playbooks, reference corpus, verification evidence, and archives live separately under [`docs/agent_harness/`](agent_harness/README.md) (human operator setup & usage: [`HARNESS_USER_GUIDE.md`](agent_harness/HARNESS_USER_GUIDE.md)). Ordinary product tasks do **not** need to load the Harness reference corpus or archive.
 
 ## Product Documentation Map
 
@@ -15,4 +15,4 @@ This directory contains the human- and product-facing documentation for the **Lo
 | **Deployment & Provisioning** | [`gateway-mtls-provisioning.md`](deploy/gateway-mtls-provisioning.md), [`deploy/README.md`](../deploy/README.md) | Gateway mTLS provisioning and stack deployment guides. |
 | **Generated Metadata** | [`docs/generated/db-schema.md`](generated/db-schema.md) | Source-derived deterministic schema metadata from `backend-go/migrations/` (`SOURCE_DERIVED_ONLY`; not live DB introspection). |
 | **Product Verification & Audits** | [`acceptance-gates.md`](verification/acceptance-gates.md), [`HARDWARE_TEST_SCENARIOS.md`](verification/HARDWARE_TEST_SCENARIOS.md), [`rf-timing-methodology-and-harness.md`](verification/rf-timing-methodology-and-harness.md), [`ARCHITECTURE_DOCUMENTATION_AUDIT.md`](audits/firmware/ARCHITECTURE_DOCUMENTATION_AUDIT.md) | Product release gates (`G0–G6`), RF/HIL test matrices, and Issue verification records (`docs/verification/issue-*.md`). |
-| **Agent Harness Maintenance** | [`docs/agent_harness/README.md`](agent_harness/README.md) | Harness instructions, workflows, governance, coding standards, knowledge playbooks, reference corpus, quality projection ([`QUALITY_SCORE.md`](agent_harness/verification/QUALITY_SCORE.md)), and historical archives. |
+| **Agent Harness Maintenance** | [`docs/agent_harness/README.md`](agent_harness/README.md), [`HARNESS_USER_GUIDE.md`](agent_harness/HARNESS_USER_GUIDE.md) | Harness instructions, operator guide, workflows, governance, coding standards, knowledge playbooks, reference corpus, quality projection ([`QUALITY_SCORE.md`](agent_harness/verification/QUALITY_SCORE.md)), and historical archives. |
