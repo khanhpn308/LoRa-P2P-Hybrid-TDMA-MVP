@@ -97,6 +97,7 @@ plan_pinned_images() {
 # Explicit, supervised clean-machine provisioning (core-first).
 bootstrap() (
   set -euo pipefail
+  block() { printf 'BLOCKED: %s\n' "$*" >&2; exit 1; }
   fail() { printf 'NOT_READY: %s\n' "$*" >&2; exit 1; }
   [ -t 0 ] && [ -t 1 ] || fail "--bootstrap requires an interactive terminal"
   [ "$EUID" -ne 0 ] || fail "Run bootstrap as your normal Ubuntu/WSL user, not root"
@@ -129,7 +130,23 @@ bootstrap() (
   case "$mcp" in y|Y|n|N|"") ;; *) fail "Answer y or n" ;; esac
   # Do not execute an unpinned remote AGY shell installer.
   if [[ "$provider" != codex ]] && ! command -v agy >/dev/null; then
-    fail "AGY missing. Use the official installer at https://antigravity.google/docs/getting-started?tab=cli, then rerun; no verified pinned automated AGY installer is configured."
+    block "AGY missing. Use the official installer at https://antigravity.google/docs/getting-started?tab=cli, then rerun; no verified pinned automated AGY installer is configured."
+  fi
+  if [[ "$profile" != core ]]; then
+    if ! command -v docker >/dev/null; then
+      block "Docker Engine has no approved installer pin. Provision an Owner-approved version using https://docs.docker.com/engine/install/ubuntu/ or enable existing Docker Desktop WSL2 integration."
+    fi
+    docker info --format '{{.ServerVersion}}' >/dev/null 2>&1 ||
+      block "Docker daemon is inaccessible. Check the Docker context, daemon and user access, then rerun."
+  fi
+  if [[ "$profile" == backend || "$profile" == all ]]; then
+    docker compose version >/dev/null 2>&1 ||
+      block "Docker Compose plugin unavailable. Provision an Owner-approved version; no installer pin is configured."
+    node_version="$(node --version 2>/dev/null || true)"
+    if ! [[ "$node_version" =~ ^v([0-9]+)\.[0-9]+\.[0-9]+$ ]] ||
+       (( BASH_REMATCH[1] < 22 )) || ! npm --version >/dev/null 2>&1; then
+      block "Compatible Node.js (22+) and npm required. Obtain Owner approval for an exact release, bundled npm and checksum from https://nodejs.org/download/release/."
+    fi
   fi
   packages=()
   for p in python3 git gh; do
@@ -155,8 +172,7 @@ bootstrap() (
     fi
   fi
   # Service pin discovery requires Python standard library only.
-  if [[ "$profile" == backend || "$profile" == all ]] &&
-     ! command -v python3 >/dev/null; then
+  if [[ "$profile" != core ]] && ! command -v python3 >/dev/null; then
     printf 'Preliminary plan: install Ubuntu python3 to read tracked Compose pins (network/sudo).\n'
     confirm_action INSTALL "Approve Python prerequisite" || fail "Cancelled; no packages changed"
     command -v sudo >/dev/null || fail "sudo unavailable"
@@ -169,6 +185,12 @@ bootstrap() (
     packages=("${remaining[@]}")
   fi
   image_plan="$(plan_pinned_images "$ROOT" "$profile")" || fail "Cannot prepare pinned image plan"
+  cache_plan=""
+  cache_head="$(git -C "$ROOT" rev-parse HEAD)" || fail "Cannot read checkout revision"
+  if [[ "$profile" != core ]]; then
+    cache_plan="$(python3 "$ROOT/scripts/harness_bootstrap.py" --repo "$ROOT" --profile "$profile" --cache-plan)" ||
+      fail "Cannot prepare dependency cache plan"
+  fi
   printf '\nBootstrap plan (Ubuntu package sources configured on this host):\n'
   if (("${#packages[@]}")); then printf '  sudo apt-get update; sudo apt-get install: %s\n' "${packages[*]}"; else printf '  Core packages: already present\n'; fi
   if ((need_codex)); then
@@ -182,7 +204,11 @@ bootstrap() (
   else
     printf '  Required toolchain/service images: already available or not required\n'
   fi
-  printf '  Other module dependencies: diagnostics only; never install floating versions\n'
+  if [ -n "$cache_plan" ]; then
+    printf '  Missing caches (tracked lockfiles at %s; staged downloads and storage):\n%s\n' "$cache_head" "$cache_plan"
+  else
+    printf '  Cache hydration: no missing selected caches\n'
+  fi
   printf '  GitHub auth check; optional user login; selected-profile doctor + smoke\n'
   [[ "$mcp" =~ ^[yY]$ ]] && printf '  Optional MCP: existing installer with its own confirmation\n'
   confirm_action INSTALL "Approve this plan" || fail "Cancelled; no further packages or images changed"
@@ -225,6 +251,12 @@ bootstrap() (
       docker image inspect "$image" >/dev/null 2>&1 || fail "Image unavailable after pull: $image"
     done <<< "$current_image_plan"
   fi
+  while IFS= read -r cache; do
+    [ -n "$cache" ] || continue
+    [ "$(git -C "$ROOT" rev-parse HEAD)" = "$cache_head" ] || fail "Cache plan revision changed; rerun for approval"
+    python3 "$ROOT/scripts/harness_bootstrap.py" --repo "$ROOT" --profile "$profile" --hydrate-cache "$cache" ||
+      fail "Cache hydration failed for $cache"
+  done <<< "$cache_plan"
   if [[ "$provider" != agy ]]; then codex --version || fail "Codex version probe failed"; fi
   if [[ "$provider" != codex ]]; then agy --version || fail "AGY version probe failed"; fi
   if ! gh auth status >/dev/null 2>&1; then
@@ -232,9 +264,24 @@ bootstrap() (
     gh auth login || fail "GitHub login failed"
   fi
   if [[ "$mcp" =~ ^[yY]$ ]]; then
-    if ! python3 "$ROOT/scripts/harness_mcp_setup.py" --apply; then
+    if ! mcp_plan="$(python3 "$ROOT/scripts/harness_mcp_setup.py" --plan)" ||
+       ! printf '%s\n' "$mcp_plan" | python3 -c '
+import json, sys
+plan = json.load(sys.stdin)
+print(json.dumps(plan, indent=2))
+if any(plan[key]["status"] == "BLOCKED" for key in ("codex", "agy")):
+    sys.exit("BLOCKED: MCP configuration conflict; resolve it separately")
+if plan["sdk"] != "READY":
+    sys.exit("BLOCKED: new MCP SDK environment requires an approved transitive dependency lock")' ||
+       ! (
+         # The legacy installer rechecks SDK state after approval.
+         for setting in "${!PIP_@}"; do unset "$setting"; done
+         PIP_CONFIG_FILE=/dev/null PIP_NO_INDEX=1 PIP_NO_CACHE_DIR=1 \
+           python3 "$ROOT/scripts/harness_mcp_setup.py" --apply
+       ); then
       printf 'Optional MCP setup did not complete; existing configuration must not be overwritten automatically.\n' >&2
       confirm_action SKIP "Continue without verified MCP" || fail "MCP setup incomplete"
+      printf 'MCP: SKIP (NOT_VERIFIED)\n'
     fi
   fi
   bash "$ROOT/scripts/setup_harness.sh" --profile "$profile" --check-auth --onboarding || fail "Onboarding checks failed; resolve reported blockers and rerun"
