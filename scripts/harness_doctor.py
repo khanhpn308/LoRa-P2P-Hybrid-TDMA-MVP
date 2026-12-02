@@ -14,9 +14,14 @@ import shutil
 import subprocess
 import sys
 
+# Preserve the read-only diagnostic contract when importing the local helper.
+sys.dont_write_bytecode = True
+from harness_bootstrap import required_services, service_image_pins
+
 ROOT = Path(__file__).resolve().parents[1]
 MIN_PYTHON = (3, 10)
-PROFILES = ("core", "firmware", "backend", "web", "infra", "all")
+PROFILES = ("core", "firmware", "backend", "all")
+PROFILE_ALIASES = {"web": "backend", "infra": "backend"}
 FIRMWARE_TARGETS = ("gateway_master", "sensor_node")
 _GO_VERSION_RE = re.compile(r"go(\d+\.\d+(?:\.\d+)?)")
 _GOMOD_GO_RE = re.compile(r"^go\s+(\d+\.\d+(?:\.\d+)?)\s*$", re.MULTILINE)
@@ -35,7 +40,7 @@ def probe(argv: list[str], timeout: int = 10) -> bool:
         return False
 
 
-def probe_stdout(argv: list[str], timeout: int = 10) -> tuple[int | None, str]:
+def probe_stdout(argv: list[str], timeout: int = 10, *, max_output: int = 8192) -> tuple[int | None, str]:
     """Run a bounded fixed command returning (returncode, stdout); suppress stderr."""
     try:
         completed = subprocess.run(
@@ -44,9 +49,9 @@ def probe_stdout(argv: list[str], timeout: int = 10) -> tuple[int | None, str]:
         )
         raw = completed.stdout or b""
         if isinstance(raw, bytes):
-            text = raw[:8192].decode("utf-8", errors="replace")
+            text = raw[:max_output].decode("utf-8", errors="replace")
         else:
-            text = str(raw)[:8192]
+            text = str(raw)[:max_output]
         return completed.returncode, text
     except (OSError, subprocess.TimeoutExpired):
         return None, ""
@@ -178,6 +183,7 @@ def build_role_capabilities(
 
 def collect(repo: Path = ROOT, profile: str = "core",
             check_auth: bool = False) -> dict:
+    profile = PROFILE_ALIASES.get(profile, profile)
     if profile not in PROFILES:
         raise ValueError("Unknown profile")
     repo = repo.resolve()
@@ -273,9 +279,16 @@ def collect(repo: Path = ROOT, profile: str = "core",
         add("codex_cli", False, False, "", "Codex CLI not found",
             "Install via the provider's official instructions if you choose Codex.")
 
-    add("agy_cli", bool(agy), False,
-        "AGY CLI found", "AGY CLI not found",
-        "Install via official instructions if you choose AGY.")
+    agy_off_path = None if agy else _find_off_path_binary(Path.home() / ".local" / "bin" / "agy")
+    if agy:
+        add("agy_cli", True, False, "AGY CLI found on PATH", "")
+    elif agy_off_path:
+        add("agy_cli", False, False, "",
+            f"AGY CLI not on PATH (found off-PATH at {agy_off_path})",
+            "Add ~/.local/bin to PATH if invoking AGY CLI.")
+    else:
+        add("agy_cli", False, False, "", "AGY CLI not found",
+            "Run 'bash scripts/setup_harness.sh --bootstrap' or install via official instructions if you choose AGY.")
     ai_ok = bool(codex or agy)
     add("ai_provider", ai_ok, True,
         "At least one AI CLI present on PATH", "Neither codex nor agy is available on PATH",
@@ -285,21 +298,21 @@ def collect(repo: Path = ROOT, profile: str = "core",
     add("env_isolation", env_ok, True, env_detail, env_detail,
         "Unset production DB / RF TX overrides before running Harness bootstrap or verification.")
 
-    needs_docker = profile in ("firmware", "backend", "infra", "all")
+    needs_docker = profile in ("firmware", "backend", "all")
     docker = shutil.which("docker") if needs_docker else None
     daemon = False
     esp_idf_image_ok = False
     if needs_docker:
-        add("docker_cli", bool(docker), profile != "backend",
+        add("docker_cli", bool(docker), True,
             "Docker CLI installed", "Docker CLI missing",
             "Install Docker Engine in WSL2/Linux; Docker Desktop is optional.")
         daemon = bool(docker) and probe(["docker", "info", "--format",
                                          "{{.ServerVersion}}"], 15)
-        add("docker_daemon", daemon, profile != "backend",
+        add("docker_daemon", daemon, True,
             "Docker daemon accessible without sudo",
             "Docker daemon/socket unavailable to current user",
             "Check systemd/service and socket privileges; do not chmod 666 docker.sock.")
-        if profile in ("infra", "all"):
+        if profile in ("backend", "all"):
             add("docker_compose", bool(docker) and daemon and
                 probe(["docker", "compose", "version"]), True,
                 "Docker Compose plugin available", "Docker Compose plugin unavailable",
@@ -353,6 +366,35 @@ def collect(repo: Path = ROOT, profile: str = "core",
                      "esp_idf_pin", "esp_idf_image", "firmware_deps_cache"):
             checks.append(item(name, "SKIP", False, f"Not required in {profile} profile"))
 
+    # Local service image cache, not running services or database readiness.
+    services = required_services(profile)
+    pins = {}
+    if services:
+        try:
+            pins = service_image_pins(repo, profile)
+        except ValueError:
+            pass
+        add("compose_image_pins", bool(pins), True,
+            "Required service image pins read from tracked deploy/compose.yaml",
+            "Required Compose pins missing, unsupported or locally modified",
+            "Inspect tracked deploy/compose.yaml; do not substitute latest.")
+    else:
+        checks.append(item("compose_image_pins", "SKIP", False,
+                           f"Not required in {profile} profile"))
+    for service, name in (("postgres", "postgres_image"), ("mqtt-dev", "mqtt_image"),
+                          ("reverse-proxy", "nginx_image")):
+        if service not in services:
+            checks.append(item(name, "SKIP", False, f"Not required in {profile} profile"))
+        elif service not in pins:
+            add(name, False, True, "", "Cannot verify missing service image pin",
+                "Resolve compose_image_pins before pulling images.")
+        else:
+            image = pins[service]
+            cached = bool(docker) and daemon and probe(["docker", "image", "inspect", image], 15)
+            add(name, cached, True, f"Service image cached ({image})",
+                f"Service image missing or inaccessible ({image})",
+                f"After reviewing network/storage requirements: docker pull {image}")
+
     # Backend (Go) pin & toolchain checks
     if profile in ("backend", "all"):
         go_ver_file = repo / ".go-version"
@@ -405,7 +447,7 @@ def collect(repo: Path = ROOT, profile: str = "core",
             checks.append(item(name, "SKIP", False, f"Not required in {profile} profile"))
 
     # Web (Next.js) dependency cache checks
-    if profile in ("web", "all"):
+    if profile in ("backend", "all"):
         web_dir = repo / "clients" / "web-dashboard"
         pkg_ok = (web_dir / "package.json").is_file() and (web_dir / "package-lock.json").is_file()
         add("web_lockfile", pkg_ok, True,
@@ -414,9 +456,28 @@ def collect(repo: Path = ROOT, profile: str = "core",
             "Verify checkout integrity for clients/web-dashboard.")
         node_bin = shutil.which("node")
         npm_bin = shutil.which("npm")
-        add("node_cli", bool(node_bin) and bool(npm_bin), True,
-            "Node.js and npm available", "Node.js or npm missing on PATH",
-            "Install pinned Node.js runtime before running web checks.")
+        node_off_path = None if node_bin else _find_off_path_binary(Path.home() / ".local" / "bin" / "node")
+        if node_bin and npm_bin:
+            rc_node, node_out = probe_stdout([node_bin, "--version"], timeout=10)
+            node_ver_match = re.match(r"^v(\d+)\.", node_out.strip()) if rc_node == 0 else None
+            if node_ver_match and int(node_ver_match.group(1)) < 22:
+                add("node_cli", False, True, "",
+                    f"Node.js {node_out.strip()} is older than required v22+",
+                    "Install Node.js 22+ before running web checks.")
+            else:
+                detail = (
+                    f"Node.js ({node_out.strip()}) and npm available"
+                    if node_ver_match else "Node.js and npm available"
+                )
+                add("node_cli", True, True, detail, "", "")
+        elif node_off_path:
+            add("node_cli", False, True, "",
+                f"Node.js not on PATH (found off-PATH at {node_off_path})",
+                "Add ~/.local/bin to PATH before running web checks.")
+        else:
+            add("node_cli", False, True, "",
+                "Node.js or npm missing on PATH",
+                "Run 'bash scripts/setup_harness.sh --bootstrap' or install pinned Node.js 22+ runtime before running web checks.")
         node_mods = web_dir / "node_modules"
         web_deps_ok = node_mods.is_dir() and any(node_mods.iterdir())
         add("web_deps_cache", web_deps_ok, True,
@@ -444,10 +505,32 @@ def collect(repo: Path = ROOT, profile: str = "core",
             "checks": checks, "capabilities": capabilities,
             "limitations": [
                 "This preflight does not establish Build, HIL, RF, TLS or security PASS.",
+                "Service image cache checks do not establish database/broker startup, migrations or service health.",
                 "Offline auth configuration is not proof of a valid GitHub session.",
                 "Full Access / Turbo CLI mode is NOT an OS/filesystem/network sandbox.",
                 "Bootstrap and diagnostics never install packages, deploy, flash, or transmit RF by default.",
             ]}
+
+
+def quality_gate_status(rc: int | None, output: str) -> str:
+    """Require a valid baseline report; an arbitrary exit 1 is not a gate verdict."""
+    try:
+        report = json.loads(output)
+        if not isinstance(report, dict):
+            return "TASK_QUALITY_NOT_VERIFIED"
+        source = report.get("source_sha", "")
+        if (not isinstance(source, str) or not re.fullmatch(r"[0-9a-f]{40}", source)
+                or report.get("base_sha") != source
+                or report.get("ready_to_merge") is not False
+                or not isinstance(report.get("results"), list)):
+            return "TASK_QUALITY_NOT_VERIFIED"
+        if rc == 0 and report.get("auto_check") == "AUTO_CHECK_PASS":
+            return "TASK_QUALITY_PASS"
+        if rc == 1 and report.get("auto_check") == "BLOCKED":
+            return "TASK_QUALITY_BLOCKED"
+    except (ValueError, TypeError, RecursionError):
+        pass
+    return "TASK_QUALITY_NOT_VERIFIED"
 
 
 def run_smoke_checks(repo: Path, profile: str) -> dict:
@@ -467,7 +550,10 @@ def run_smoke_checks(repo: Path, profile: str) -> dict:
     results: list[dict] = []
     all_ok = True
     for name, cmd in smoke_commands:
-        rc, out = probe_stdout(cmd, timeout=60)
+        if name == "quality_gates_head":
+            rc, out = probe_stdout(cmd, timeout=60, max_output=2_097_152)
+        else:
+            rc, out = probe_stdout(cmd, timeout=60)
         passed = rc == 0
         if not passed:
             all_ok = False
@@ -478,12 +564,65 @@ def run_smoke_checks(repo: Path, profile: str) -> dict:
             "command": [Path(cmd[0]).name, *[Path(c).name if i == 1 else c for i, c in enumerate(cmd[1:], start=1)]],
             "summary": out.strip()[:240],
         })
+        if name == "quality_gates_head":
+            results[-1]["quality_status"] = quality_gate_status(rc, out)
     return {"executed": True, "passed": all_ok, "checks": results}
+
+
+def classify_readiness(report: dict, smoke: dict | None = None) -> dict:
+    """Separate onboarding readiness from current-worktree quality acceptance.
+
+    Preserve the legacy strict ready/failed_required_checks contract. Only an
+    explicit onboarding invocation may use onboarding_ready as its exit status.
+    A broken or missing quality runner is not a successful onboarding check.
+    """
+    initial_ready = bool(report["ready"])
+    environment_failures = list(report["failed_required_checks"])
+    task_quality_status = "NOT_RUN"
+    if smoke is not None:
+        checks = smoke["checks"]
+        quality = [s for s in checks if s["smoke"] == "quality_gates_head"]
+        required_smoke = {"g0_agent_context", "verify_structure"}
+        if report.get("profile") in ("firmware", "all"):
+            required_smoke.add("toolchain_check")
+        for name in sorted(required_smoke):
+            matching = [s for s in checks if s["smoke"] == name]
+            if len(matching) != 1:
+                environment_failures.append(f"smoke:{name}:missing_or_duplicate")
+        for s in checks:
+            if s["status"] != "PASS":
+                name = f"smoke:{s['smoke']}"
+                report["failed_required_checks"].append(name)
+                if s["smoke"] != "quality_gates_head":
+                    environment_failures.append(name)
+        if len(quality) == 1:
+            gate = quality[0]
+            verdict = gate.get("quality_status")
+            if gate["status"] == "PASS" and gate["exit_code"] == 0 and verdict == "TASK_QUALITY_PASS":
+                task_quality_status = verdict
+            elif gate["status"] == "FAIL" and gate["exit_code"] == 1 and verdict == "TASK_QUALITY_BLOCKED":
+                task_quality_status = verdict
+            else:
+                task_quality_status = "TASK_QUALITY_NOT_VERIFIED"
+        else:
+            task_quality_status = "TASK_QUALITY_NOT_VERIFIED"
+        if not smoke["passed"]:
+            report["ready"] = False
+
+    environment_ready = initial_ready and not environment_failures
+    report["environment_ready"] = environment_ready
+    report["environment_failed_checks"] = environment_failures
+    report["task_quality_status"] = task_quality_status
+    report["onboarding_ready"] = environment_ready and task_quality_status in (
+        "TASK_QUALITY_PASS", "TASK_QUALITY_BLOCKED"
+    )
+    return report
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", choices=PROFILES, default="core")
+    parser.add_argument("--profile", choices=(*PROFILES, *PROFILE_ALIASES), default="core",
+                        help="backend includes Web Dashboard and infrastructure; web and infra are legacy aliases")
     parser.add_argument("--repo", type=Path, default=ROOT,
                         help="Target repository checkout path (defaults to trusted root)")
     parser.add_argument("--json", action="store_true", help="Machine-readable output")
@@ -491,20 +630,22 @@ def main(argv: list[str] | None = None) -> int:
                         help="Opt-in gh auth status; may access GitHub")
     parser.add_argument("--smoke", action="store_true",
                         help="Run read-only baseline smoke checks without modifying files")
+    parser.add_argument("--onboarding", action="store_true",
+                        help="Run smoke checks; report environment readiness separately from current-worktree gates")
     args = parser.parse_args(argv)
-    report = collect(repo=args.repo, profile=args.profile, check_auth=args.check_auth)
-    if args.smoke:
-        smoke = run_smoke_checks(repo=args.repo, profile=args.profile)
+    if args.smoke and args.onboarding:
+        parser.error("--smoke and --onboarding are separate modes")
+    profile = PROFILE_ALIASES.get(args.profile, args.profile)
+    report = collect(repo=args.repo, profile=profile, check_auth=args.check_auth)
+    smoke = None
+    if args.smoke or args.onboarding:
+        smoke = run_smoke_checks(repo=args.repo, profile=profile)
         report["smoke"] = smoke
-        if not smoke["passed"]:
-            report["ready"] = False
-            report["failed_required_checks"].extend(
-                [f"smoke:{s['smoke']}" for s in smoke["checks"] if s["status"] != "PASS"]
-            )
+    classify_readiness(report, smoke)
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
-        print(f"LoRa Harness doctor | profile={args.profile} | repo={report['repo']}")
+        print(f"LoRa Harness doctor | profile={profile} | repo={report['repo']}")
         for result in report["checks"]:
             print(f"[{result['status']}] {result['check']}: {result['detail']}")
             if result["status"] in ("FAIL", "WARN") and result["hint"]:
@@ -512,9 +653,19 @@ def main(argv: list[str] | None = None) -> int:
         if "smoke" in report:
             for s in report["smoke"]["checks"]:
                 print(f"[{s['status']}] smoke:{s['smoke']} (exit={s['exit_code']})")
-        print("READY" if report["ready"] else "NOT_READY")
+        if args.smoke or args.onboarding:
+            print("ENVIRONMENT_READY" if report["environment_ready"] else "ENVIRONMENT_NOT_READY")
+            print(report["task_quality_status"])
+            if report["task_quality_status"] == "TASK_QUALITY_BLOCKED":
+                print("Current-worktree gates remain BLOCKED; do not treat onboarding as task acceptance.")
+            elif report["task_quality_status"] == "TASK_QUALITY_NOT_VERIFIED":
+                print("Quality gate runner result unavailable or invalid; onboarding cannot complete.")
+        if args.onboarding:
+            print("ONBOARDING_READY" if report["onboarding_ready"] else "ONBOARDING_NOT_READY")
+        else:
+            print("READY" if report["ready"] else "NOT_READY")
         print("Build/HIL/RF/security are NOT_VERIFIED by this doctor.")
-    return 0 if report["ready"] else 1
+    return 0 if (report["onboarding_ready"] if args.onboarding else report["ready"]) else 1
 
 
 if __name__ == "__main__":

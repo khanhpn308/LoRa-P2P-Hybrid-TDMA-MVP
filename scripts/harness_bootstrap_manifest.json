@@ -1,0 +1,84 @@
+{
+  "schema_version": 1,
+  "codex": {
+    "version": "0.172.0",
+    "source": "https://github.com/openai/codex/releases/tag/rust-v0.172.0",
+    "artifacts": {
+      "x86_64": {
+        "url": "https://github.com/openai/codex/releases/download/rust-v0.172.0/codex-x86_64-unknown-linux-musl.tar.gz",
+        "sha256": "a2342a8f7f68f088be30620ccfe9cb84162c93a6b56177855961cda3ed6be392",
+        "archive_member": "codex-x86_64-unknown-linux-musl"
+      },
+      "aarch64": {
+        "url": "https://github.com/openai/codex/releases/download/rust-v0.172.0/codex-aarch64-unknown-linux-musl.tar.gz",
+        "sha256": "0b99526c185a4425fe96a2214fb7b6a6a7f7c1471883b7afbebe97e15e83e79e",
+        "archive_member": "codex-aarch64-unknown-linux-musl"
+      }
+    }
+  },
+  "agy": {
+    "version": "1.5.21",
+    "source": "https://antigravity.google/docs/getting-started?tab=cli",
+    "artifacts": {
+      "x86_64": {
+        "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.21-6662629461196800/linux-x64/cli_linux_x64.tar.gz",
+        "sha256": "45c992ac7a08475fe895a4fc7cbb865f62d8454027f2f5174a5902c4621b426b",
+        "sha512": "bc704c0539f15dcf6f9b0661a68a2a5c18d63ef5e87061b677200e0c2f44cb93ab8920fd3db609cd54b061559620734955112fdc64900ddaa7c48ad621dc06ae",
+        "archive_member": "antigravity"
+      },
+      "aarch64": {
+        "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.21-6662629461196800/linux-arm/cli_linux_arm64.tar.gz",
+        "sha256": "e12d1b26e0da0010b0fe1a83f5934e3a335be287cd909128f81d91ecb0473400",
+        "sha512": "1a8bba2c2a1397b614be1df2101c5dad3f238a56332831ff464079ddafa1e893f6b5a68fb05a0f316e50ae4b5297acba93c1ddef230bcfe1192d23c14c49623d",
+        "archive_member": "antigravity"
+      }
+    }
+  },
+  "node": {
+    "version": "22.23.5",
+    "npm_version": "10.9.9",
+    "min_major": 22,
+    "source": "https://nodejs.org/download/release/v22.23.5/",
+    "artifacts": {
+      "x86_64": {
+        "url": "https://nodejs.org/download/release/v22.23.5/node-v22.23.5-linux-x64.tar.gz",
+        "sha256": "c54118104acc524633b5abe106bbf44a53126ec8b4e5fa105cb92b5d7de8a1a1",
+        "top_dir": "node-v22.23.5-linux-x64"
+      },
+      "aarch64": {
+        "url": "https://nodejs.org/download/release/v22.23.5/node-v22.23.5-linux-arm64.tar.gz",
+        "sha256": "8bd3dc69eee8f3f226315a80d7d1d4faccf217a4c8fae500168ac2e38f3bdba3",
+        "top_dir": "node-v22.23.5-linux-arm64"
+      }
+    }
+  },
+  "docker_ubuntu_24_04": {
+    "source": "https://docs.docker.com/engine/install/ubuntu/",
+    "repo_uri": "https://download.docker.com/linux/ubuntu",
+    "suite": "noble",
+    "component": "stable",
+    "gpg_url": "https://download.docker.com/linux/ubuntu/gpg",
+    "gpg_sha256": "1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570",
+    "gpg_fingerprint": "9DC858229FC7DD38854AE2D88D81803C0EBFCD88",
+    "architectures": [
+      "amd64",
+      "arm64"
+    ],
+    "packages": {
+      "docker-ce": "5:29.8.0-1~ubuntu.24.04~noble",
+      "docker-ce-cli": "5:29.8.0-1~ubuntu.24.04~noble",
+      "containerd.io": "2.3.5-1~ubuntu.24.04~noble",
+      "docker-buildx-plugin": "0.37.1-1~ubuntu.24.04~noble",
+      "docker-compose-plugin": "5.5.1-1~ubuntu.24.04~noble"
+    },
+    "conflicting_packages": [
+      "docker.io",
+      "docker-doc",
+      "docker-compose",
+      "docker-compose-v2",
+      "podman-docker",
+      "containerd",
+      "runc"
+    ]
+  }
+}

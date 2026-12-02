@@ -19,6 +19,12 @@ class HarnessDoctorTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.repo = Path(self.tmp.name)
+        service_refs = {"postgres": "postgres:16-alpine", "mqtt-dev": "eclipse-mosquitto:2.0", "reverse-proxy": "nginx:1.27-alpine"}
+        pin_mock = patch.object(doctor, "service_image_pins", side_effect=lambda repo, profile: {
+            name: service_refs[name] for name in doctor.required_services(profile)
+        })
+        pin_mock.start()
+        self.addCleanup(pin_mock.stop)
         for path in (
             "AGENTS.md",
             "docs/agent_harness/workflows/harness-fast-lane.md",
@@ -99,6 +105,26 @@ class HarnessDoctorTests(unittest.TestCase):
         self.assertIn("docker_compose", result["failed_required_checks"])
         self.assertNotIn("esp_idf_image", result["failed_required_checks"])
 
+    def test_service_image_checks_by_profile(self):
+        def missing_postgres(args, *rest):
+            return "postgres:16-alpine" not in args
+        for profile in ("backend", "infra", "all"):
+            with self.subTest(profile=profile):
+                report, _ = self.report(profile=profile, probe=missing_postgres)
+                self.assertIn("postgres_image", report["failed_required_checks"])
+                checks = {entry["check"]: entry["status"] for entry in report["checks"]}
+                self.assertEqual(checks["mqtt_image"], "PASS")
+                self.assertEqual(checks["nginx_image"], "PASS")
+        for profile in ("core", "firmware"):
+            report, _ = self.report(profile=profile)
+            checks = {entry["check"]: entry["status"] for entry in report["checks"]}
+            self.assertEqual(checks["postgres_image"], "SKIP")
+            self.assertEqual(checks["compose_image_pins"], "SKIP")
+        with patch.object(doctor, "service_image_pins", side_effect=ValueError("invalid")):
+            report, _ = self.report(profile="infra")
+        self.assertIn("compose_image_pins", report["failed_required_checks"])
+        self.assertIn("postgres_image", report["failed_required_checks"])
+
     def test_missing_pin_blocks_firmware(self):
         (self.repo / "firmware/esp-idf-version.txt").write_text("v5.4\n")
         result, _ = self.report(profile="firmware")
@@ -152,6 +178,11 @@ class HarnessDoctorTests(unittest.TestCase):
         (self.repo / "backend-go").mkdir()
         (self.repo / "backend-go/go.mod").write_text("module example\n\ngo 1.27.3\n", encoding="utf-8")
 
+        web = self.repo / "clients/web-dashboard"
+        (web / "node_modules").mkdir(parents=True)
+        for name in ("package.json", "package-lock.json", "node_modules/.package-lock.json"):
+            (web / name).write_text("{}\n", encoding="utf-8")
+
         def mock_stdout(argv, timeout=10):
             if Path(argv[0]).name == "go" and argv[1:] == ["version"]:
                 return (0, "go version go1.27.1 linux/amd64")
@@ -184,16 +215,31 @@ class HarnessDoctorTests(unittest.TestCase):
             blocked = doctor.collect(repo=self.repo, profile="backend")
         self.assertIn("go_toolchain", blocked["failed_required_checks"])
 
+    def test_backend_includes_web_infra_and_legacy_aliases(self):
+        backend, _ = self.report(profile="backend")
+        for alias in ("web", "infra"):
+            legacy, _ = self.report(profile=alias)
+            self.assertEqual(backend, legacy)
+        self.assertEqual(backend["profile"], "backend")
+        for check in ("go_pin", "web_lockfile", "web_deps_cache"):
+            self.assertIn(check, backend["failed_required_checks"])
+        by_name = {entry["check"]: entry["status"] for entry in backend["checks"]}
+        self.assertEqual(by_name["esp_idf_image"], "SKIP")
+        self.assertEqual(by_name["docker_compose"], "PASS")
+        self.assertEqual(by_name["postgres_image"], "PASS")
+        self.assertEqual(by_name["mqtt_image"], "PASS")
+        self.assertEqual(by_name["nginx_image"], "PASS")
+
     def test_web_and_firmware_dependency_caches_fail_closed_when_missing(self):
         (self.repo / "clients/web-dashboard").mkdir(parents=True)
         (self.repo / "clients/web-dashboard/package.json").write_text("{}\n", encoding="utf-8")
         (self.repo / "clients/web-dashboard/package-lock.json").write_text("{}\n", encoding="utf-8")
-        web_missing, _ = self.report(profile="web")
+        web_missing, _ = self.report(profile="backend")
         self.assertIn("web_deps_cache", web_missing["failed_required_checks"])
 
         (self.repo / "clients/web-dashboard/node_modules").mkdir()
         (self.repo / "clients/web-dashboard/node_modules/.package-lock.json").write_text("{}\n", encoding="utf-8")
-        web_ok, _ = self.report(profile="web")
+        web_ok, _ = self.report(profile="backend")
         self.assertNotIn("web_deps_cache", web_ok["failed_required_checks"])
 
         (self.repo / "firmware/gateway_master").mkdir(parents=True)
@@ -254,6 +300,66 @@ class HarnessDoctorTests(unittest.TestCase):
         self.assertFalse(payload["ready"])
         self.assertIn("smoke:quality_gates_head", payload["failed_required_checks"])
 
+    def test_onboarding_separates_task_quality_from_environment(self):
+        for gate_rc, env_rc, expected_status, expected_code in (
+            (0, 0, "TASK_QUALITY_PASS", 0),
+            (1, 0, "TASK_QUALITY_BLOCKED", 0),
+            (1, 1, "TASK_QUALITY_BLOCKED", 1),
+            (0, 1, "TASK_QUALITY_PASS", 1),
+            (2, 0, "TASK_QUALITY_NOT_VERIFIED", 1),
+            (None, 0, "TASK_QUALITY_NOT_VERIFIED", 1),
+        ):
+            with self.subTest(gate=gate_rc, env=env_rc):
+                report, _ = self.report()
+                smoke = {"executed": True, "passed": gate_rc == env_rc == 0,
+                         "checks": [
+                             {"smoke": "g0_agent_context", "status": "PASS" if env_rc == 0 else "FAIL", "exit_code": env_rc},
+                             {"smoke": "verify_structure", "status": "PASS", "exit_code": 0},
+                             {"smoke": "quality_gates_head", "status": "PASS" if gate_rc == 0 else "FAIL", "exit_code": gate_rc, "quality_status": expected_status},
+                         ]}
+                stream = io.StringIO()
+                with patch.object(doctor, "collect", return_value=report), \
+                     patch.object(doctor, "run_smoke_checks", return_value=smoke), \
+                     contextlib.redirect_stdout(stream):
+                    code = doctor.main(["--json", "--onboarding"])
+                payload = json.loads(stream.getvalue())
+                self.assertEqual(code, expected_code)
+                self.assertEqual(payload["environment_ready"], env_rc == 0)
+                self.assertEqual(payload["task_quality_status"], expected_status)
+                self.assertEqual(payload["onboarding_ready"], expected_code == 0)
+                self.assertEqual(payload["ready"], gate_rc == env_rc == 0)
+
+    def test_onboarding_requires_complete_environment_smoke(self):
+        report, _ = self.report()
+        smoke = {"executed": True, "passed": True, "checks": [
+            {"smoke": "quality_gates_head", "status": "PASS", "exit_code": 0,
+             "quality_status": "TASK_QUALITY_PASS"}]}
+        result = doctor.classify_readiness(report, smoke)
+        self.assertFalse(result["onboarding_ready"])
+        self.assertIn("smoke:g0_agent_context:missing_or_duplicate", result["environment_failed_checks"])
+
+    def test_quality_gate_status_requires_real_report(self):
+        source = "a" * 40
+        report = {"source_sha": source, "base_sha": source,
+                  "results": [], "ready_to_merge": False, "auto_check": "BLOCKED"}
+        self.assertEqual(doctor.quality_gate_status(1, json.dumps(report)), "TASK_QUALITY_BLOCKED")
+        report["auto_check"] = "AUTO_CHECK_PASS"
+        self.assertEqual(doctor.quality_gate_status(0, json.dumps(report)), "TASK_QUALITY_PASS")
+        for rc, output in ((1, ""), (1, "traceback"), (1, json.dumps(report)),
+                           (0, "{}"), (2, json.dumps(report)), (None, json.dumps(report))):
+            with self.subTest(rc=rc, output=output):
+                self.assertEqual(doctor.quality_gate_status(rc, output), "TASK_QUALITY_NOT_VERIFIED")
+
+    def test_onboarding_never_overrides_failed_required_dependency(self):
+        report, _ = self.report(auth=False)
+        smoke = {"executed": True, "passed": False, "checks": [
+            {"smoke": "quality_gates_head", "status": "FAIL", "exit_code": 1,
+             "quality_status": "TASK_QUALITY_BLOCKED"}]}
+        result = doctor.classify_readiness(report, smoke)
+        self.assertFalse(result["environment_ready"])
+        self.assertFalse(result["onboarding_ready"])
+        self.assertIn("gh_auth_config", result["environment_failed_checks"])
+
     def test_setup_harness_script_valid_and_read_only_by_default(self):
         setup_sh = Path(__file__).resolve().parents[2] / "scripts" / "setup_harness.sh"
         text = setup_sh.read_text(encoding="utf-8")
@@ -262,9 +368,75 @@ class HarnessDoctorTests(unittest.TestCase):
                                     capture_output=True, text=True, check=False)
         self.assertEqual(res.returncode, 0, res.stderr)
 
+    def test_off_path_agy_and_node_version_checks(self):
+        (self.repo / ".go-version").write_text("1.27.3\n", encoding="utf-8")
+        (self.repo / "backend-go").mkdir()
+        (self.repo / "backend-go/go.mod").write_text("module example\n\ngo 1.27.3\n", encoding="utf-8")
+        web = self.repo / "clients/web-dashboard"
+        (web / "node_modules").mkdir(parents=True)
+        for name in ("package.json", "package-lock.json", "node_modules/.package-lock.json"):
+            (web / name).write_text("{}\n", encoding="utf-8")
 
-if __name__ == "__main__":
-    unittest.main()
+        fake_home = Path(self.tmp.name) / "home"
+        lbin = fake_home / ".local" / "bin"
+        lbin.mkdir(parents=True)
+        for exe in ("agy", "node"):
+            p = lbin / exe
+            p.write_text("#!/bin/sh\n", encoding="utf-8")
+            p.chmod(0o755)
+
+        def which_missing(name):
+            if name in ("agy", "node", "npm"):
+                return None
+            return "/usr/bin/" + name
+
+        with patch.object(doctor.Path, "home", return_value=fake_home), \
+             patch.object(doctor.shutil, "which", side_effect=which_missing), \
+             patch.object(doctor, "probe", return_value=True), \
+             patch.object(doctor, "auth_configured", return_value=True), \
+             patch.object(doctor.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = b""
+            report = doctor.collect(repo=self.repo, profile="backend")
+        by_name = {x["check"]: x for x in report["checks"]}
+        self.assertEqual(by_name["agy_cli"]["status"], "WARN")
+        self.assertIn("off-PATH", by_name["agy_cli"]["detail"])
+        self.assertEqual(by_name["node_cli"]["status"], "FAIL")
+        self.assertIn("off-PATH", by_name["node_cli"]["detail"])
+
+        def old_node_stdout(argv, timeout=10):
+            if Path(argv[0]).name == "node" and argv[1:] == ["--version"]:
+                return (0, "v18.19.1\n")
+            if Path(argv[0]).name == "go" and argv[1:] == ["version"]:
+                return (0, "go version go1.27.3 linux/amd64\n")
+            return (1, "")
+
+        with patch.object(doctor.shutil, "which", side_effect=self.which), \
+             patch.object(doctor, "probe", return_value=True), \
+             patch.object(doctor, "probe_stdout", side_effect=old_node_stdout), \
+             patch.object(doctor, "auth_configured", return_value=True), \
+             patch.object(doctor.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = b""
+            old_report = doctor.collect(repo=self.repo, profile="backend")
+        self.assertIn("node_cli", old_report["failed_required_checks"])
+
+        def modern_node_stdout(argv, timeout=10):
+            if Path(argv[0]).name == "node" and argv[1:] == ["--version"]:
+                return (0, "v24.22.3\n")
+            if Path(argv[0]).name == "go" and argv[1:] == ["version"]:
+                return (0, "go version go1.27.3 linux/amd64\n")
+            return (1, "")
+
+        with patch.object(doctor.shutil, "which", side_effect=self.which), \
+             patch.object(doctor, "probe", return_value=True), \
+             patch.object(doctor, "probe_stdout", side_effect=modern_node_stdout), \
+             patch.object(doctor, "auth_configured", return_value=True), \
+             patch.object(doctor.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = b""
+            ok_report = doctor.collect(repo=self.repo, profile="backend")
+        self.assertNotIn("node_cli", ok_report["failed_required_checks"])
 
 
 if __name__ == "__main__":

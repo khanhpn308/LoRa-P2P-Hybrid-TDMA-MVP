@@ -13,14 +13,37 @@ cd ~/projects/iot/LoRa-P2P-Hybrid-TDMA-MVP
 bash scripts/setup_harness.sh
 ```
 
-Trong terminal tương tác, nếu phát hiện thiếu Harness MCP và đã có Codex/AGY, script đề xuất plan MCP và yêu cầu nhập `INSTALL MCP` trước khi cài SDK/cấu hình MCP. Nếu từ chối, script chỉ chạy diagnostics. Trong chế độ noninteractive hoặc `--json`, mọi bước mặc định vẫn read-only, không cài package, sửa Git, gọi sudo, khởi động container hoặc yêu cầu token. Kết quả `READY` chứng tỏ **các điều kiện local cho role core** đã được phát hiện; không bảo đảm credentials còn hợp lệ trên GitHub, agent có Full Access, worker isolation, hay E2E task PASS.
+Lệnh mặc định luôn là diagnostics read-only, kể cả terminal tương tác; không tự đề xuất/cài MCP, package, sửa Git, gọi sudo hoặc khởi động container. Dùng flag tường minh `--install-mcp` khi cần MCP. Kết quả `READY` chứng tỏ **các điều kiện local cho role core** đã được phát hiện; không bảo đảm credentials còn hợp lệ trên GitHub, agent có Full Access, worker isolation, hay E2E task PASS.
+
+### Bootstrap máy mới (Issue #472 — core-first)
+
+Trên Ubuntu 24.04 / WSL2, sau khi cài Git và clone checkout tin cậy:
+
+```bash
+sudo apt-get update && sudo apt-get install -y git
+mkdir -p ~/projects/iot
+cd ~/projects/iot
+git clone https://github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP.git
+cd LoRa-P2P-Hybrid-TDMA-MVP
+bash scripts/setup_harness.sh --bootstrap
+```
+
+Wizard chọn provider, profile và MCP; hiển thị kế hoạch theo manifest đã track (`scripts/harness_bootstrap_manifest.json`), yêu cầu nhập `INSTALL` trước khi cài (bỏ khoảng trắng đầu/cuối; nhập sai sẽ được hỏi lại; `n` để hủy). Core packages lấy từ nguồn apt của máy. Codex thiếu (`0.172.0`) và AGY thiếu (`1.5.21`) được tải từ URL chính thức đã pin, xác minh SHA-256 (kèm SHA-512 với AGY) và cài user-local tại `~/.local/bin/{codex,agy}` (Linux `x86_64`/`aarch64`); không dùng `curl | bash` và không tự nâng cấp provider đã có. GitHub login do người dùng xác nhận (`LOGIN`); provider login qua CLI khi khởi động. MCP dùng installer opt-in hiện hữu. Doctor + environment smoke phải pass trước khi đề nghị launch; current-worktree Quality Gates được báo độc lập bằng chế độ `--onboarding`.
+
+**Version pinning:** với firmware/backend/all, wizard đọc pin từ `firmware/esp-idf-version.txt`, `.go-version`, `deploy/compose.yaml` và đối chiếu `backend-go/go.mod` tại HEAD sạch (các file pin và `scripts/harness_bootstrap_manifest.json` không được sửa local). Chỉ đề xuất `docker pull` image đúng tag còn thiếu; nếu Go host đúng pin, không cần tải Go image. Hiển thị kế hoạch trước `INSTALL` (hoặc `PULL` riêng sau khi khởi động Docker mới cài), không dùng `latest`; Docker tag không phải digest lock. Nếu MCP tùy chọn lỗi, nhập `SKIP` để tiếp tục kiểm tra mà không ghi đè cấu hình. Không đánh dấu MCP PASS khi bỏ qua.
+
+Với `firmware` hoặc `all`, wizard tải cache của `gateway_master` và `sensor_node` trong bản sao tạm bằng ESP-IDF v6.1. Cache chỉ được đưa vào checkout sau khi xác minh hash thành phần và đối chiếu lockfile từng byte. Với `backend` hoặc `all`, wizard dùng `npm ci` với lockfile đã track, kiểm tra engine và tắt lifecycle scripts trong thư mục tạm. Wizard kiểm tra cache đã có ở chế độ offline và giữ nguyên dữ liệu. Nếu cache lệch lockfile hoặc lỗi, wizard dừng để bạn kiểm tra và chuyển cache ra ngoài trước khi chạy lại.
+
+**Docker Engine/Compose và Node/npm:** Wizard giữ nguyên Docker Engine/Desktop đang hoạt động và runtime Node.js 22+ + npm tương thích đã có (ví dụ Node 22.x hoặc 24.x), không ghi đè hay hạ cấp. Khi thiếu Docker trên Ubuntu 24.04 (`amd64`/`arm64`), wizard kiểm tra không có gói xung đột (`docker.io`, `podman-docker`, v.v.), cấu hình repo chính thức của Docker với GPG key đã pin SHA-256/fingerprint và cài các phiên bản `docker-ce`/`docker-ce-cli`/`containerd.io`/`docker-buildx-plugin`/`docker-compose-plugin` trong manifest. Khi cài mới Docker Engine, Installation Plan thông báo rõ trước `INSTALL` rằng sau khi cài đặt gói, wizard sẽ tự động kích hoạt `containerd.service` và `docker.service` qua `systemd` (nếu `systemd` đang hoạt động); nếu Docker đã có sẵn mà daemon chưa chạy thì vẫn hỏi xác nhận `DAEMON` riêng để bảo toàn môi trường hiện tại. Thêm user vào nhóm `docker` có quyền tương đương root (`DOCKER_GROUP`) luôn hỏi xác nhận riêng; không bao giờ `chmod 666 /var/run/docker.sock` hay tự restart WSL. Khi thiếu Node/npm trong profile `backend`/`all`, wizard cài user-local Node `v22.23.5` (kèm npm `10.9.9`) đã xác minh SHA-256 vào `~/.local/share/lora-harness/` và link vào `~/.local/bin/{node,npm,npx}` để tương thích trực tiếp với host verification (`check.py`). Nếu cấu hình MCP xung đột, giữ cấu hình hiện tại và nhập `SKIP` để tiếp tục với MCP ở trạng thái `NOT_VERIFIED`. Wizard yêu cầu một môi trường SDK MCP 2.3.0 đã có vì bộ cài hiện hữu chỉ pin phiên bản trực tiếp. Live native capabilities và E2E trên máy khác cần kiểm chứng riêng.
+
+Profile `backend` gộp Go Backend, Web Dashboard (Node/npm, package-lock và node_modules) và Infrastructure (Docker/Compose, PostgreSQL/MQTT/Nginx image cache). Nếu máy mới chưa có Python, wizard xin xác nhận riêng (`INSTALL`) trước khi cài `python3` từ Ubuntu để đọc manifest/pin. `web` và `infra` là alias tương thích, đều có phạm vi kiểm tra đầy đủ của `backend`. Các profile chính: `core`, `firmware`, `backend`, `all`.
 
 Nếu cần kiểm tra môi trường theo vai trò:
 
 ```bash
 bash scripts/setup_harness.sh --profile core       # Git, Python, gh, Agent, SOP
 bash scripts/setup_harness.sh --profile firmware   # Core + Docker + local ESP-IDF v6.1 image
-bash scripts/setup_harness.sh --profile infra      # Core + Docker engine + Compose
+bash scripts/setup_harness.sh --profile backend    # Core + Go + Web + Docker/Compose + PostgreSQL/MQTT/Nginx images
 bash scripts/setup_harness.sh --profile all --json # Kết quả máy đọc được
 ```
 
@@ -30,7 +53,9 @@ Chỉ khi chấp nhận dùng mạng để kiểm tra GitHub session:
 bash scripts/setup_harness.sh --check-auth
 ```
 
-**Exit codes:** 0 khi mọi `required` check PASS; 1 khi thiếu/sai required check; 2 nếu CLI args không hợp lệ. `WARN` không làm block, `SKIP` là chưa chạy, không phải PASS. `--json` có các trường `schema_version`, `profile`, `ready`, `failed_required_checks`, `checks` và `limitations`.
+**Onboarding và Task Quality:** `bash scripts/setup_harness.sh --profile all --check-auth --onboarding` chạy cùng smoke checks như `--smoke` nhưng phân loại kết quả. `ENVIRONMENT_READY` chỉ khi dependencies, G0, structure và toolchain smoke (nếu áp dụng) PASS. `TASK_QUALITY_BLOCKED` (quality runner exit 1 kèm JSON verdict hợp lệ cho HEAD) không làm fail onboarding, nhưng vẫn block task acceptance; lỗi runner khác hoặc thiếu kết quả (`TASK_QUALITY_NOT_VERIFIED`) vẫn block onboarding. `--smoke` giữ nguyên exit code nghiêm ngặt. JSON giữ `ready` và `failed_required_checks` nghiêm ngặt, bổ sung `environment_ready`, `environment_failed_checks`, `task_quality_status`, `onboarding_ready`. `ONBOARDING_READY` không phải `AUTO_CHECK_PASS` hoặc quyền bypass Quality Gates.
+
+**Exit codes:** 0 khi mọi `required` check PASS trong mode nghiêm ngặt, hoặc `onboarding_ready` trong mode `--onboarding`; 1 khi mode tương ứng bị block; 2 nếu CLI args không hợp lệ. `WARN` không làm block, `SKIP` là chưa chạy, không phải PASS. `--json` có các trường `schema_version`, `profile`, `ready`, `failed_required_checks`, `checks` và `limitations`.
 
 ## 2. Cài core tools có xác nhận, không tự ý thay đổi máy
 
@@ -53,7 +78,7 @@ Dùng user bình thường của WSL/Linux. Doctor mặc định chỉ phát hi�
 
 ## 3. Cấu hình Harness MCP cho Codex + AGY (tùy chọn)
 
-Sau khi cài Codex và/hoặc AGY, chạy lại lệnh setup thông thường để nhận plan và xác nhận một lần. Hoặc chủ động yêu cầu:
+Sau khi cài Codex và/hoặc AGY, chọn MCP trong wizard `--bootstrap` hoặc chủ động yêu cầu:
 
 ```bash
 bash scripts/setup_harness.sh --install-mcp
@@ -111,8 +136,8 @@ Thành viên mở **GitHub Issue → Harness onboarding checklist** khi cần gh
 
 ```bash
 bash -n scripts/setup_harness.sh
-python3 -m py_compile scripts/harness_doctor.py
-python3 -m unittest discover -s tests/agent_harness -p test_harness_doctor.py -v
+python3 -m py_compile scripts/harness_doctor.py scripts/harness_bootstrap.py
+python3 -m unittest tests/agent_harness/test_harness_doctor.py tests/agent_harness/test_harness_bootstrap.py -v
 python3 scripts/harness_doctor.py --profile core --json
 git diff --check
 ```
