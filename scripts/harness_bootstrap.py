@@ -12,6 +12,11 @@ import sys
 import tempfile
 
 COMPOSE_PATH = "deploy/compose.yaml"
+MANIFEST_PATH = "scripts/harness_bootstrap_manifest.json"
+_ARCH_ALIASES = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_SHA512_RE = re.compile(r"^[0-9a-f]{128}$")
+_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:/+~=-]+$")
 SERVICE_REPOS = {
     "postgres": "postgres",
     "mqtt-dev": "eclipse-mosquitto",
@@ -69,28 +74,136 @@ def parse_service_images(text: str, services: tuple[str, ...]) -> dict[str, str]
     return {name: found[name] for name in services}
 
 
-def service_image_pins(repo: Path, profile: str) -> dict[str, str]:
-    services = required_services(profile)
-    if not services:
-        return {}
+def read_tracked_file(repo: Path, relative: str, *, label: str) -> bytes:
     root = repo.resolve()
-    path = root / COMPOSE_PATH
+    path = root / relative
     try:
         if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
-            raise ValueError("Compose pin file missing or symlinked")
+            raise ValueError(f"{label} missing or symlinked")
         if path.stat().st_size > 262144:
-            raise ValueError("Compose pin file exceeds size limit")
+            raise ValueError(f"{label} exceeds size limit")
         current = path.read_bytes()
         result = subprocess.run(
-            ["git", "-C", str(root), "show", "HEAD:" + COMPOSE_PATH],
+            ["git", "-C", str(root), "show", "HEAD:" + relative],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, timeout=10, check=False,
         )
         if result.returncode != 0 or result.stdout != current:
-            raise ValueError("Compose pin file is not identical to HEAD")
+            raise ValueError(f"{label} is not identical to HEAD")
+        return current
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError(f"Cannot safely read tracked {label}") from exc
+
+
+def service_image_pins(repo: Path, profile: str) -> dict[str, str]:
+    services = required_services(profile)
+    if not services:
+        return {}
+    try:
+        current = read_tracked_file(repo, COMPOSE_PATH, label="Compose pin file")
         return parse_service_images(current.decode("utf-8"), services)
-    except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
+    except UnicodeError as exc:
         raise ValueError("Cannot safely read tracked Compose image pins") from exc
+
+
+def _require_safe_token(value: object, name: str) -> str:
+    if not isinstance(value, str) or not value or not _SAFE_TOKEN_RE.fullmatch(value):
+        raise ValueError(f"Invalid manifest field: {name}")
+    return value
+
+
+def load_install_manifest(repo: Path) -> dict:
+    raw = read_tracked_file(repo, MANIFEST_PATH, label="Bootstrap manifest")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, ValueError) as exc:
+        raise ValueError("Invalid bootstrap manifest JSON") from exc
+    if not isinstance(data, dict) or data.get("schema_version") != 1:
+        raise ValueError("Unsupported bootstrap manifest schema")
+    return data
+
+
+def resolve_artifact_spec(manifest: dict, tool: str, machine_arch: str) -> dict[str, str]:
+    if tool not in ("codex", "agy", "node"):
+        raise ValueError(f"Unsupported manifest tool: {tool}")
+    arch = _ARCH_ALIASES.get(machine_arch)
+    if not arch:
+        raise ValueError(f"Unsupported architecture for {tool}: {machine_arch}")
+    entry = manifest.get(tool)
+    if not isinstance(entry, dict):
+        raise ValueError(f"Missing manifest section for {tool}")
+    version = _require_safe_token(entry.get("version"), f"{tool}.version")
+    artifacts = entry.get("artifacts")
+    if not isinstance(artifacts, dict) or not isinstance(artifacts.get(arch), dict):
+        raise ValueError(f"Missing {tool} artifact pin for {arch}")
+    art = artifacts[arch]
+    url = _require_safe_token(art.get("url"), f"{tool}.{arch}.url")
+    if not url.startswith("https://"):
+        raise ValueError(f"Non-HTTPS URL for {tool}")
+    sha256 = _require_safe_token(art.get("sha256"), f"{tool}.{arch}.sha256")
+    if not _SHA256_RE.fullmatch(sha256):
+        raise ValueError(f"Invalid SHA-256 for {tool}")
+    sha512 = ""
+    if "sha512" in art and art["sha512"]:
+        sha512 = _require_safe_token(art.get("sha512"), f"{tool}.{arch}.sha512")
+        if not _SHA512_RE.fullmatch(sha512):
+            raise ValueError(f"Invalid SHA-512 for {tool}")
+    target_key = "top_dir" if tool == "node" else "archive_member"
+    target = _require_safe_token(art.get(target_key), f"{tool}.{arch}.{target_key}")
+    if ".." in Path(target).parts or "/" in target:
+        raise ValueError(f"Unsafe archive target for {tool}")
+    return {"version": version, "url": url, "sha256": sha256, "sha512": sha512, "target": target}
+
+
+def resolve_docker_spec(manifest: dict, deb_arch: str) -> dict[str, object]:
+    entry = manifest.get("docker_ubuntu_24_04")
+    if not isinstance(entry, dict):
+        raise ValueError("Missing Docker manifest section")
+    arches = entry.get("architectures")
+    if not isinstance(arches, list) or deb_arch not in arches:
+        raise ValueError(f"Unsupported Docker Ubuntu 24.04 architecture: {deb_arch}")
+    repo_uri = _require_safe_token(entry.get("repo_uri"), "docker.repo_uri")
+    if not repo_uri.startswith("https://"):
+        raise ValueError("Non-HTTPS Docker APT repository URI")
+    suite = _require_safe_token(entry.get("suite"), "docker.suite")
+    component = _require_safe_token(entry.get("component"), "docker.component")
+    gpg_url = _require_safe_token(entry.get("gpg_url"), "docker.gpg_url")
+    if not gpg_url.startswith("https://"):
+        raise ValueError("Non-HTTPS Docker GPG URL")
+    gpg_sha256 = _require_safe_token(entry.get("gpg_sha256"), "docker.gpg_sha256")
+    if not _SHA256_RE.fullmatch(gpg_sha256):
+        raise ValueError("Invalid Docker GPG SHA-256")
+    gpg_fp = _require_safe_token(entry.get("gpg_fingerprint"), "docker.gpg_fingerprint")
+    if not re.fullmatch(r"[0-9A-F]{40}", gpg_fp):
+        raise ValueError("Invalid Docker GPG fingerprint")
+    pkgs_raw = entry.get("packages")
+    if not isinstance(pkgs_raw, dict) or not pkgs_raw:
+        raise ValueError("Missing Docker pinned packages")
+    required_pkgs = ("docker-ce", "docker-ce-cli", "containerd.io",
+                     "docker-buildx-plugin", "docker-compose-plugin")
+    if any(pkg not in pkgs_raw for pkg in required_pkgs):
+        raise ValueError("Incomplete Docker pinned package set")
+    packages = []
+    for pkg, ver in pkgs_raw.items():
+        _require_safe_token(pkg, f"docker.packages.{pkg}")
+        _require_safe_token(ver, f"docker.packages.{pkg}.version")
+        if ver == "latest":
+            raise ValueError("Unpinned latest Docker package")
+        packages.append(f"{pkg}={ver}")
+    conflicts_raw = entry.get("conflicting_packages", [])
+    if not isinstance(conflicts_raw, list):
+        raise ValueError("Invalid Docker conflicting_packages list")
+    conflicts = [_require_safe_token(c, "docker.conflicting_packages") for c in conflicts_raw]
+    return {
+        "repo_uri": repo_uri,
+        "suite": suite,
+        "component": component,
+        "gpg_url": gpg_url,
+        "gpg_sha256": gpg_sha256,
+        "gpg_fingerprint": gpg_fp,
+        "packages": packages,
+        "conflicting_packages": conflicts,
+    }
 
 
 WEB = Path("clients/web-dashboard")
@@ -295,13 +408,38 @@ def hydrate_cache(repo: Path, name: str) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True, type=Path)
-    parser.add_argument("--profile", required=True, choices=(*PROFILE_SERVICES, "web", "infra"))
+    parser.add_argument("--profile", choices=(*PROFILE_SERVICES, "web", "infra"))
+    parser.add_argument("--arch")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--cache-plan", action="store_true")
     mode.add_argument("--hydrate-cache", choices=CACHES)
+    mode.add_argument("--manifest-tool", choices=("codex", "agy", "node"))
+    mode.add_argument("--manifest-docker", action="store_true")
     args = parser.parse_args()
     try:
         repo = args.repo.resolve(strict=True)
+        if args.manifest_tool:
+            if not args.arch:
+                raise ValueError("--arch is required with --manifest-tool")
+            spec = resolve_artifact_spec(load_install_manifest(repo), args.manifest_tool, args.arch)
+            for key in ("version", "url", "sha256", "sha512", "target"):
+                print(spec[key])
+            return 0
+        if args.manifest_docker:
+            if not args.arch:
+                raise ValueError("--arch is required with --manifest-docker")
+            spec = resolve_docker_spec(load_install_manifest(repo), args.arch)
+            print(spec["repo_uri"])
+            print(spec["suite"])
+            print(spec["component"])
+            print(spec["gpg_url"])
+            print(spec["gpg_sha256"])
+            print(spec["gpg_fingerprint"])
+            print(" ".join(spec["packages"]))
+            print(" ".join(spec["conflicting_packages"]))
+            return 0
+        if not args.profile:
+            raise ValueError("--profile is required")
         selected = selected_caches(args.profile)
         if args.cache_plan:
             head = checkout_head(repo) if selected else ""

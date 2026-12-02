@@ -279,9 +279,16 @@ def collect(repo: Path = ROOT, profile: str = "core",
         add("codex_cli", False, False, "", "Codex CLI not found",
             "Install via the provider's official instructions if you choose Codex.")
 
-    add("agy_cli", bool(agy), False,
-        "AGY CLI found", "AGY CLI not found",
-        "Install via official instructions if you choose AGY.")
+    agy_off_path = None if agy else _find_off_path_binary(Path.home() / ".local" / "bin" / "agy")
+    if agy:
+        add("agy_cli", True, False, "AGY CLI found on PATH", "")
+    elif agy_off_path:
+        add("agy_cli", False, False, "",
+            f"AGY CLI not on PATH (found off-PATH at {agy_off_path})",
+            "Add ~/.local/bin to PATH if invoking AGY CLI.")
+    else:
+        add("agy_cli", False, False, "", "AGY CLI not found",
+            "Run 'bash scripts/setup_harness.sh --bootstrap' or install via official instructions if you choose AGY.")
     ai_ok = bool(codex or agy)
     add("ai_provider", ai_ok, True,
         "At least one AI CLI present on PATH", "Neither codex nor agy is available on PATH",
@@ -449,9 +456,28 @@ def collect(repo: Path = ROOT, profile: str = "core",
             "Verify checkout integrity for clients/web-dashboard.")
         node_bin = shutil.which("node")
         npm_bin = shutil.which("npm")
-        add("node_cli", bool(node_bin) and bool(npm_bin), True,
-            "Node.js and npm available", "Node.js or npm missing on PATH",
-            "Install pinned Node.js runtime before running web checks.")
+        node_off_path = None if node_bin else _find_off_path_binary(Path.home() / ".local" / "bin" / "node")
+        if node_bin and npm_bin:
+            rc_node, node_out = probe_stdout([node_bin, "--version"], timeout=10)
+            node_ver_match = re.match(r"^v(\d+)\.", node_out.strip()) if rc_node == 0 else None
+            if node_ver_match and int(node_ver_match.group(1)) < 22:
+                add("node_cli", False, True, "",
+                    f"Node.js {node_out.strip()} is older than required v22+",
+                    "Install Node.js 22+ before running web checks.")
+            else:
+                detail = (
+                    f"Node.js ({node_out.strip()}) and npm available"
+                    if node_ver_match else "Node.js and npm available"
+                )
+                add("node_cli", True, True, detail, "", "")
+        elif node_off_path:
+            add("node_cli", False, True, "",
+                f"Node.js not on PATH (found off-PATH at {node_off_path})",
+                "Add ~/.local/bin to PATH before running web checks.")
+        else:
+            add("node_cli", False, True, "",
+                "Node.js or npm missing on PATH",
+                "Run 'bash scripts/setup_harness.sh --bootstrap' or install pinned Node.js 22+ runtime before running web checks.")
         node_mods = web_dir / "node_modules"
         web_deps_ok = node_mods.is_dir() and any(node_mods.iterdir())
         add("web_deps_cache", web_deps_ok, True,

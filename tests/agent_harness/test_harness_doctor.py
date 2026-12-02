@@ -368,9 +368,75 @@ class HarnessDoctorTests(unittest.TestCase):
                                     capture_output=True, text=True, check=False)
         self.assertEqual(res.returncode, 0, res.stderr)
 
+    def test_off_path_agy_and_node_version_checks(self):
+        (self.repo / ".go-version").write_text("1.27.3\n", encoding="utf-8")
+        (self.repo / "backend-go").mkdir()
+        (self.repo / "backend-go/go.mod").write_text("module example\n\ngo 1.27.3\n", encoding="utf-8")
+        web = self.repo / "clients/web-dashboard"
+        (web / "node_modules").mkdir(parents=True)
+        for name in ("package.json", "package-lock.json", "node_modules/.package-lock.json"):
+            (web / name).write_text("{}\n", encoding="utf-8")
 
-if __name__ == "__main__":
-    unittest.main()
+        fake_home = Path(self.tmp.name) / "home"
+        lbin = fake_home / ".local" / "bin"
+        lbin.mkdir(parents=True)
+        for exe in ("agy", "node"):
+            p = lbin / exe
+            p.write_text("#!/bin/sh\n", encoding="utf-8")
+            p.chmod(0o755)
+
+        def which_missing(name):
+            if name in ("agy", "node", "npm"):
+                return None
+            return "/usr/bin/" + name
+
+        with patch.object(doctor.Path, "home", return_value=fake_home), \
+             patch.object(doctor.shutil, "which", side_effect=which_missing), \
+             patch.object(doctor, "probe", return_value=True), \
+             patch.object(doctor, "auth_configured", return_value=True), \
+             patch.object(doctor.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = b""
+            report = doctor.collect(repo=self.repo, profile="backend")
+        by_name = {x["check"]: x for x in report["checks"]}
+        self.assertEqual(by_name["agy_cli"]["status"], "WARN")
+        self.assertIn("off-PATH", by_name["agy_cli"]["detail"])
+        self.assertEqual(by_name["node_cli"]["status"], "FAIL")
+        self.assertIn("off-PATH", by_name["node_cli"]["detail"])
+
+        def old_node_stdout(argv, timeout=10):
+            if Path(argv[0]).name == "node" and argv[1:] == ["--version"]:
+                return (0, "v18.19.1\n")
+            if Path(argv[0]).name == "go" and argv[1:] == ["version"]:
+                return (0, "go version go1.27.3 linux/amd64\n")
+            return (1, "")
+
+        with patch.object(doctor.shutil, "which", side_effect=self.which), \
+             patch.object(doctor, "probe", return_value=True), \
+             patch.object(doctor, "probe_stdout", side_effect=old_node_stdout), \
+             patch.object(doctor, "auth_configured", return_value=True), \
+             patch.object(doctor.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = b""
+            old_report = doctor.collect(repo=self.repo, profile="backend")
+        self.assertIn("node_cli", old_report["failed_required_checks"])
+
+        def modern_node_stdout(argv, timeout=10):
+            if Path(argv[0]).name == "node" and argv[1:] == ["--version"]:
+                return (0, "v24.22.3\n")
+            if Path(argv[0]).name == "go" and argv[1:] == ["version"]:
+                return (0, "go version go1.27.3 linux/amd64\n")
+            return (1, "")
+
+        with patch.object(doctor.shutil, "which", side_effect=self.which), \
+             patch.object(doctor, "probe", return_value=True), \
+             patch.object(doctor, "probe_stdout", side_effect=modern_node_stdout), \
+             patch.object(doctor, "auth_configured", return_value=True), \
+             patch.object(doctor.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = b""
+            ok_report = doctor.collect(repo=self.repo, profile="backend")
+        self.assertNotIn("node_cli", ok_report["failed_required_checks"])
 
 
 if __name__ == "__main__":
