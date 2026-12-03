@@ -111,9 +111,7 @@ bootstrap() (
   [ -t 0 ] && [ -t 1 ] || fail "--bootstrap requires an interactive terminal"
   [ "$EUID" -ne 0 ] || fail "Run bootstrap as your normal Linux/WSL user, not root"
   linux_info="$(detect_linux_platform /etc/os-release)" || exit $?
-  IFS=$'\t' read -r os_id os_version_id os_codename <<< "$linux_info"
-  [ "$os_version_id" = "-" ] && os_version_id=""
-  [ "$os_codename" = "-" ] && os_codename=""
+  IFS='|' read -r os_id os_version_id os_codename <<< "$linux_info"
   command -v git >/dev/null || fail "Install Git and clone the trusted repository first"
   [ "$(git -C "$ROOT" rev-parse --show-toplevel)" = "$ROOT" ] || fail "Run from a trusted repository checkout"
   for v in LORA_ALLOW_PROD_DB LORA_ALLOW_RF_TX; do
@@ -140,7 +138,7 @@ bootstrap() (
 
   if ! command -v python3 >/dev/null; then
     if [ "$os_id" = "ubuntu" ] && [ -n "$os_version_id" ] && command -v apt-get >/dev/null &&
-       grep -Eq "\"$os_version_id\"[[:space:]]*:" "$ROOT/scripts/harness_bootstrap_manifest.json"; then
+       sed -n '/"supported_platforms"/,/"codex"/p' "$ROOT/scripts/harness_bootstrap_manifest.json" | grep -Fq "\"$os_version_id\":"; then
       printf 'Preliminary plan: install Ubuntu python3 to read tracked bootstrap manifest/pins (network/sudo).\n'
       confirm_action INSTALL "Approve Python prerequisite" || fail "Cancelled; no packages changed"
       command -v sudo >/dev/null || fail "sudo unavailable"
@@ -527,7 +525,7 @@ detect_linux_platform() {
   done < "$os_release_path"
   [ -n "$os_id" ] ||
     fail "Invalid os-release ($os_release_path): missing ID"
-  printf '%s\t%s\t%s\n' "$os_id" "${version_id:--}" "${codename:--}"
+  printf '%s|%s|%s\n' "$os_id" "$version_id" "$codename"
 }
 
 read_platform_detection() {
@@ -803,7 +801,7 @@ _validate_docker_sources_deb822() {
   local sources_file="$1" expected_suite="$2" expected_uri="${3:-}" expected_component="${4:-}" expected_keyring="${5:-}"
   local line trimmed key val current_key=""
   local stanza_count=0 has_fields=0
-  local st_suites="" st_uris="" st_components="" st_signed_by=""
+  local st_suites="" st_uris="" st_components="" st_signed_by="" st_seen_keys=" "
 
   while IFS= read -r line || [ -n "$line" ]; do
     line="${line%$'\r'}"
@@ -822,6 +820,7 @@ _validate_docker_sources_deb822() {
         st_uris=""
         st_components=""
         st_signed_by=""
+        st_seen_keys=" "
       fi
       continue
     fi
@@ -844,6 +843,10 @@ _validate_docker_sources_deb822() {
     key="${BASH_REMATCH[1],,}"
     val="${BASH_REMATCH[2]}"
     val="${val%"${val##*[![:space:]]}"}"
+    if [[ "$st_seen_keys" == *" $key "* ]]; then
+      block "Existing $sources_file has duplicate DEB822 field '$key' in stanza; inspect it rather than overwriting."
+    fi
+    st_seen_keys="${st_seen_keys}${key} "
     has_fields=1
     current_key="$key"
     case "$key" in

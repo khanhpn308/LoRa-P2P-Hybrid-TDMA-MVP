@@ -950,10 +950,11 @@ class ManifestAndProvisioningTests(unittest.TestCase):
             self.assertEqual(status, "FAIL")
             self.assertIn("noble", detail)
 
-            # Mixed suites (noble resolute or multi-line) -> FAIL.
+            # Mixed suites (noble resolute, multi-line, multi-stanza, or duplicate key in stanza) -> FAIL.
             for mixed in (
                 "Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSuites: noble resolute\nComponents: stable\n",
                 "Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSuites:\n resolute\n noble\nComponents: stable\n",
+                "Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSuites: noble\nSuites: resolute\nComponents: stable\n",
                 "Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSuites: resolute\nComponents: stable\n\n"
                 "Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSuites: noble\nComponents: stable\n",
             ):
@@ -1010,8 +1011,24 @@ class ManifestAndProvisioningTests(unittest.TestCase):
                 capture_output=True, text=True, timeout=5, check=False,
             )
             self.assertEqual(res_26.returncode, 0, res_26.stderr)
-            self.assertEqual(res_26.stdout.strip(), "ubuntu\t26.04\tresolute")
+            self.assertEqual(res_26.stdout.strip(), "ubuntu|26.04|resolute")
             self.assertFalse(pwn.exists(), "os-release parsing must never execute shell expansions")
+
+            # Empty VERSION_ID with non-empty VERSION_CODENAME must not shift fields under read.
+            empty_ver = tdir / "os-release-empty-ver"
+            empty_ver.write_text('ID=debian\nVERSION_ID=""\nVERSION_CODENAME=sid\n', encoding="utf-8")
+            res_empty_ver = subprocess.run(
+                [
+                    "bash", "-c",
+                    helpers
+                    + f'\ninfo="$(detect_linux_platform "{empty_ver}")"\n'
+                    + 'IFS="|" read -r os_id ver code <<< "$info"\n'
+                    + 'printf "id=%s;ver=%s;code=%s\\n" "$os_id" "$ver" "$code"\n',
+                ],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            self.assertEqual(res_empty_ver.returncode, 0, res_empty_ver.stderr)
+            self.assertEqual(res_empty_ver.stdout.strip(), "id=debian;ver=;code=sid")
 
             # Use a clean git-committed temp repo so load_install_manifest validates tracked HEAD.
             t_repo = tdir / "repo"
@@ -1103,6 +1120,7 @@ class ManifestAndProvisioningTests(unittest.TestCase):
             for bad_content in (
                 "Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSuites: noble\nComponents: stable\n",
                 "Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSuites: noble resolute\nComponents: stable\n",
+                "Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSuites: noble\nSuites: resolute\nComponents: stable\n",
                 "# Suites: resolute\n",
             ):
                 src.write_text(bad_content, encoding="utf-8")

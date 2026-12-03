@@ -420,12 +420,33 @@ def load_supported_platforms(
     return DEFAULT_SUPPORTED_PLATFORMS, "fallback_defaults"
 
 
+PLATFORM_CAPABILITY_CHECKS = frozenset({
+    "os_platform",
+    "filesystem_boundaries",
+    "python",
+    "git",
+    "git_clean_filters",
+    "agents_context_integrity",
+    "gh",
+    "ai_provider",
+    "env_isolation",
+    "codegraph_cli",
+    "docker_apt_sources",
+    "docker_cli",
+    "docker_daemon",
+    "docker_compose",
+    "go_toolchain",
+    "node_cli",
+})
+
+
 def classify_platform_support(
     platform_info: dict[str, object],
     failed_required_checks: list[str],
 ) -> str:
     """Classify runtime support into FULLY_SUPPORTED, COMPATIBILITY_MODE, NOT_VERIFIED, or UNSUPPORTED."""
-    if not platform_info.get("compatible", False) or failed_required_checks:
+    platform_failures = [c for c in failed_required_checks if c in PLATFORM_CAPABILITY_CHECKS]
+    if not platform_info.get("compatible", False) or platform_failures:
         return "UNSUPPORTED"
     if platform_info.get("manifest_approved", False):
         return "FULLY_SUPPORTED" if platform_info.get("live_verified", False) else "NOT_VERIFIED"
@@ -694,6 +715,8 @@ def validate_docker_sources_file(
         key = key.strip().lower()
         if not re.fullmatch(r"[a-z0-9-]+", key):
             return ("FAIL", f"Invalid DEB822 field name in {docker_sources}")
+        if key in current:
+            return ("FAIL", f"Duplicate DEB822 field '{key}' in {docker_sources}")
         current[key] = val.strip()
         last_key = key
     if current:

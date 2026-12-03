@@ -707,6 +707,28 @@ class HarnessDoctorTests(unittest.TestCase):
                 (self.apt_sources_dir / "docker.list").unlink()
 
     def test_compatibility_mode_and_unsupported_platforms(self):
+        # Ubuntu 24.04 x86_64 with unhydrated repo caches remains FULLY_SUPPORTED at platform level while ready=False.
+        (self.repo / ".go-version").write_text("1.27.3\n", encoding="utf-8")
+        (self.repo / "backend-go").mkdir(exist_ok=True)
+        (self.repo / "backend-go/go.mod").write_text("module example\n\ngo 1.27.3\n", encoding="utf-8")
+        (self.repo / "clients/web-dashboard").mkdir(parents=True, exist_ok=True)
+        (self.repo / "clients/web-dashboard/package.json").write_text("{}\n", encoding="utf-8")
+        (self.repo / "clients/web-dashboard/package-lock.json").write_text("{}\n", encoding="utf-8")
+
+        def ok_all_stdout(argv, timeout=10, *, max_output=8192):
+            if Path(argv[0]).name == "node" and argv[1:] == ["--version"]:
+                return (0, "v22.23.5\n")
+            if Path(argv[0]).name == "go" and argv[1:] == ["version"]:
+                return (0, "go version go1.27.3 linux/amd64\n")
+            return self._healthy_codegraph_stdout(argv, timeout=timeout, max_output=max_output)
+
+        self.os_release_file.write_text('ID=ubuntu\nVERSION_ID="24.04"\nVERSION_CODENAME=noble\n', encoding="utf-8")
+        with patch("harness_bootstrap.platform.machine", return_value="x86_64"):
+            unhydrated_24, _ = self.report(profile="all", probe_stdout=ok_all_stdout)
+        self.assertFalse(unhydrated_24["ready"])
+        self.assertEqual(unhydrated_24["failed_required_checks"], ["web_deps_cache"])
+        self.assertEqual(unhydrated_24["platform_support_status"], "FULLY_SUPPORTED")
+
         # Unmanifested Linux distros pass when required capabilities pass -> COMPATIBILITY_MODE.
         for label, content in (
             ("debian_12", 'ID=debian\nVERSION_ID="12"\nVERSION_CODENAME=bookworm\n'),
@@ -723,6 +745,18 @@ class HarnessDoctorTests(unittest.TestCase):
                 by_name = {c["check"]: c["status"] for c in rep["checks"]}
                 self.assertEqual(by_name["os_platform"], "PASS")
                 self.assertEqual(by_name["docker_apt_sources"], "SKIP")
+
+                # Unhydrated firmware cache keeps ready=False without falsely demoting COMPATIBILITY_MODE.
+                (self.repo / "firmware/gateway_master").mkdir(parents=True, exist_ok=True)
+                (self.repo / "firmware/gateway_master/dependencies.lock").write_text(
+                    "dependencies:\n  espressif/mqtt:\n    version: 1.1.0\n", encoding="utf-8"
+                )
+                with patch("harness_bootstrap.platform.machine", return_value="x86_64"):
+                    cache_miss_rep, _ = self.report(profile="firmware")
+                self.assertFalse(cache_miss_rep["ready"])
+                self.assertEqual(cache_miss_rep["failed_required_checks"], ["firmware_deps_cache"])
+                self.assertEqual(cache_miss_rep["platform_support_status"], "COMPATIBILITY_MODE")
+                (self.repo / "firmware/gateway_master/dependencies.lock").unlink()
 
                 # Missing required capability in compatibility mode fails closed as UNSUPPORTED.
                 bad_rep, _ = self.report(
