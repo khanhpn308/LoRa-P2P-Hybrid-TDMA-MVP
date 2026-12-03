@@ -14,9 +14,19 @@ import tempfile
 
 COMPOSE_PATH = "deploy/compose.yaml"
 MANIFEST_PATH = "scripts/harness_bootstrap_manifest.json"
-SUPPORTED_PLATFORMS = {
-    ("ubuntu", "24.04"): "noble",
-    ("ubuntu", "26.04"): "resolute",
+DEFAULT_SUPPORTED_PLATFORMS = {
+    "ubuntu": {
+        "24.04": {
+            "codename": "noble",
+            "architectures": ["x86_64", "aarch64"],
+            "verified_architectures": ["x86_64"],
+        },
+        "26.04": {
+            "codename": "resolute",
+            "architectures": ["x86_64", "aarch64"],
+            "verified_architectures": [],
+        },
+    }
 }
 _ARCH_ALIASES = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}
 _DEB_ARCH_ALIASES = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
@@ -352,12 +362,87 @@ def parse_os_release(path: Path = Path("/etc/os-release")) -> dict[str, str]:
     return parsed
 
 
+def detect_wsl2(proc_version_path: Path = Path("/proc/version")) -> bool:
+    """Detect WSL2 runtime context without executing external commands."""
+    if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
+        return True
+    try:
+        if proc_version_path.is_file() and not proc_version_path.is_symlink():
+            with proc_version_path.open("r", encoding="utf-8", errors="ignore") as handle:
+                text = handle.read(4096).lower()
+            return "microsoft" in text or "wsl" in text
+    except OSError:
+        pass
+    return False
+
+
+def _read_untracked_manifest(path: Path) -> dict:
+    try:
+        if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+            raise ValueError("Bootstrap manifest missing or symlinked")
+        if path.stat().st_size > 262144:
+            raise ValueError("Bootstrap manifest exceeds size limit")
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise ValueError("Invalid bootstrap manifest JSON") from exc
+    if not isinstance(data, dict) or data.get("schema_version") != 1:
+        raise ValueError("Unsupported bootstrap manifest schema")
+    return data
+
+
+def load_supported_platforms(
+    repo: Path | None = None,
+    manifest: dict | None = None,
+) -> tuple[dict, str]:
+    """Load platform matrix from manifest when available, preserving Golden Journey fallback."""
+    if manifest is not None:
+        platforms = manifest.get("supported_platforms")
+        if not isinstance(platforms, dict):
+            raise ValueError("Missing supported_platforms manifest section")
+        return platforms, "explicit_manifest"
+
+    if repo is not None:
+        manifest_file = repo / MANIFEST_PATH
+        if manifest_file.exists() or manifest_file.is_symlink():
+            data = load_install_manifest(repo) if (repo / ".git").exists() else _read_untracked_manifest(manifest_file)
+            platforms = data.get("supported_platforms")
+            if not isinstance(platforms, dict):
+                raise ValueError("Missing supported_platforms manifest section")
+            return platforms, "repo_manifest"
+
+    bundled = Path(__file__).resolve().with_name("harness_bootstrap_manifest.json")
+    if bundled.is_file() and not bundled.is_symlink():
+        data = _read_untracked_manifest(bundled)
+        platforms = data.get("supported_platforms")
+        if isinstance(platforms, dict):
+            return platforms, "bundled_manifest"
+
+    return DEFAULT_SUPPORTED_PLATFORMS, "fallback_defaults"
+
+
+def classify_platform_support(
+    platform_info: dict[str, object],
+    failed_required_checks: list[str],
+) -> str:
+    """Classify runtime support into FULLY_SUPPORTED, COMPATIBILITY_MODE, NOT_VERIFIED, or UNSUPPORTED."""
+    if not platform_info.get("compatible", False) or failed_required_checks:
+        return "UNSUPPORTED"
+    if platform_info.get("manifest_approved", False):
+        return "FULLY_SUPPORTED" if platform_info.get("live_verified", False) else "NOT_VERIFIED"
+    return "COMPATIBILITY_MODE"
+
+
 def detect_host_platform(
     os_release_path: Path = Path("/etc/os-release"),
     machine_arch: str | None = None,
     deb_arch: str | None = None,
+    *,
+    manifest: dict | None = None,
+    repo: Path | None = None,
+    proc_version_path: Path = Path("/proc/version"),
+    host_platform: str | None = None,
 ) -> dict[str, object]:
-    """Detect and validate host OS release and architecture without reading the manifest."""
+    """Detect host OS, WSL2, architecture, manifest coverage, and compatibility classification."""
     if machine_arch is None and deb_arch is None:
         raw_machine = platform.machine()
         norm_machine = _ARCH_ALIASES.get(raw_machine, raw_machine)
@@ -376,75 +461,189 @@ def detect_host_platform(
         norm_deb = _DEB_ARCH_ALIASES.get(deb_arch, "")
         arch_mismatch = _DEB_ARCH_ALIASES.get(machine_arch, "") != norm_deb
 
+    wsl2 = detect_wsl2(proc_version_path)
+    host_sys = (host_platform if host_platform is not None else sys.platform).lower()
+
+    def _result(
+        *,
+        supported: bool,
+        compatible: bool,
+        manifest_approved: bool,
+        live_verified: bool,
+        support_status: str,
+        os_id: str,
+        version_id: str,
+        codename: str,
+        detail: str,
+    ) -> dict[str, object]:
+        return {
+            "supported": supported,
+            "compatible": compatible,
+            "manifest_approved": manifest_approved,
+            "live_verified": live_verified,
+            "support_status": support_status,
+            "os_id": os_id,
+            "version_id": version_id,
+            "codename": codename,
+            "machine_arch": norm_machine,
+            "deb_arch": norm_deb,
+            "wsl2": wsl2,
+            "detail": detail,
+        }
+
+    if not host_sys.startswith("linux") or os.name != "posix":
+        return _result(
+            supported=False,
+            compatible=False,
+            manifest_approved=False,
+            live_verified=False,
+            support_status="UNSUPPORTED",
+            os_id="",
+            version_id="",
+            codename="",
+            detail=f"UNSUPPORTED: Non-Linux/non-POSIX host '{host_sys}' is outside Harness Linux support",
+        )
+
     try:
         data = parse_os_release(os_release_path)
     except ValueError as exc:
-        return {
-            "supported": False,
-            "os_id": "",
-            "version_id": "",
-            "codename": "",
-            "machine_arch": norm_machine,
-            "deb_arch": norm_deb,
-            "detail": f"NOT_READY: {exc}",
-        }
+        return _result(
+            supported=False,
+            compatible=False,
+            manifest_approved=False,
+            live_verified=False,
+            support_status="UNSUPPORTED",
+            os_id="",
+            version_id="",
+            codename="",
+            detail=f"UNSUPPORTED: {exc}",
+        )
 
     os_id = data.get("ID", "").strip().lower()
     version_id = data.get("VERSION_ID", "").strip()
     codename = data.get("VERSION_CODENAME", "").strip().lower()
 
-    if not os_id or not version_id or (os_id, version_id) not in SUPPORTED_PLATFORMS:
-        return {
-            "supported": False,
-            "os_id": os_id,
-            "version_id": version_id,
-            "codename": codename,
-            "machine_arch": norm_machine,
-            "deb_arch": norm_deb,
-            "detail": (
-                f"NOT_READY: Unsupported OS '{os_id or 'unknown'} {version_id or 'unknown'}' "
-                "(supported: Ubuntu 24.04 noble, Ubuntu 26.04 resolute)"
-            ),
-        }
-
-    expected_codename = SUPPORTED_PLATFORMS[(os_id, version_id)]
-    if codename != expected_codename:
-        return {
-            "supported": False,
-            "os_id": os_id,
-            "version_id": version_id,
-            "codename": codename,
-            "machine_arch": norm_machine,
-            "deb_arch": norm_deb,
-            "detail": (
-                f"BLOCKED: Mismatched os-release codename '{codename or 'missing'}' "
-                f"for {os_id} {version_id} (expected '{expected_codename}')"
-            ),
-        }
+    if not os_id:
+        return _result(
+            supported=False,
+            compatible=False,
+            manifest_approved=False,
+            live_verified=False,
+            support_status="UNSUPPORTED",
+            os_id=os_id,
+            version_id=version_id,
+            codename=codename,
+            detail="UNSUPPORTED: Missing ID in os-release",
+        )
 
     if arch_mismatch or not norm_deb or norm_machine not in ("x86_64", "aarch64"):
-        return {
-            "supported": False,
-            "os_id": os_id,
-            "version_id": version_id,
-            "codename": codename,
-            "machine_arch": norm_machine,
-            "deb_arch": norm_deb,
-            "detail": (
+        return _result(
+            supported=False,
+            compatible=False,
+            manifest_approved=False,
+            live_verified=False,
+            support_status="UNSUPPORTED",
+            os_id=os_id,
+            version_id=version_id,
+            codename=codename,
+            detail=(
                 f"BLOCKED: Unsupported or mismatched architecture "
                 f"(machine={machine_arch or norm_machine}, deb_arch={deb_arch or norm_deb or 'unknown'})"
             ),
-        }
+        )
 
-    return {
-        "supported": True,
-        "os_id": os_id,
-        "version_id": version_id,
-        "codename": codename,
-        "machine_arch": norm_machine,
-        "deb_arch": norm_deb,
-        "detail": f"Supported Ubuntu {version_id} ({codename}, {norm_machine}/{norm_deb})",
-    }
+    try:
+        supported_platforms, _source = load_supported_platforms(repo=repo, manifest=manifest)
+    except ValueError as exc:
+        return _result(
+            supported=False,
+            compatible=False,
+            manifest_approved=False,
+            live_verified=False,
+            support_status="UNSUPPORTED",
+            os_id=os_id,
+            version_id=version_id,
+            codename=codename,
+            detail=f"BLOCKED: {exc}",
+        )
+
+    os_entries = supported_platforms.get(os_id)
+    if isinstance(os_entries, dict) and version_id in os_entries and isinstance(os_entries[version_id], dict):
+        sp_entry = os_entries[version_id]
+        expected_codename = str(sp_entry.get("codename", "")).strip().lower()
+        if not expected_codename or codename != expected_codename:
+            return _result(
+                supported=False,
+                compatible=False,
+                manifest_approved=False,
+                live_verified=False,
+                support_status="UNSUPPORTED",
+                os_id=os_id,
+                version_id=version_id,
+                codename=codename,
+                detail=(
+                    f"BLOCKED: Mismatched os-release codename '{codename or 'missing'}' "
+                    f"for {os_id} {version_id} (expected '{expected_codename or 'unknown'}')"
+                ),
+            )
+        sp_arches = sp_entry.get("architectures", [])
+        verified_arches = sp_entry.get("verified_architectures", [])
+        if isinstance(sp_arches, list) and norm_machine in sp_arches:
+            live_verified = isinstance(verified_arches, list) and norm_machine in verified_arches
+            status = "FULLY_SUPPORTED" if live_verified else "NOT_VERIFIED"
+            wsl_tag = ", WSL2" if wsl2 else ""
+            ver_tag = "live-verified" if live_verified else "manifest-approved; live execution NOT_VERIFIED"
+            return _result(
+                supported=True,
+                compatible=True,
+                manifest_approved=True,
+                live_verified=live_verified,
+                support_status=status,
+                os_id=os_id,
+                version_id=version_id,
+                codename=codename,
+                detail=f"Approved manifest platform {os_id} {version_id} ({codename}, {norm_machine}/{norm_deb}{wsl_tag}; {ver_tag})",
+            )
+
+    if isinstance(os_entries, dict):
+        for other_ver, other_entry in os_entries.items():
+            if (
+                other_ver != version_id
+                and isinstance(other_entry, dict)
+                and codename
+                and str(other_entry.get("codename", "")).strip().lower() == codename
+            ):
+                return _result(
+                    supported=False,
+                    compatible=False,
+                    manifest_approved=False,
+                    live_verified=False,
+                    support_status="UNSUPPORTED",
+                    os_id=os_id,
+                    version_id=version_id,
+                    codename=codename,
+                    detail=(
+                        f"BLOCKED: Mismatched os-release codename '{codename}' "
+                        f"for {os_id} {version_id or 'unknown'} (belongs to {os_id} {other_ver})"
+                    ),
+                )
+
+    wsl_tag = ", WSL2" if wsl2 else ""
+    return _result(
+        supported=False,
+        compatible=True,
+        manifest_approved=False,
+        live_verified=False,
+        support_status="COMPATIBILITY_MODE",
+        os_id=os_id,
+        version_id=version_id,
+        codename=codename,
+        detail=(
+            f"COMPATIBILITY_MODE: Linux '{os_id} {version_id or 'rolling'}' "
+            f"({codename or 'no-codename'}, {norm_machine}/{norm_deb}{wsl_tag}) "
+            "has no OS installation manifest; OS/APT auto-install disabled, runtime governed by capability checks"
+        ),
+    )
 
 
 def validate_docker_sources_file(
@@ -538,19 +737,16 @@ def resolve_docker_spec(
     os_id = _require_safe_token(os_id, "os_id").lower()
     version_id = _require_safe_token(version_id, "version_id")
     codename = _require_safe_token(codename, "codename").lower()
-    expected_codename = SUPPORTED_PLATFORMS.get((os_id, version_id))
-    if expected_codename is None or expected_codename != codename:
-        raise ValueError(f"Unsupported platform for Docker APT spec: {os_id} {version_id} ({codename})")
 
     supported_platforms = manifest.get("supported_platforms")
     if not isinstance(supported_platforms, dict):
         raise ValueError("Missing supported_platforms manifest section")
     sp_os = supported_platforms.get(os_id)
     if not isinstance(sp_os, dict) or not isinstance(sp_os.get(version_id), dict):
-        raise ValueError(f"Platform missing from supported_platforms: {os_id} {version_id}")
+        raise ValueError(f"Unsupported platform for Docker APT spec: {os_id} {version_id} ({codename})")
     sp_entry = sp_os[version_id]
-    if sp_entry.get("codename") != codename:
-        raise ValueError(f"Manifest supported_platforms codename mismatch for {os_id} {version_id}")
+    if str(sp_entry.get("codename", "")).strip().lower() != codename:
+        raise ValueError(f"Unsupported platform for Docker APT spec: {os_id} {version_id} ({codename})")
     sp_arches = sp_entry.get("architectures")
     mapped_machine_arch = _ARCH_ALIASES.get(deb_arch)
     if not isinstance(sp_arches, list) or not mapped_machine_arch or mapped_machine_arch not in sp_arches:
@@ -599,7 +795,7 @@ def resolve_docker_spec(
                      "docker-buildx-plugin", "docker-compose-plugin")
     if any(pkg not in pkgs_raw for pkg in required_pkgs):
         raise ValueError("Incomplete Docker pinned package set")
-    expected_pkg_suffix = f"~ubuntu.{version_id}~{codename}"
+    expected_pkg_suffix = f"~{os_id}.{version_id}~{codename}"
     packages = []
     for pkg, ver in pkgs_raw.items():
         _require_safe_token(pkg, f"docker.packages.{pkg}")
@@ -835,15 +1031,26 @@ def main() -> int:
     parser.add_argument("--os-id")
     parser.add_argument("--version-id")
     parser.add_argument("--codename")
+    parser.add_argument("--os-release-path", type=Path, default=Path("/etc/os-release"))
+    parser.add_argument("--json", action="store_true")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--cache-plan", action="store_true")
     mode.add_argument("--hydrate-cache", choices=CACHES)
     mode.add_argument("--manifest-tool", choices=("codex", "agy", "node", "codegraph"))
     mode.add_argument("--manifest-docker", action="store_true")
     mode.add_argument("--codegraph-check", action="store_true")
+    mode.add_argument("--detect-platform", action="store_true")
     args = parser.parse_args()
     try:
         repo = args.repo.resolve(strict=True)
+        if args.detect_platform:
+            info = detect_host_platform(args.os_release_path, machine_arch=args.arch, repo=repo)
+            if args.json:
+                print(json.dumps(info, ensure_ascii=False))
+            else:
+                for key in ("support_status", "os_id", "version_id", "codename", "machine_arch", "deb_arch", "wsl2", "manifest_approved", "compatible"):
+                    print(f"{key}={info[key]}")
+            return 0 if info.get("compatible") else 1
         if args.codegraph_check:
             raw_status = sys.stdin.read()
             expected_langs = detect_expected_codegraph_languages(repo)

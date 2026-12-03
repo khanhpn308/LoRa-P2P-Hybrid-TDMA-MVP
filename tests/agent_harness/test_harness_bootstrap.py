@@ -789,48 +789,129 @@ class ManifestAndProvisioningTests(unittest.TestCase):
             )
             link_26 = tdir / "os-release"
             link_26.symlink_to(real_26)
+            proc_wsl = tdir / "proc-version-wsl"
+            proc_wsl.write_text("Linux version 6.6.87.2-microsoft-standard-WSL2\n", encoding="utf-8")
+            proc_native = tdir / "proc-version-native"
+            proc_native.write_text("Linux version 6.8.0-generic\n", encoding="utf-8")
 
-            for m_arch, exp_deb in (("x86_64", "amd64"), ("aarch64", "arm64")):
-                info = self.bootstrap.detect_host_platform(link_26, machine_arch=m_arch)
-                self.assertTrue(info["supported"])
-                self.assertEqual(info["os_id"], "ubuntu")
-                self.assertEqual(info["version_id"], "26.04")
-                self.assertEqual(info["codename"], "resolute")
-                self.assertEqual(info["deb_arch"], exp_deb)
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("WSL_DISTRO_NAME", None)
+                os.environ.pop("WSL_INTEROP", None)
+                for m_arch, exp_deb in (("x86_64", "amd64"), ("aarch64", "arm64")):
+                    info = self.bootstrap.detect_host_platform(
+                        link_26, machine_arch=m_arch, proc_version_path=proc_wsl, host_platform="linux"
+                    )
+                    self.assertTrue(info["supported"])
+                    self.assertTrue(info["compatible"])
+                    self.assertTrue(info["manifest_approved"])
+                    self.assertFalse(info["live_verified"])
+                    self.assertEqual(info["support_status"], "NOT_VERIFIED")
+                    self.assertTrue(info["wsl2"])
+                    self.assertEqual(info["os_id"], "ubuntu")
+                    self.assertEqual(info["version_id"], "26.04")
+                    self.assertEqual(info["codename"], "resolute")
+                    self.assertEqual(info["deb_arch"], exp_deb)
 
-            noble_path = tdir / "noble-os-release"
-            noble_path.write_text('ID=ubuntu\nVERSION_ID="24.04"\nVERSION_CODENAME=noble\n', encoding="utf-8")
-            info_24 = self.bootstrap.detect_host_platform(noble_path, machine_arch="x86_64")
-            self.assertTrue(info_24["supported"])
-            self.assertEqual(info_24["codename"], "noble")
+                noble_path = tdir / "noble-os-release"
+                noble_path.write_text('ID=ubuntu\nVERSION_ID="24.04"\nVERSION_CODENAME=noble\n', encoding="utf-8")
+                info_24 = self.bootstrap.detect_host_platform(
+                    noble_path, machine_arch="x86_64", proc_version_path=proc_native, host_platform="linux"
+                )
+                self.assertTrue(info_24["supported"])
+                self.assertTrue(info_24["compatible"])
+                self.assertTrue(info_24["live_verified"])
+                self.assertEqual(info_24["support_status"], "FULLY_SUPPORTED")
+                self.assertFalse(info_24["wsl2"])
+                self.assertEqual(info_24["codename"], "noble")
 
-            # Unsupported OS/version rejected as NOT_READY.
-            for label, content in (
-                ("ubuntu_22_04", 'ID=ubuntu\nVERSION_ID="22.04"\nVERSION_CODENAME=jammy\n'),
-                ("debian_12", 'ID=debian\nVERSION_ID="12"\nVERSION_CODENAME=bookworm\n'),
-            ):
-                p = tdir / label
-                p.write_text(content, encoding="utf-8")
-                bad = self.bootstrap.detect_host_platform(p, machine_arch="x86_64")
-                self.assertFalse(bad["supported"])
-                self.assertIn("NOT_READY", bad["detail"])
+                info_24_arm = self.bootstrap.detect_host_platform(
+                    noble_path, machine_arch="aarch64", proc_version_path=proc_native, host_platform="linux"
+                )
+                self.assertTrue(info_24_arm["supported"])
+                self.assertFalse(info_24_arm["live_verified"])
+                self.assertEqual(info_24_arm["support_status"], "NOT_VERIFIED")
 
-            # Mismatched version_id and codename rejected as BLOCKED.
-            mismatch = tdir / "mismatch"
-            mismatch.write_text('ID=ubuntu\nVERSION_ID="26.04"\nVERSION_CODENAME=noble\n', encoding="utf-8")
-            bad_mismatch = self.bootstrap.detect_host_platform(mismatch, machine_arch="x86_64")
-            self.assertFalse(bad_mismatch["supported"])
-            self.assertIn("BLOCKED", bad_mismatch["detail"])
+                # Unmanifested Linux distros enter COMPATIBILITY_MODE (no OS manifest auto-install).
+                for label, content in (
+                    ("ubuntu_22_04", 'ID=ubuntu\nVERSION_ID="22.04"\nVERSION_CODENAME=jammy\n'),
+                    ("ubuntu_25_04", 'ID=ubuntu\nVERSION_ID="25.04"\nVERSION_CODENAME=plucky\n'),
+                    ("debian_12", 'ID=debian\nVERSION_ID="12"\nVERSION_CODENAME=bookworm\n'),
+                    ("fedora_41", 'ID=fedora\nVERSION_ID="41"\n'),
+                ):
+                    p = tdir / label
+                    p.write_text(content, encoding="utf-8")
+                    compat = self.bootstrap.detect_host_platform(
+                        p, machine_arch="x86_64", proc_version_path=proc_native, host_platform="linux"
+                    )
+                    self.assertFalse(compat["supported"])
+                    self.assertFalse(compat["manifest_approved"])
+                    self.assertTrue(compat["compatible"])
+                    self.assertEqual(compat["support_status"], "COMPATIBILITY_MODE")
+                    self.assertIn("COMPATIBILITY_MODE", compat["detail"])
 
-            # Unsupported or mismatched arch rejected.
-            bad_arch = self.bootstrap.detect_host_platform(link_26, machine_arch="riscv64")
-            self.assertFalse(bad_arch["supported"])
-            bad_pair = self.bootstrap.detect_host_platform(link_26, machine_arch="x86_64", deb_arch="arm64")
-            self.assertFalse(bad_pair["supported"])
+                # Generalized manifest: adding a new platform in JSON works without code edits.
+                ext_manifest = json.loads(
+                    (SCRIPT.parents[1] / "scripts/harness_bootstrap_manifest.json").read_text(encoding="utf-8")
+                )
+                ext_manifest["supported_platforms"]["ubuntu"]["28.04"] = {
+                    "codename": "future",
+                    "architectures": ["x86_64"],
+                    "verified_architectures": [],
+                }
+                ext_manifest["docker_apt"]["ubuntu"]["future"] = {
+                    **ext_manifest["docker_apt"]["ubuntu"]["resolute"],
+                    "version_id": "28.04",
+                    "suite": "future",
+                    "packages": {
+                        k: v.replace("26.04~resolute", "28.04~future")
+                        for k, v in ext_manifest["docker_apt"]["ubuntu"]["resolute"]["packages"].items()
+                    },
+                }
+                future_os = tdir / "future-os-release"
+                future_os.write_text('ID=ubuntu\nVERSION_ID="28.04"\nVERSION_CODENAME=future\n', encoding="utf-8")
+                ext_info = self.bootstrap.detect_host_platform(
+                    future_os, machine_arch="x86_64", manifest=ext_manifest, proc_version_path=proc_native, host_platform="linux"
+                )
+                self.assertTrue(ext_info["supported"])
+                self.assertEqual(ext_info["support_status"], "NOT_VERIFIED")
+                ext_docker = self.bootstrap.resolve_docker_spec(
+                    ext_manifest, "amd64", os_id="ubuntu", version_id="28.04", codename="future"
+                )
+                self.assertEqual(ext_docker["suite"], "future")
 
-            # Missing os-release fails closed.
-            missing = self.bootstrap.detect_host_platform(tdir / "missing", machine_arch="x86_64")
-            self.assertFalse(missing["supported"])
+                # Mismatched version_id and codename rejected as BLOCKED / UNSUPPORTED.
+                for bad_label, bad_content in (
+                    ("mismatch_26_noble", 'ID=ubuntu\nVERSION_ID="26.04"\nVERSION_CODENAME=noble\n'),
+                    ("mismatch_22_noble", 'ID=ubuntu\nVERSION_ID="22.04"\nVERSION_CODENAME=noble\n'),
+                ):
+                    mismatch = tdir / bad_label
+                    mismatch.write_text(bad_content, encoding="utf-8")
+                    bad_mismatch = self.bootstrap.detect_host_platform(
+                        mismatch, machine_arch="x86_64", proc_version_path=proc_native, host_platform="linux"
+                    )
+                    self.assertFalse(bad_mismatch["supported"])
+                    self.assertFalse(bad_mismatch["compatible"])
+                    self.assertEqual(bad_mismatch["support_status"], "UNSUPPORTED")
+                    self.assertIn("BLOCKED", bad_mismatch["detail"])
+
+                # Non-Linux host rejected as UNSUPPORTED.
+                non_linux = self.bootstrap.detect_host_platform(
+                    noble_path, machine_arch="x86_64", proc_version_path=proc_native, host_platform="win32"
+                )
+                self.assertFalse(non_linux["compatible"])
+                self.assertEqual(non_linux["support_status"], "UNSUPPORTED")
+
+                # Unsupported or mismatched arch rejected.
+                bad_arch = self.bootstrap.detect_host_platform(link_26, machine_arch="riscv64", host_platform="linux")
+                self.assertFalse(bad_arch["compatible"])
+                self.assertEqual(bad_arch["support_status"], "UNSUPPORTED")
+                bad_pair = self.bootstrap.detect_host_platform(link_26, machine_arch="x86_64", deb_arch="arm64", host_platform="linux")
+                self.assertFalse(bad_pair["compatible"])
+
+                # Missing os-release fails closed.
+                missing = self.bootstrap.detect_host_platform(tdir / "missing", machine_arch="x86_64", host_platform="linux")
+                self.assertFalse(missing["compatible"])
+                self.assertEqual(missing["support_status"], "UNSUPPORTED")
 
     def test_validate_docker_sources_file(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -910,8 +991,9 @@ class ManifestAndProvisioningTests(unittest.TestCase):
             (sdir / "docker.list").write_text("deb https://download.docker.com/linux/ubuntu noble stable\n", encoding="utf-8")
             self.assertEqual(self.bootstrap.validate_docker_sources_file(sdir, expected_suite="resolute")[0], "FAIL")
 
-    def test_shell_detect_ubuntu_platform_and_docker_sources_guards(self):
+    def test_shell_detect_linux_platform_and_docker_sources_guards(self):
         helpers = self._extract_helpers()
+        repo_root = SCRIPT.parents[1]
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
             pwn = tdir / "pwned"
@@ -924,21 +1006,82 @@ class ManifestAndProvisioningTests(unittest.TestCase):
             link_26.symlink_to(real_26)
 
             res_26 = subprocess.run(
-                ["bash", "-c", helpers + f'\ndetect_ubuntu_platform "{link_26}"'],
+                ["bash", "-c", helpers + f'\ndetect_linux_platform "{link_26}"'],
                 capture_output=True, text=True, timeout=5, check=False,
             )
             self.assertEqual(res_26.returncode, 0, res_26.stderr)
-            self.assertEqual(res_26.stdout.strip(), "ubuntu 26.04 resolute")
+            self.assertEqual(res_26.stdout.strip(), "ubuntu\t26.04\tresolute")
             self.assertFalse(pwn.exists(), "os-release parsing must never execute shell expansions")
 
+            # Use a clean git-committed temp repo so load_install_manifest validates tracked HEAD.
+            t_repo = tdir / "repo"
+            (t_repo / "scripts").mkdir(parents=True)
+            manifest_txt = (repo_root / "scripts/harness_bootstrap_manifest.json").read_text(encoding="utf-8")
+            (t_repo / "scripts/harness_bootstrap_manifest.json").write_text(manifest_txt, encoding="utf-8")
+            subprocess.run(["git", "init", "-q", str(t_repo)], check=True)
+            subprocess.run(["git", "-C", str(t_repo), "add", "."], check=True)
+            subprocess.run(
+                [
+                    "git", "-C", str(t_repo), "-c", "user.name=Test",
+                    "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+                    "commit", "-qm", "manifest",
+                ],
+                check=True,
+            )
+
+            # read_platform_detection delegates to harness_bootstrap.py and rejects codename mismatch.
             mismatch = tdir / "os-release-mismatch"
             mismatch.write_text('ID=ubuntu\nVERSION_ID="26.04"\nVERSION_CODENAME=noble\n', encoding="utf-8")
             res_mm = subprocess.run(
-                ["bash", "-c", helpers + f'\ndetect_ubuntu_platform "{mismatch}"'],
+                [
+                    "bash", "-c",
+                    helpers
+                    + f'\nROOT="{repo_root}"\n'
+                    + f'read_platform_detection "{t_repo}" "{mismatch}" st os_id ver code arch deb wsl man compat\n'
+                    + 'printf "%s:%s\\n" "$st" "$compat"\n',
+                ],
                 capture_output=True, text=True, timeout=5, check=False,
             )
-            self.assertNotEqual(res_mm.returncode, 0)
-            self.assertIn("NOT_READY", res_mm.stderr)
+            self.assertEqual(res_mm.returncode, 0, res_mm.stderr)
+            self.assertEqual(res_mm.stdout.strip(), "UNSUPPORTED:False")
+
+            # Debian 12 via read_platform_detection enters COMPATIBILITY_MODE without manifest approval.
+            debian = tdir / "os-release-debian"
+            debian.write_text('ID=debian\nVERSION_ID="12"\nVERSION_CODENAME=bookworm\n', encoding="utf-8")
+            res_deb = subprocess.run(
+                [
+                    "bash", "-c",
+                    helpers
+                    + f'\nROOT="{repo_root}"\n'
+                    + f'read_platform_detection "{t_repo}" "{debian}" st os_id ver code arch deb wsl man compat\n'
+                    + 'printf "%s:%s:%s\\n" "$st" "$man" "$compat"\n',
+                ],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            self.assertEqual(res_deb.returncode, 0, res_deb.stderr)
+            self.assertEqual(res_deb.stdout.strip(), "COMPATIBILITY_MODE:False:True")
+
+            # Dirty/tampered manifest in checkout fails closed as UNSUPPORTED.
+            (t_repo / "scripts/harness_bootstrap_manifest.json").write_text(
+                manifest_txt.replace("26.04", "99.99"), encoding="utf-8"
+            )
+            res_dirty = subprocess.run(
+                [
+                    "bash", "-c",
+                    helpers
+                    + f'\nROOT="{repo_root}"\n'
+                    + f'read_platform_detection "{t_repo}" "{debian}" st os_id ver code arch deb wsl man compat\n'
+                    + 'printf "%s:%s\\n" "$st" "$compat"\n',
+                ],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            self.assertEqual(res_dirty.returncode, 0, res_dirty.stderr)
+            self.assertEqual(res_dirty.stdout.strip(), "UNSUPPORTED:False")
+
+            # Bootstrap script enforces COMPATIBILITY_MODE guard (never runs apt-get without manifest_approved).
+            script_text = SCRIPT.read_text(encoding="utf-8")
+            self.assertIn("COMPATIBILITY_MODE", script_text)
+            self.assertIn("compat_mode=1", script_text)
 
             # check_docker_sources_suite_matches_host: absent -> 0, matching -> 0, mixed/wrong/comments -> blocked.
             sdir = tdir / "sources.list.d"

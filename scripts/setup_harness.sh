@@ -109,10 +109,11 @@ bootstrap() (
   block() { printf 'BLOCKED: %s\n' "$*" >&2; exit 1; }
   fail() { printf 'NOT_READY: %s\n' "$*" >&2; exit 1; }
   [ -t 0 ] && [ -t 1 ] || fail "--bootstrap requires an interactive terminal"
-  [ "$EUID" -ne 0 ] || fail "Run bootstrap as your normal Ubuntu/WSL user, not root"
-  platform_info="$(detect_ubuntu_platform)" || exit $?
-  read -r os_id os_version_id os_codename <<< "$platform_info"
-  command -v apt-get >/dev/null || fail "apt-get unavailable"
+  [ "$EUID" -ne 0 ] || fail "Run bootstrap as your normal Linux/WSL user, not root"
+  linux_info="$(detect_linux_platform /etc/os-release)" || exit $?
+  IFS=$'\t' read -r os_id os_version_id os_codename <<< "$linux_info"
+  [ "$os_version_id" = "-" ] && os_version_id=""
+  [ "$os_codename" = "-" ] && os_codename=""
   command -v git >/dev/null || fail "Install Git and clone the trusted repository first"
   [ "$(git -C "$ROOT" rev-parse --show-toplevel)" = "$ROOT" ] || fail "Run from a trusted repository checkout"
   for v in LORA_ALLOW_PROD_DB LORA_ALLOW_RF_TX; do
@@ -137,27 +138,46 @@ bootstrap() (
   read -r mcp || exit 1
   case "$mcp" in y|Y|n|N|"") ;; *) fail "Answer y or n" ;; esac
 
-  packages=()
-  for p in python3 git gh; do
-    command -v "$p" >/dev/null || packages+=("$p")
-  done
   if ! command -v python3 >/dev/null; then
-    printf 'Preliminary plan: install Ubuntu python3 to read tracked bootstrap manifest/pins (network/sudo).\n'
-    confirm_action INSTALL "Approve Python prerequisite" || fail "Cancelled; no packages changed"
-    command -v sudo >/dev/null || fail "sudo unavailable"
-    sudo apt-get update && sudo apt-get install -y -- python3 || fail "Python prerequisite installation failed"
-    command -v python3 >/dev/null || fail "Python prerequisite unavailable"
-    remaining=()
-    for package in "${packages[@]}"; do
-      [ "$package" = python3 ] || remaining+=("$package")
-    done
-    packages=("${remaining[@]}")
+    if [ "$os_id" = "ubuntu" ] && [ -n "$os_version_id" ] && command -v apt-get >/dev/null &&
+       grep -Eq "\"$os_version_id\"[[:space:]]*:" "$ROOT/scripts/harness_bootstrap_manifest.json"; then
+      printf 'Preliminary plan: install Ubuntu python3 to read tracked bootstrap manifest/pins (network/sudo).\n'
+      confirm_action INSTALL "Approve Python prerequisite" || fail "Cancelled; no packages changed"
+      command -v sudo >/dev/null || fail "sudo unavailable"
+      sudo apt-get update && sudo apt-get install -y -- python3 || fail "Python prerequisite installation failed"
+      command -v python3 >/dev/null || fail "Python prerequisite unavailable"
+    else
+      fail "Python >= 3.10 is required (automatic OS package install disabled without an approved OS manifest); install Python 3.10+ with your OS package manager and rerun"
+    fi
   fi
   if ! python3 -c 'import sys; raise SystemExit(sys.version_info < (3, 10))'; then
     fail "Existing Python is older than 3.10; correct the runtime before rerunning"
   fi
 
-  machine_arch="$(uname -m)"
+  platform_status="" platform_arch="" platform_deb_arch="" platform_wsl2="" platform_manifest_approved="" platform_compatible=""
+  read_platform_detection "$ROOT" /etc/os-release platform_status os_id os_version_id os_codename platform_arch platform_deb_arch platform_wsl2 platform_manifest_approved platform_compatible ||
+    block "UNSUPPORTED: Platform detection failed for ${os_id:-unknown} ${os_version_id:-unknown}"
+  [ "$platform_compatible" = "True" ] ||
+    block "UNSUPPORTED: Host platform ${os_id:-unknown} ${os_version_id:-unknown} (${os_codename:-unknown}) is incompatible or has mismatched os-release/architecture"
+
+  compat_mode=0
+  if [ "$platform_manifest_approved" != "True" ]; then
+    compat_mode=1
+    printf 'Platform %s %s (%s, arch=%s, wsl2=%s) has no approved OS installation manifest: running in COMPATIBILITY_MODE (OS/APT installation disabled; validating existing capabilities).\n' \
+      "${os_id:-unknown}" "${os_version_id:-rolling}" "${os_codename:-none}" "$platform_arch" "$platform_wsl2"
+  else
+    command -v apt-get >/dev/null || fail "apt-get unavailable"
+  fi
+
+  packages=()
+  for p in git gh; do
+    command -v "$p" >/dev/null || packages+=("$p")
+  done
+  if ((compat_mode)) && (("${#packages[@]}")); then
+    block "COMPATIBILITY_MODE: Missing required OS packages (${packages[*]}); automatic OS/APT install is disabled without an approved OS manifest. Install them with your Linux package manager and rerun."
+  fi
+
+  machine_arch="$platform_arch"
   need_codex=0
   codex_version=""; codex_url=""; codex_sha256=""; codex_sha512=""; codex_member=""
   if [[ "$provider" != agy ]] && ! command -v codex >/dev/null; then
@@ -236,6 +256,9 @@ bootstrap() (
   docker_pkgs=()
   if [[ "$profile" != core ]]; then
     if ! command -v docker >/dev/null; then
+      if ((compat_mode)); then
+        block "COMPATIBILITY_MODE: Docker Engine is missing; automatic Docker APT installation is disabled without an approved OS manifest. Install Docker Engine manually and rerun."
+      fi
       need_docker_pkg=1
       deb_arch="$(dpkg --print-architecture 2>/dev/null || true)"
       read_docker_manifest "$ROOT" "$os_id" "$os_version_id" "$os_codename" "$deb_arch" docker_repo_uri docker_suite docker_component docker_gpg_url docker_gpg_sha256 docker_gpg_sha512 docker_gpg_fp docker_pkg_line docker_conflict_line ||
@@ -243,10 +266,14 @@ bootstrap() (
       check_docker_apt_safety "$docker_repo_uri" "$docker_suite" "$docker_component" "$docker_gpg_sha256" "$docker_gpg_sha512" "$docker_conflict_line"
       read -r -a docker_pkgs <<< "$docker_pkg_line"
     else
-      check_docker_sources_suite_matches_host "$os_codename"
+      if (( ! compat_mode )); then
+        check_docker_sources_suite_matches_host "$os_codename"
+      fi
       if docker info --format '{{.ServerVersion}}' >/dev/null 2>&1; then
         if [[ "$profile" == firmware ]] || docker compose version >/dev/null 2>&1; then
           docker_ready_now=1
+        elif ((compat_mode)); then
+          block "COMPATIBILITY_MODE: Docker Compose plugin is missing for existing Docker Engine; install/enable Docker Compose manually for your Linux distribution and rerun."
         else
           # Existing Docker Engine without Compose: only add pinned compose plugin if exact manifest docker-ce is installed.
           installed_ce="$(dpkg-query -W -f='${Status} ${Version}\n' docker-ce 2>/dev/null || true)"
@@ -286,6 +313,9 @@ bootstrap() (
   if ((need_docker_pkg)) || ((need_compose_pkg)); then
     [ -f /etc/ssl/certs/ca-certificates.crt ] || packages+=(ca-certificates)
   fi
+  if ((compat_mode)) && (("${#packages[@]}")); then
+    block "COMPATIBILITY_MODE: Missing required host archive/network utilities (${packages[*]}); automatic OS/APT package install is disabled without an approved OS manifest."
+  fi
 
   image_plan=""
   cache_plan=""
@@ -300,8 +330,15 @@ bootstrap() (
     approved_images_and_caches=1
   fi
 
-  printf '\nBootstrap plan (Ubuntu package sources configured on this host):\n'
-  if (("${#packages[@]}")); then printf '  sudo apt-get update; sudo apt-get install: %s\n' "${packages[*]}"; else printf '  Core packages: already present\n'; fi
+  printf '\nBootstrap plan (platform=%s %s, arch=%s, wsl2=%s, mode=%s):\n' \
+    "${os_id:-unknown}" "${os_version_id:-rolling}" "$platform_arch" "$platform_wsl2" "$platform_status"
+  if ((compat_mode)); then
+    printf '  OS/APT packages: disabled in COMPATIBILITY_MODE (using existing host dependencies)\n'
+  elif (("${#packages[@]}")); then
+    printf '  sudo apt-get update; sudo apt-get install: %s\n' "${packages[*]}"
+  else
+    printf '  Core packages: already present\n'
+  fi
   if ((need_codex)); then
     printf '  Codex %s: %s\n    SHA-256: %s\n    Install to: %s/.local/bin/codex (no sudo)\n' "$codex_version" "$codex_url" "$codex_sha256" "$HOME"
   elif [[ "$provider" != agy ]]; then
@@ -461,18 +498,15 @@ if plan["sdk"] != "READY":
 )
 
 # Bootstrap provisioning helpers:
-detect_ubuntu_platform() {
+detect_linux_platform() {
   local os_release_path="${1:-/etc/os-release}"
   local line key val os_id="" version_id="" codename=""
   [ -f "$os_release_path" ] && [ -r "$os_release_path" ] ||
-    fail "Ubuntu 24.04 (noble) or Ubuntu 26.04 (resolute) required (missing $os_release_path)"
+    fail "Linux os-release file missing or unreadable ($os_release_path)"
   while IFS= read -r line || [ -n "$line" ]; do
     line="${line%$'\r'}"
     line="${line#"${line%%[![:space:]]*}"}"
-    if [ -z "$line" ] || [[ "$line" == \#* ]]; then
-      continue
-    fi
-    if [[ "$line" != *=* ]]; then
+    if [ -z "$line" ] || [[ "$line" == \#* ]] || [[ "$line" != *=* ]]; then
       continue
     fi
     key="${line%%=*}"
@@ -491,15 +525,30 @@ detect_ubuntu_platform() {
       VERSION_CODENAME) codename="${val,,}" ;;
     esac
   done < "$os_release_path"
-  case "${os_id}:${version_id}:${codename}" in
-    ubuntu:24.04:noble|ubuntu:26.04:resolute)
-      printf '%s %s %s\n' "$os_id" "$version_id" "$codename"
-      return 0
-      ;;
-    *)
-      fail "Automatic bootstrap supports Ubuntu 24.04 (noble) and Ubuntu 26.04 (resolute) (including WSL2); detected ID='${os_id:-unknown}' VERSION_ID='${version_id:-unknown}' VERSION_CODENAME='${codename:-unknown}'"
-      ;;
-  esac
+  [ -n "$os_id" ] ||
+    fail "Invalid os-release ($os_release_path): missing ID"
+  printf '%s\t%s\t%s\n' "$os_id" "${version_id:--}" "${codename:--}"
+}
+
+read_platform_detection() {
+  local repo="$1" os_release_path="$2"
+  local out_status="$3" out_os="$4" out_ver="$5" out_code="$6" out_arch="$7" out_deb="$8" out_wsl="$9" out_manifest="${10}" out_compat="${11}"
+  local raw k v
+  raw="$(python3 "$ROOT/scripts/harness_bootstrap.py" --repo "$repo" --detect-platform --os-release-path "$os_release_path")" || true
+  [ -n "$raw" ] || return 1
+  while IFS='=' read -r k v; do
+    case "$k" in
+      support_status) printf -v "${out_status?}" '%s' "$v" ;;
+      os_id) printf -v "${out_os?}" '%s' "$v" ;;
+      version_id) printf -v "${out_ver?}" '%s' "$v" ;;
+      codename) printf -v "${out_code?}" '%s' "$v" ;;
+      machine_arch) printf -v "${out_arch?}" '%s' "$v" ;;
+      deb_arch) printf -v "${out_deb?}" '%s' "$v" ;;
+      wsl2) printf -v "${out_wsl?}" '%s' "$v" ;;
+      manifest_approved) printf -v "${out_manifest?}" '%s' "$v" ;;
+      compatible) printf -v "${out_compat?}" '%s' "$v" ;;
+    esac
+  done <<< "$raw"
 }
 
 read_tool_manifest() {
@@ -944,7 +993,7 @@ Default: offline read-only diagnostics; no sudo, downloads, package installs, or
 --onboarding: run the same smoke checks, report environment and task quality separately; task acceptance is never implied.
 --install-core: explicitly opt in to apt packages python3/git/gh (interactive confirmation).
 --install-mcp: explicitly opt in to install pinned optional MCP SDK v2.3.0 and register Codex/AGY.
---bootstrap: interactive Ubuntu 24.04/26.04 core/provider provisioning + pinned image pulls + profile diagnostics (standalone flag).
+--bootstrap: interactive Linux core/provider provisioning (Ubuntu 24.04/26.04 manifest + Linux compatibility mode) + pinned image pulls + profile diagnostics (standalone flag).
 --check-auth: opt in to gh auth status (may contact GitHub).
 Firmware profile checks local Docker engine + ESP-IDF v6.1 image + managed_components cache.
 Backend profile combines pinned Go, Web Dashboard, Docker/Compose and PostgreSQL/MQTT/Nginx images.

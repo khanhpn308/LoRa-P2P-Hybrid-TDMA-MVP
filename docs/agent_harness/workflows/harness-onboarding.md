@@ -1,7 +1,7 @@
 # Harness Onboarding — WSL2/Linux Technical SOP (Native Fast Lane)
 
 > **Status:** ACTIVE_ONBOARDING_TOOLING (không phải chứng nhận security/HIL/RF).
-> **Scope:** Thành viên mới trên Ubuntu 24.04 / WSL2 (`khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP`). Hướng dẫn thao tác từng bước cho người dùng: [`HARNESS_USER_GUIDE.md`](../HARNESS_USER_GUIDE.md).
+> **Scope:** Thành viên mới trên Linux/WSL2 (`x86_64`/`aarch64`): cài đặt tự động có manifest cho **Ubuntu 24.04 (`noble`)** và **Ubuntu 26.04 (`resolute`)**, cùng **Capability-based Compatibility** (`COMPATIBILITY_MODE`) cho bản phân phối Linux khác (`khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP`). Hướng dẫn thao tác từng bước cho người dùng: [`HARNESS_USER_GUIDE.md`](../HARNESS_USER_GUIDE.md).
 > **Authority:** [`AGENTS.md`](../../../AGENTS.md), [`harness-fast-lane.md`](harness-fast-lane.md), và các Issue/ADR/contracts đã duyệt.
 
 ## TRIGGER
@@ -33,15 +33,22 @@ bash scripts/setup_harness.sh --profile all --check-auth --onboarding
 ```
 - `--smoke` giữ exit code nghiêm ngặt (`ENVIRONMENT_READY` + Task Quality). `--onboarding` phân tách `environment_ready` khỏi `task_quality_status` (`TASK_QUALITY_BLOCKED` trên current HEAD không làm fail environment check, nhưng `TASK_QUALITY_NOT_VERIFIED` hoặc lỗi runner vẫn block; `ONBOARDING_READY` không phải `AUTO_CHECK_PASS` hay quyền bypass Quality Gates).
 
-### 2. Bootstrap Máy Mới (`--bootstrap`, Issue #472) & Cài Đặt Có Xác Nhận
+### 2. Bootstrap Máy Mới (`--bootstrap`, Issue #472 / #482) & Cài Đặt Có Xác Nhận
 ```bash
 bash scripts/setup_harness.sh --bootstrap      # wizard core-first: provider, profile, CodeGraph, optional MCP
 bash scripts/setup_harness.sh --install-core   # chỉ cài apt packages thiếu: python3, git, gh (xác nhận INSTALL)
 bash scripts/setup_harness.sh --install-mcp    # optional read-only MCP bridge (xem harness-mcp-onboarding.md)
 ```
-- **Providers & Node/Python:** Thiếu Codex (`0.172.0`) hoặc AGY (`1.5.21`) được tải từ URL chính thức trong manifest, kiểm tra SHA-256 (kèm SHA-512 với AGY) và cài user-local tại `~/.local/bin/{codex,agy}` (Linux `x86_64`/`aarch64`; không `curl | bash`, không tự nâng cấp bản sẵn có). Thiếu Node/npm ở profile `backend`/`all` cài user-local Node `v22.23.5` (npm `10.9.9`) xác minh SHA-256 vào `~/.local/share/lora-harness/` và link `~/.local/bin/{node,npm,npx}`. Thiếu `python3` hỏi xác nhận `INSTALL` trước khi cài từ Ubuntu apt.
+- **Platform Support Classification (OS vs Capability):**
+  - **Phát hiện động:** `(os_id, version_id, codename, machine_arch/deb_arch, wsl2)` đọc từ `/etc/os-release` (không chạy shell expansion), `/proc/version`/`WSL_*`, và `scripts/harness_bootstrap_manifest.json` (`supported_platforms` + `docker_apt`).
+  - **`FULLY_SUPPORTED`:** Có installation manifest được phê duyệt **và** đã kiểm chứng cài đặt + vận hành thực tế (hiện tại: Ubuntu 24.04 `noble` `x86_64`).
+  - **`NOT_VERIFIED`:** Có installation manifest được phê duyệt (ví dụ Ubuntu 26.04 `resolute` hoặc `aarch64`) nhưng chưa đủ bằng chứng thực thi live trên môi trường đích.
+  - **`COMPATIBILITY_MODE`:** Bản Linux `x86_64`/`aarch64` chưa có OS installation manifest (ví dụ Debian 12, Ubuntu 22.04/25.04, Fedora): `--bootstrap` **không** tự động cài package OS/APT (`python3`, `git`, `gh`, `docker`), nhưng giữ nguyên và đánh giá dependency sẵn có; cho phép vận hành nếu vượt qua toàn bộ capability checks áp dụng theo profile.
+  - **`UNSUPPORTED`:** Non-Linux/non-POSIX, thiếu `/etc/os-release`, lệch `VERSION_ID` vs `VERSION_CODENAME`, kiến trúc không hỗ trợ, thiếu capability bắt buộc, hoặc thất bại filesystem/security boundaries.
+- **Providers & Node/Python:** Thiếu Codex (`0.172.0`) hoặc AGY (`1.5.21`) được tải từ URL chính thức trong manifest, kiểm tra SHA-256 (kèm SHA-512 với AGY) và cài user-local tại `~/.local/bin/{codex,agy}` (Linux `x86_64`/`aarch64`; không `curl | bash`, không tự nâng cấp bản sẵn có). Thiếu Node/npm ở profile `backend`/`all` cài user-local Node `v22.23.5` (npm `10.9.9`) xác minh SHA-256 vào `~/.local/share/lora-harness/` và link `~/.local/bin/{node,npm,npx}`. Thiếu `python3` chỉ hỏi `INSTALL` apt khi OS nằm trong manifest đã duyệt.
 - **Version Pinning & Cache:** Đọc pin từ `firmware/esp-idf-version.txt` (`v6.1`), `.go-version` (`1.27.3`), `backend-go/go.mod`, `deploy/compose.yaml` (không dùng `latest`; tag không thay thế digest lock). Profile `firmware`/`all` hydrate cache `gateway_master` và `sensor_node` trong bản sao tạm ESP-IDF v6.1, kiểm tra hash & lockfile từng byte trước khi đưa vào checkout; `backend`/`all` dùng `npm ci` trong thư mục tạm với lifecycle scripts bị tắt (kiểm tra offline nếu cache đã có; dừng an toàn nếu lệch lockfile).
-- **Docker Engine/Compose:** Giữ nguyên Docker Engine/Desktop và Node 22+ tương thích đang có. Khi thiếu Docker trên Ubuntu 24.04 (`amd64`/`arm64`), kiểm tra không xung đột (`docker.io`, `podman-docker`), cấu hình repo Docker chính thức qua GPG key pin SHA-256/fingerprint, cài `docker-ce`/`docker-ce-cli`/`containerd.io`/`docker-buildx-plugin`/`docker-compose-plugin`, và thông báo rõ trước `INSTALL` về việc kích hoạt `containerd.service`/`docker.service` qua `systemd` (hoặc hỏi xác nhận `DAEMON` riêng nếu đã cài sẵn). Thêm user vào nhóm `docker` (`DOCKER_GROUP`) luôn hỏi xác nhận riêng.
+- **Docker Engine/Compose & Non-Mixed APT:** Giữ nguyên Docker Engine/Desktop và Node 22+ tương thích đang có. Khi thiếu Docker trên OS có manifest (`docker_apt.ubuntu.{noble,resolute}`, `amd64`/`arm64`), kiểm tra không xung đột (`docker.io`, `podman-docker`), cấu hình repo Docker chính thức qua GPG key pin SHA-256/SHA-512/fingerprint, tạo `/etc/apt/sources.list.d/docker.sources` khớp đúng một suite của host (chặn `BLOCKED`/fail nếu có `docker.list` legacy hoặc trộn/sai suite), cài các package pin riêng theo phiên bản Ubuntu, và kích hoạt `containerd.service`/`docker.service` qua `systemd` sau xác nhận `INSTALL` (hoặc hỏi `DAEMON` riêng nếu đã cài sẵn). Thêm user vào nhóm `docker` (`DOCKER_GROUP`) luôn hỏi xác nhận riêng.
+- **Capability & Filesystem Probes (`harness_doctor.py`):** Kiểm chứng thực chất không chỉ kiểm tra tồn tại file: Python `>=3.10`, Git + clean filters, `gh --version` + auth config (`--check-auth` opt-in), CodeGraph (`>=1.6.2,<2.0.0`, schema, index/coverage/query + `INDEX_STALE` recovery hint `codegraph sync`), executable probe `codex --version`/`agy --version`, `docker info`/`docker compose version`, `node >=22` + `npm --version`, toolchain/cache theo profile, và `filesystem_boundaries` (non-symlinked repo / `AGENTS.md` / `.codegraph` / `~/.local` với quyền POSIX đọc/ghi/duyệt hợp lệ). Giữ nguyên Golden Journey không phụ thuộc file manifest trong repo tạm.
 - **CodeGraph (`#476`, bắt buộc mọi profile):**
   - Pin `@colbymchenry/codegraph` `1.6.2` (`https://github.com/colbymchenry/codegraph/releases/tag/v1.6.2`, `SHA256SUMS`, MIT; tarball standalone Node 24 + `node:sqlite`, Linux `x86_64`/`aarch64` — `aarch64` chưa kiểm chứng phần cứng thực tế `NOT_VERIFIED`).
   - Bảo toàn bản tương thích (`>=1.6.2,<2.0.0`); bản cũ hơn, sai schema hoặc sai checksum => `BLOCKED_CODEGRAPH`.
@@ -64,7 +71,7 @@ bash scripts/setup_harness.sh --install-mcp    # optional read-only MCP bridge (
 - Cache lệch lockfile hoặc cấu hình MCP xung đột => dừng/giữ nguyên bản hiện có (MCP `SKIP` => `NOT_VERIFIED`).
 
 ## OUTPUT_CONTRACT
-- `--json` trả `schema_version`, `profile`, `ready`, `failed_required_checks`, `checks`, `limitations`, cùng `environment_ready`, `environment_failed_checks`, `task_quality_status`, `onboarding_ready` (`WARN` không block; `SKIP` là chưa chạy, không phải `PASS`).
+- `--json` trả `schema_version`, `profile`, `platform` (`os_id`, `version_id`, `codename`, `machine_arch`, `deb_arch`, `wsl2`, `manifest_approved`, `compatible`, `live_verified`, `support_status`), `platform_support_status` (`FULLY_SUPPORTED` | `COMPATIBILITY_MODE` | `NOT_VERIFIED` | `UNSUPPORTED`), `ready`, `failed_required_checks`, `checks`, `capabilities`, `limitations`, cùng `environment_ready`, `environment_failed_checks`, `task_quality_status`, `onboarding_ready` (`WARN` không block; `SKIP` là chưa chạy, không phải `PASS`).
 - Báo cáo sự cố thường gặp và hướng dẫn xử lý chi tiết cho người dùng xem tại [`HARNESS_USER_GUIDE.md`](../HARNESS_USER_GUIDE.md).
 
 ## VERIFICATION

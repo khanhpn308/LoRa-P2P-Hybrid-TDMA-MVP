@@ -7,6 +7,9 @@
         "architectures": [
           "x86_64",
           "aarch64"
+        ],
+        "verified_architectures": [
+          "x86_64"
         ]
       },
       "26.04": {
@@ -14,7 +17,8 @@
         "architectures": [
           "x86_64",
           "aarch64"
-        ]
+        ],
+        "verified_architectures": []
       }
     }
   },

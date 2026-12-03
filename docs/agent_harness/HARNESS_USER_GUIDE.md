@@ -15,9 +15,9 @@ Agent Harness điều phối AI coding agent (Codex CLI & Antigravity `agy`) the
 
 ---
 
-## 2. Cài đặt & Bootstrap máy mới (Ubuntu 24.04 / WSL2)
+## 2. Cài đặt & Bootstrap máy mới (Ubuntu 24.04 / 26.04 WSL2 & Linux Compatibility Mode)
 
-Mở terminal **Ubuntu trong WSL2** hoặc Linux (không dùng Windows PowerShell cho lệnh Bash):
+Mở terminal **Ubuntu/Linux trong WSL2** hoặc Linux native (không dùng Windows PowerShell cho lệnh Bash):
 
 ```bash
 cd ~/projects/iot
@@ -32,12 +32,14 @@ python3 scripts/harness_doctor.py --profile all --repo . --json
 bash scripts/setup_harness.sh --profile all --repo . --smoke
 bash scripts/setup_harness.sh --profile all --check-auth --onboarding
 ```
+`harness_doctor.py` phân loại nền tảng theo 4 mức: `FULLY_SUPPORTED` (Ubuntu 24.04 `x86_64` đã kiểm chứng live), `NOT_VERIFIED` (có manifest nhưng chưa kiểm chứng live như Ubuntu 26.04 hoặc `aarch64`), `COMPATIBILITY_MODE` (Linux khác có sẵn đầy đủ dependency vượt qua capability checks), và `UNSUPPORTED` (non-Linux, lệch `os-release`, thiếu capability hoặc lỗi filesystem/security gate).
 
 ### 2.2 Bootstrap có xác nhận (`--bootstrap`)
 ```bash
 bash scripts/setup_harness.sh --bootstrap
 ```
 Wizard cho phép chọn:
+- **Nền tảng:** Tự cài đặt theo manifest trên **Ubuntu 24.04 (`noble`)** và **Ubuntu 26.04 (`resolute`)** (`x86_64`/`aarch64`, bảo vệ chống trộn APT `docker.sources` / `docker.list`); trên Linux khác chưa có manifest, wizard chạy ở **`COMPATIBILITY_MODE`** (không tự cài package OS/APT, chỉ đánh giá và dùng lại dependency sẵn có nếu đạt chuẩn).
 - **Profiles:** `core` (Git, Python, `gh`, AI CLI, CodeGraph), `firmware` (`core` + Docker + `espressif/idf:v6.1` + cache), `backend` (`core` + Go `1.27.3` + Node `v22.23.5` + Web `node_modules` + Docker/Compose/images), hoặc `all`. (`web` và `infra` là alias tương thích của `backend`).
 - **Xác nhận tường minh:** Wizard hiển thị kế hoạch theo [`scripts/harness_bootstrap_manifest.json`](../../scripts/harness_bootstrap_manifest.json) và chỉ cài khi bạn nhập từ khóa xác nhận (`INSTALL`, `PULL`, `DAEMON`, `DOCKER_GROUP`, `INDEX`, `LOGIN`, `INSTALL MCP`).
 - **Cài lẻ từng phần (khi cần):**

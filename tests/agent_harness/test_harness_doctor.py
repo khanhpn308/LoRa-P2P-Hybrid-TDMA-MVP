@@ -638,16 +638,21 @@ class HarnessDoctorTests(unittest.TestCase):
         # Golden Journey compatibility: manifest file is absent from repo fixture.
         self.assertFalse((self.repo / "scripts/harness_bootstrap_manifest.json").exists())
 
-        for version_id, codename in (("24.04", "noble"), ("26.04", "resolute")):
+        for version_id, codename, expected_status in (
+            ("24.04", "noble", "FULLY_SUPPORTED"),
+            ("26.04", "resolute", "NOT_VERIFIED"),
+        ):
             with self.subTest(version_id=version_id, codename=codename):
                 self.os_release_file.write_text(
                     f'ID=ubuntu\nVERSION_ID="{version_id}"\nVERSION_CODENAME={codename}\n',
                     encoding="utf-8",
                 )
                 # Core profile skips docker_apt_sources even if absent.
-                core_rep, _ = self.report(profile="core")
+                with patch("harness_bootstrap.platform.machine", return_value="x86_64"):
+                    core_rep, _ = self.report(profile="core")
                 self.assertTrue(core_rep["ready"])
                 self.assertEqual(core_rep["platform"]["codename"], codename)
+                self.assertEqual(core_rep["platform_support_status"], expected_status)
                 core_checks = {c["check"]: c["status"] for c in core_rep["checks"]}
                 self.assertEqual(core_checks["os_platform"], "PASS")
                 self.assertEqual(core_checks["docker_apt_sources"], "SKIP")
@@ -656,8 +661,10 @@ class HarnessDoctorTests(unittest.TestCase):
                 src_file = self.apt_sources_dir / "docker.sources"
                 if src_file.exists():
                     src_file.unlink()
-                fw_absent, _ = self.report(profile="firmware")
+                with patch("harness_bootstrap.platform.machine", return_value="x86_64"):
+                    fw_absent, _ = self.report(profile="firmware")
                 self.assertTrue(fw_absent["ready"])
+                self.assertEqual(fw_absent["platform_support_status"], expected_status)
                 self.assertEqual(
                     {c["check"]: c["status"] for c in fw_absent["checks"]}["docker_apt_sources"],
                     "SKIP",
@@ -672,14 +679,15 @@ class HarnessDoctorTests(unittest.TestCase):
                     "Signed-By: /etc/apt/keyrings/docker.asc\n",
                     encoding="utf-8",
                 )
-                fw_ok, _ = self.report(profile="firmware")
+                with patch("harness_bootstrap.platform.machine", return_value="x86_64"):
+                    fw_ok, _ = self.report(profile="firmware")
                 self.assertTrue(fw_ok["ready"])
                 self.assertEqual(
                     {c["check"]: c["status"] for c in fw_ok["checks"]}["docker_apt_sources"],
                     "PASS",
                 )
 
-                # Mixed or wrong suite fails required check.
+                # Mixed or wrong suite fails required check and demotes platform classification to UNSUPPORTED.
                 wrong_suite = "resolute" if codename == "noble" else "noble"
                 for bad in (
                     f"Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSuites: {wrong_suite}\nComponents: stable\n",
@@ -689,6 +697,7 @@ class HarnessDoctorTests(unittest.TestCase):
                     fw_bad, _ = self.report(profile="firmware")
                     self.assertFalse(fw_bad["ready"])
                     self.assertIn("docker_apt_sources", fw_bad["failed_required_checks"])
+                    self.assertEqual(fw_bad["platform_support_status"], "UNSUPPORTED")
 
                 # Legacy docker.list fails required check.
                 src_file.unlink()
@@ -697,19 +706,108 @@ class HarnessDoctorTests(unittest.TestCase):
                 self.assertIn("docker_apt_sources", fw_legacy["failed_required_checks"])
                 (self.apt_sources_dir / "docker.list").unlink()
 
-    def test_unsupported_os_or_mismatched_codename_blocks_doctor(self):
+    def test_compatibility_mode_and_unsupported_platforms(self):
+        # Unmanifested Linux distros pass when required capabilities pass -> COMPATIBILITY_MODE.
         for label, content in (
-            ("debian", 'ID=debian\nVERSION_ID="12"\nVERSION_CODENAME=bookworm\n'),
+            ("debian_12", 'ID=debian\nVERSION_ID="12"\nVERSION_CODENAME=bookworm\n'),
             ("ubuntu_22", 'ID=ubuntu\nVERSION_ID="22.04"\nVERSION_CODENAME=jammy\n'),
-            ("mismatch", 'ID=ubuntu\nVERSION_ID="26.04"\nVERSION_CODENAME=noble\n'),
+            ("ubuntu_25", 'ID=ubuntu\nVERSION_ID="25.04"\nVERSION_CODENAME=plucky\n'),
+            ("fedora_41", 'ID=fedora\nVERSION_ID="41"\n'),
         ):
-            with self.subTest(case=label):
+            with self.subTest(compat_case=label):
                 self.os_release_file.write_text(content, encoding="utf-8")
-                rep, _ = self.report(profile="firmware")
-                self.assertFalse(rep["ready"])
-                self.assertIn("os_platform", rep["failed_required_checks"])
+                with patch("harness_bootstrap.platform.machine", return_value="x86_64"):
+                    rep, _ = self.report(profile="firmware")
+                self.assertTrue(rep["ready"])
+                self.assertEqual(rep["platform_support_status"], "COMPATIBILITY_MODE")
                 by_name = {c["check"]: c["status"] for c in rep["checks"]}
+                self.assertEqual(by_name["os_platform"], "PASS")
                 self.assertEqual(by_name["docker_apt_sources"], "SKIP")
+
+                # Missing required capability in compatibility mode fails closed as UNSUPPORTED.
+                bad_rep, _ = self.report(
+                    profile="firmware",
+                    which=lambda name: None if name == "codegraph" else self.which(name),
+                )
+                self.assertFalse(bad_rep["ready"])
+                self.assertEqual(bad_rep["platform_support_status"], "UNSUPPORTED")
+
+        # Mismatched codename, missing os-release, unsupported arch, and non-Linux fail closed as UNSUPPORTED.
+        self.os_release_file.write_text('ID=ubuntu\nVERSION_ID="26.04"\nVERSION_CODENAME=noble\n', encoding="utf-8")
+        mismatch_rep, _ = self.report(profile="firmware")
+        self.assertFalse(mismatch_rep["ready"])
+        self.assertIn("os_platform", mismatch_rep["failed_required_checks"])
+        self.assertEqual(mismatch_rep["platform_support_status"], "UNSUPPORTED")
+
+        with patch("harness_bootstrap.sys.platform", "win32"):
+            win_rep, _ = self.report(profile="core")
+        self.assertFalse(win_rep["ready"])
+        self.assertIn("os_platform", win_rep["failed_required_checks"])
+        self.assertEqual(win_rep["platform_support_status"], "UNSUPPORTED")
+
+        # Ubuntu 24.04 aarch64 has manifest but is not yet live-verified -> NOT_VERIFIED.
+        self.os_release_file.write_text('ID=ubuntu\nVERSION_ID="24.04"\nVERSION_CODENAME=noble\n', encoding="utf-8")
+        with patch("harness_bootstrap.platform.machine", return_value="aarch64"):
+            arm_rep, _ = self.report(profile="core")
+        self.assertTrue(arm_rep["ready"])
+        self.assertEqual(arm_rep["platform_support_status"], "NOT_VERIFIED")
+
+    def test_executable_probes_and_filesystem_boundaries_fail_closed(self):
+        # Codex present on PATH but failing `--version` probe must not pass ai_provider.
+        def fail_codex_probe(argv, timeout=10):
+            return Path(argv[0]).name != "codex"
+
+        rep_ai, _ = self.report(profile="core", probe=fail_codex_probe)
+        self.assertFalse(rep_ai["ready"])
+        self.assertIn("ai_provider", rep_ai["failed_required_checks"])
+        self.assertEqual(rep_ai["platform_support_status"], "UNSUPPORTED")
+        by_name = {c["check"]: c for c in rep_ai["checks"]}
+        self.assertEqual(by_name["codex_cli"]["status"], "WARN")
+        self.assertIn("probe", by_name["codex_cli"]["detail"])
+        worker_cap = next(c for c in rep_ai["capabilities"] if c["role"] == "worker")
+        self.assertEqual(worker_cap["status"], "UNAVAILABLE_BLOCKED")
+
+        # Broken gh executable probe fails core.
+        rep_gh, _ = self.report(profile="core", probe=lambda argv, timeout=10: Path(argv[0]).name != "gh")
+        self.assertIn("gh", rep_gh["failed_required_checks"])
+
+        # Broken npm executable probe fails backend node_cli even when node >= 22.
+        (self.repo / ".go-version").write_text("1.27.3\n", encoding="utf-8")
+        (self.repo / "backend-go").mkdir(exist_ok=True)
+        (self.repo / "backend-go/go.mod").write_text("module example\n\ngo 1.27.3\n", encoding="utf-8")
+        web = self.repo / "clients/web-dashboard"
+        (web / "node_modules").mkdir(parents=True, exist_ok=True)
+        for name in ("package.json", "package-lock.json", "node_modules/.package-lock.json"):
+            (web / name).write_text("{}\n", encoding="utf-8")
+
+        def ok_node_stdout(argv, timeout=10, *, max_output=8192):
+            if Path(argv[0]).name == "node" and argv[1:] == ["--version"]:
+                return (0, "v22.23.5\n")
+            if Path(argv[0]).name == "go" and argv[1:] == ["version"]:
+                return (0, "go version go1.27.3 linux/amd64\n")
+            return self._healthy_codegraph_stdout(argv, timeout=timeout, max_output=max_output)
+
+        rep_npm, _ = self.report(
+            profile="backend",
+            probe=lambda argv, timeout=10: Path(argv[0]).name != "npm",
+            probe_stdout=ok_node_stdout,
+        )
+        self.assertIn("node_cli", rep_npm["failed_required_checks"])
+
+        # Symlinked .codegraph or symlinked ~/.local boundary fails filesystem_boundaries.
+        (self.repo / ".codegraph").symlink_to(self.repo / "somewhere")
+        rep_cg_sym, _ = self.report(profile="core")
+        self.assertIn("filesystem_boundaries", rep_cg_sym["failed_required_checks"])
+        self.assertEqual(rep_cg_sym["platform_support_status"], "UNSUPPORTED")
+        (self.repo / ".codegraph").unlink()
+
+        bad_home = Path(self.tmp.name) / "bad_home"
+        bad_home.mkdir()
+        (bad_home / ".local").symlink_to(Path(self.tmp.name) / "target_local")
+        with patch.object(doctor.Path, "home", return_value=bad_home):
+            rep_home_sym, _ = self.report(profile="core")
+        self.assertIn("filesystem_boundaries", rep_home_sym["failed_required_checks"])
+        self.assertEqual(rep_home_sym["platform_support_status"], "UNSUPPORTED")
 
 
 if __name__ == "__main__":
