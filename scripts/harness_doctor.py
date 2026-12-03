@@ -13,19 +13,25 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 # Preserve the read-only diagnostic contract when importing the local helper.
 sys.dont_write_bytecode = True
 from harness_bootstrap import (
+    classify_platform_support,
     detect_expected_codegraph_languages,
+    detect_host_platform,
     evaluate_codegraph_status,
     is_compatible_codegraph_version,
     parse_codegraph_semver,
     required_services,
     service_image_pins,
+    validate_docker_sources_file,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
+OS_RELEASE_PATH = Path("/etc/os-release")
+DOCKER_APT_SOURCES_DIR = Path("/etc/apt/sources.list.d")
 MIN_PYTHON = (3, 10)
 PROFILES = ("core", "firmware", "backend", "all")
 PROFILE_ALIASES = {"web": "backend", "infra": "backend"}
@@ -38,6 +44,16 @@ _GIT_FILTER_RE = re.compile(r"^filter\.([^.\s]+)\.(?:clean|process)\s+\S")
 def probe(argv: list[str], timeout: int = 10) -> bool:
     """Run a bounded fixed command; suppress output to avoid credential exposure."""
     try:
+        if argv and Path(argv[0]).name == "gh" and argv[1:] == ["--version"]:
+            # Avoid gh auto-migration failures on minimal/offline hosts.yml during binary probe.
+            with tempfile.TemporaryDirectory(prefix="gh-probe-") as tmp_cfg:
+                env = dict(os.environ)
+                env["GH_CONFIG_DIR"] = tmp_cfg
+                completed = subprocess.run(
+                    argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, timeout=timeout, check=False, env=env,
+                )
+                return completed.returncode == 0
         completed = subprocess.run(
             argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, timeout=timeout, check=False,
@@ -86,6 +102,51 @@ def _no_symlink_components(repo: Path, relative: str) -> bool:
         if current.is_symlink():
             return False
     return current.is_file() and current.resolve().is_relative_to(root)
+
+
+def _check_filesystem_boundaries(raw_repo: Path, repo: Path, add) -> bool:
+    """Verify non-symlinked repo, .codegraph, and ~/.local boundaries with required POSIX permissions."""
+    issues: list[str] = []
+    if raw_repo.is_symlink() or not repo.is_dir():
+        issues.append(f"repo root '{raw_repo}' is symlinked or not a directory")
+    elif not os.access(repo, os.R_OK | os.X_OK):
+        issues.append(f"repo root '{repo}' lacks POSIX read/traverse permissions")
+
+    cg_dir = repo / ".codegraph"
+    if os.path.lexists(cg_dir):
+        if cg_dir.is_symlink() or not cg_dir.is_dir():
+            issues.append(f"'{cg_dir}' is symlinked or not a directory")
+        elif not os.access(cg_dir, os.R_OK | os.W_OK | os.X_OK):
+            issues.append(f"'{cg_dir}' lacks POSIX read/write/traverse permissions")
+
+    home = Path.home()
+    if os.path.lexists(home):
+        if home.is_symlink() or not home.is_dir():
+            issues.append(f"home directory '{home}' is symlinked or not a directory")
+        else:
+            local_root = home / ".local"
+            for local_path in (
+                local_root,
+                local_root / "bin",
+                local_root / "share",
+                local_root / "share" / "lora-harness",
+            ):
+                if os.path.lexists(local_path):
+                    if local_path.is_symlink() or not local_path.is_dir():
+                        issues.append(f"'{local_path}' is symlinked or not a directory")
+                    elif not os.access(local_path, os.R_OK | os.W_OK | os.X_OK):
+                        issues.append(f"'{local_path}' lacks POSIX read/write/traverse permissions")
+
+    ok = not issues
+    add(
+        "filesystem_boundaries",
+        ok,
+        True,
+        "Repository, .codegraph, and ~/.local filesystem boundaries and POSIX permissions valid",
+        "Unsafe filesystem boundary: " + "; ".join(issues),
+        "Use regular non-symlinked directories with user read/write/traverse permissions for repo, .codegraph, and ~/.local.",
+    )
+    return ok
 
 
 def _find_off_path_binary(candidate: Path) -> str | None:
@@ -358,6 +419,7 @@ def collect(repo: Path = ROOT, profile: str = "core",
     profile = PROFILE_ALIASES.get(profile, profile)
     if profile not in PROFILES:
         raise ValueError("Unknown profile")
+    raw_repo = repo
     repo = repo.resolve()
     checks: list[dict] = []
 
@@ -369,6 +431,13 @@ def collect(repo: Path = ROOT, profile: str = "core",
     add("python", sys.version_info >= MIN_PYTHON, True,
         "Python version supported", "Python 3.10 or newer required",
         "Install Python 3 with your OS package manager.")
+
+    platform = detect_host_platform(OS_RELEASE_PATH, repo=repo)
+    add("os_platform", bool(platform.get("compatible", False)), True,
+        str(platform["detail"]), str(platform["detail"]),
+        "Run on Linux x86_64/aarch64 (Ubuntu 24.04/26.04 manifest-supported or compatible Linux with required capabilities).")
+
+    _check_filesystem_boundaries(raw_repo, repo, add)
 
     git = shutil.which("git")
     add("git", bool(git) and probe(["git", "--version"]), True,
@@ -410,15 +479,16 @@ def collect(repo: Path = ROOT, profile: str = "core",
             "Unsupported Git clean/process filter detected",
             "Remove non-LFS filter.*.clean/process before running Host gates.")
 
-    agents_ok = _no_symlink_components(repo, "AGENTS.md")
+    agents_ok = _no_symlink_components(repo, "AGENTS.md") and os.access(repo / "AGENTS.md", os.R_OK)
     add("agents_context_integrity", agents_ok, True,
-        "AGENTS.md is a regular non-symlinked file",
-        "AGENTS.md missing or uses symlinked path",
-        "Ensure AGENTS.md is a tracked regular file inside the checkout.")
+        "AGENTS.md is a regular non-symlinked readable file",
+        "AGENTS.md missing, unreadable, or uses symlinked path",
+        "Ensure AGENTS.md is a tracked regular readable file inside the checkout.")
 
     gh = shutil.which("gh")
-    add("gh", bool(gh), True, "GitHub CLI present", "GitHub CLI missing",
-        "Install gh using the supported OS package.")
+    add("gh", bool(gh) and probe([gh, "--version"]), True,
+        "GitHub CLI executable verified", "GitHub CLI missing or non-executable",
+        "Install gh using your OS package manager.")
     configured = auth_configured()
     add("gh_auth_config", configured, True, "GitHub auth configuration detected; "
         "token validity NOT_VERIFIED", "GitHub auth not configured",
@@ -441,8 +511,15 @@ def collect(repo: Path = ROOT, profile: str = "core",
 
     codex, agy = shutil.which("codex"), shutil.which("agy")
     codex_off_path = None if codex else _find_off_path_binary(Path.home() / ".local" / "bin" / "codex")
+    codex_ok = False
     if codex:
-        add("codex_cli", True, False, "Codex CLI found on PATH", "")
+        codex_ok = probe([codex, "--version"])
+        if codex_ok:
+            add("codex_cli", True, False, "Codex CLI executable verified on PATH", "")
+        else:
+            add("codex_cli", False, False, "",
+                f"Codex CLI at {codex} failed executable probe (--version)",
+                "Verify Codex CLI binary compatibility and permissions.")
     elif codex_off_path:
         add("codex_cli", False, False, "",
             f"Codex CLI not on PATH (found off-PATH at {codex_off_path})",
@@ -452,8 +529,15 @@ def collect(repo: Path = ROOT, profile: str = "core",
             "Install via the provider's official instructions if you choose Codex.")
 
     agy_off_path = None if agy else _find_off_path_binary(Path.home() / ".local" / "bin" / "agy")
+    agy_ok = False
     if agy:
-        add("agy_cli", True, False, "AGY CLI found on PATH", "")
+        agy_ok = probe([agy, "--version"])
+        if agy_ok:
+            add("agy_cli", True, False, "AGY CLI executable verified on PATH", "")
+        else:
+            add("agy_cli", False, False, "",
+                f"AGY CLI at {agy} failed executable probe (--version)",
+                "Verify AGY CLI binary compatibility and permissions.")
     elif agy_off_path:
         add("agy_cli", False, False, "",
             f"AGY CLI not on PATH (found off-PATH at {agy_off_path})",
@@ -461,10 +545,11 @@ def collect(repo: Path = ROOT, profile: str = "core",
     else:
         add("agy_cli", False, False, "", "AGY CLI not found",
             "Run 'bash scripts/setup_harness.sh --bootstrap' or install via official instructions if you choose AGY.")
-    ai_ok = bool(codex or agy)
+    ai_ok = codex_ok or agy_ok
     add("ai_provider", ai_ok, True,
-        "At least one AI CLI present on PATH", "Neither codex nor agy is available on PATH",
-        "Install at least one CLI (or add ~/.local/bin to PATH) and authenticate it manually.")
+        "At least one AI CLI executable verified on PATH",
+        "Neither codex nor agy passed executable probe on PATH",
+        "Install at least one working CLI (or add ~/.local/bin to PATH) and authenticate it manually.")
 
     env_ok, env_detail = _env_isolation_ok()
     add("env_isolation", env_ok, True, env_detail, env_detail,
@@ -477,6 +562,25 @@ def collect(repo: Path = ROOT, profile: str = "core",
     daemon = False
     esp_idf_image_ok = False
     if needs_docker:
+        if platform["supported"]:
+            src_status, src_detail = validate_docker_sources_file(
+                DOCKER_APT_SOURCES_DIR,
+                expected_suite=str(platform["codename"]),
+            )
+            if src_status == "SKIP":
+                checks.append(item("docker_apt_sources", "SKIP", False, src_detail))
+            else:
+                add("docker_apt_sources", src_status == "PASS", True,
+                    src_detail, src_detail,
+                    "Align /etc/apt/sources.list.d/docker.sources with host Ubuntu codename and remove legacy docker.list.")
+        else:
+            reason = (
+                "compatibility mode (no approved OS APT manifest)"
+                if platform.get("compatible")
+                else "unsupported os_platform"
+            )
+            checks.append(item("docker_apt_sources", "SKIP", False,
+                               f"Skipped Docker APT source suite check ({reason})"))
         add("docker_cli", bool(docker), True,
             "Docker CLI installed", "Docker CLI missing",
             "Install Docker Engine in WSL2/Linux; Docker Desktop is optional.")
@@ -536,7 +640,7 @@ def collect(repo: Path = ROOT, profile: str = "core",
             for name in ("esp_idf_pin", "esp_idf_image", "firmware_deps_cache"):
                 checks.append(item(name, "SKIP", False, f"Not required in {profile} profile"))
     else:
-        for name in ("docker_cli", "docker_daemon", "docker_compose",
+        for name in ("docker_apt_sources", "docker_cli", "docker_daemon", "docker_compose",
                      "esp_idf_pin", "esp_idf_image", "firmware_deps_cache"):
             checks.append(item(name, "SKIP", False, f"Not required in {profile} profile"))
 
@@ -638,10 +742,14 @@ def collect(repo: Path = ROOT, profile: str = "core",
                 add("node_cli", False, True, "",
                     f"Node.js {node_out.strip()} is older than required v22+",
                     "Install Node.js 22+ before running web checks.")
+            elif not probe([npm_bin, "--version"]):
+                add("node_cli", False, True, "",
+                    f"npm at {npm_bin} failed executable probe (--version)",
+                    "Ensure working Node.js 22+ and npm are available on PATH.")
             else:
                 detail = (
-                    f"Node.js ({node_out.strip()}) and npm available"
-                    if node_ver_match else "Node.js and npm available"
+                    f"Node.js ({node_out.strip()}) and npm executable verified"
+                    if node_ver_match else "Node.js and npm executable verified"
                 )
                 add("node_cli", True, True, detail, "", "")
         elif node_off_path:
@@ -666,8 +774,8 @@ def collect(repo: Path = ROOT, profile: str = "core",
     mcp_sdk_ok = _find_off_path_binary(mcp_py) is not None
     capabilities = build_role_capabilities(
         ai_ok=ai_ok,
-        codex_path=codex,
-        agy_path=agy,
+        codex_path=codex if codex_ok else None,
+        agy_path=agy if agy_ok else None,
         docker_ok=bool(docker) and daemon,
         esp_idf_ok=esp_idf_image_ok,
         mcp_sdk_ok=mcp_sdk_ok,
@@ -675,7 +783,10 @@ def collect(repo: Path = ROOT, profile: str = "core",
     )
 
     failures = [v["check"] for v in checks if v["required"] and v["status"] != "PASS"]
+    support_status = classify_platform_support(platform, failures)
     return {"schema_version": 1, "profile": profile, "repo": str(repo),
+            "platform": platform,
+            "platform_support_status": support_status,
             "ready": not failures, "failed_required_checks": failures,
             "checks": checks, "capabilities": capabilities,
             "limitations": [
@@ -791,6 +902,8 @@ def classify_readiness(report: dict, smoke: dict | None = None) -> dict:
     report["onboarding_ready"] = environment_ready and task_quality_status in (
         "TASK_QUALITY_PASS", "TASK_QUALITY_BLOCKED"
     )
+    if "platform" in report:
+        report["platform_support_status"] = classify_platform_support(report["platform"], environment_failures)
     return report
 
 
@@ -820,7 +933,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
-        print(f"LoRa Harness doctor | profile={profile} | repo={report['repo']}")
+        plat = report.get("platform", {})
+        status = report.get("platform_support_status", "UNSUPPORTED")
+        print(
+            f"LoRa Harness doctor | profile={profile} | repo={report['repo']} "
+            f"| platform_support={status} (wsl2={bool(plat.get('wsl2', False))})"
+        )
         for result in report["checks"]:
             print(f"[{result['status']}] {result['check']}: {result['detail']}")
             if result["status"] in ("FAIL", "WARN") and result["hint"]:
