@@ -60,6 +60,18 @@ esp_err_t node_event_fifo_ack(node_event_fifo_t *fifo, uint32_t event_ref) {
     }
     return ESP_OK;
 }
+esp_err_t node_event_fifo_discard_head(node_event_fifo_t *fifo) {
+    if (!fifo) return ESP_ERR_INVALID_ARG;
+    if (fifo->count == 0U) return ESP_ERR_NOT_FOUND;
+    fifo->head = (fifo->head + 1U) % NODE_EVENT_FIFO_CAPACITY;
+    fifo->count--;
+    fifo->dropped_event_count++;
+    while (fifo->count > 0U && fifo->items[fifo->head].acked) {
+        fifo->head = (fifo->head + 1U) % NODE_EVENT_FIFO_CAPACITY;
+        fifo->count--;
+    }
+    return ESP_OK;
+}
 esp_err_t node_event_fifo_record_retry(node_event_fifo_t *fifo, uint32_t event_ref) {
     if (!fifo || fifo->count == 0U) return ESP_ERR_NOT_FOUND;
     for (size_t i = 0; i < fifo->count; i++) {

@@ -204,6 +204,109 @@ static int test_fifo_negative_and_bounds(void)
     ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, node_event_fifo_peek_pending(NULL, &item));
     ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, node_event_fifo_peek_pending(&fifo, NULL));
     ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, node_event_fifo_push(NULL, 1, 1, 1, NULL));
+    ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, node_event_fifo_discard_head(NULL));
+
+    return 0;
+}
+
+static int test_fifo_discard_head_empty_and_single(void)
+{
+    node_event_fifo_t fifo;
+    ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_init(&fifo, 0U, 1U));
+
+    /* Discard on empty FIFO returns ESP_ERR_NOT_FOUND without mutating dropped count */
+    ASSERT_EQUAL_INT(ESP_ERR_NOT_FOUND, node_event_fifo_discard_head(&fifo));
+    ASSERT_EQUAL_U32(0U, node_event_fifo_get_dropped_count(&fifo));
+    ASSERT_EQUAL_INT(0, (int)node_event_fifo_get_pending_count(&fifo));
+
+    /* Push single item and discard */
+    uint32_t ref1 = 0U;
+    ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_push(&fifo, 1000U, 0x01U, 42, &ref1));
+    ASSERT_EQUAL_INT(1, (int)node_event_fifo_get_pending_count(&fifo));
+
+    ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_discard_head(&fifo));
+    ASSERT_EQUAL_INT(0, (int)node_event_fifo_get_pending_count(&fifo));
+    ASSERT_EQUAL_U32(1U, node_event_fifo_get_dropped_count(&fifo));
+
+    node_event_fifo_item_t item;
+    ASSERT_EQUAL_INT(ESP_ERR_NOT_FOUND, node_event_fifo_peek_pending(&fifo, &item));
+    ASSERT_EQUAL_INT(ESP_ERR_NOT_FOUND, node_event_fifo_discard_head(&fifo));
+    ASSERT_EQUAL_U32(1U, node_event_fifo_get_dropped_count(&fifo));
+
+    return 0;
+}
+
+static int test_fifo_discard_head_multi_and_wraparound(void)
+{
+    node_event_fifo_t fifo;
+    ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_init(&fifo, 2U, 10U));
+
+    /* Multi-item discard advances head sequentially */
+    uint32_t ref1 = 0U, ref2 = 0U, ref3 = 0U;
+    ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_push(&fifo, 100U, 1U, 11, &ref1));
+    ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_push(&fifo, 200U, 2U, 22, &ref2));
+    ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_push(&fifo, 300U, 3U, 33, &ref3));
+
+    ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_discard_head(&fifo));
+    ASSERT_EQUAL_INT(2, (int)node_event_fifo_get_pending_count(&fifo));
+    ASSERT_EQUAL_U32(3U, node_event_fifo_get_dropped_count(&fifo));
+
+    node_event_fifo_item_t item;
+    ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_peek_pending(&fifo, &item));
+    ASSERT_EQUAL_U32(ref2, item.event_ref);
+
+    ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_discard_head(&fifo));
+    ASSERT_EQUAL_INT(1, (int)node_event_fifo_get_pending_count(&fifo));
+    ASSERT_EQUAL_U32(4U, node_event_fifo_get_dropped_count(&fifo));
+
+    ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_peek_pending(&fifo, &item));
+    ASSERT_EQUAL_U32(ref3, item.event_ref);
+
+    ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_discard_head(&fifo));
+    ASSERT_EQUAL_INT(0, (int)node_event_fifo_get_pending_count(&fifo));
+    ASSERT_EQUAL_U32(5U, node_event_fifo_get_dropped_count(&fifo));
+
+    /* Wraparound across full capacity (16) */
+    uint32_t expected_dropped = 5U;
+    for (uint32_t i = 0U; i < (NODE_EVENT_FIFO_CAPACITY * 2U) + 3U; i++) {
+        uint32_t pushed_ref = 0U;
+        ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_push(&fifo, 1000U + i, 0x01U, (int16_t)i, &pushed_ref));
+        ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_peek_pending(&fifo, &item));
+        ASSERT_EQUAL_U32(pushed_ref, item.event_ref);
+        ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_discard_head(&fifo));
+        expected_dropped++;
+        ASSERT_EQUAL_U32(expected_dropped, node_event_fifo_get_dropped_count(&fifo));
+        ASSERT_EQUAL_INT(0, (int)node_event_fifo_get_pending_count(&fifo));
+    }
+
+    return 0;
+}
+
+static int test_fifo_discard_head_cascades_acked(void)
+{
+    node_event_fifo_t fifo;
+    ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_init(&fifo, 0U, 1U));
+
+    uint32_t ref1 = 0U, ref2 = 0U, ref3 = 0U, ref4 = 0U;
+    ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_push(&fifo, 100U, 1U, 1, &ref1));
+    ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_push(&fifo, 200U, 1U, 2, &ref2));
+    ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_push(&fifo, 300U, 1U, 3, &ref3));
+    ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_push(&fifo, 400U, 1U, 4, &ref4));
+
+    /* ACK ref2 and ref3 out of order; head remains at ref1 */
+    ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_ack(&fifo, ref2));
+    ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_ack(&fifo, ref3));
+    ASSERT_EQUAL_INT(2, (int)node_event_fifo_get_pending_count(&fifo));
+
+    /* Discarding ref1 must cascade past already-acked ref2 and ref3, leaving only ref4 */
+    ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_discard_head(&fifo));
+    ASSERT_EQUAL_U32(1U, node_event_fifo_get_dropped_count(&fifo));
+    ASSERT_EQUAL_INT(1, (int)node_event_fifo_get_pending_count(&fifo));
+    ASSERT_EQUAL_INT(1, (int)fifo.count);
+
+    node_event_fifo_item_t item;
+    ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_peek_pending(&fifo, &item));
+    ASSERT_EQUAL_U32(ref4, item.event_ref);
 
     return 0;
 }
@@ -220,6 +323,9 @@ int main(void)
     TEST_RUN(test_fifo_overflow_drop_oldest);
     TEST_RUN(test_fifo_retry_count);
     TEST_RUN(test_fifo_negative_and_bounds);
+    TEST_RUN(test_fifo_discard_head_empty_and_single);
+    TEST_RUN(test_fifo_discard_head_multi_and_wraparound);
+    TEST_RUN(test_fifo_discard_head_cascades_acked);
 
     if (failures == 0) {
         printf("All Node Event FIFO unit tests PASSED successfully!\n");

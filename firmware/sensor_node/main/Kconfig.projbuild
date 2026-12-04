@@ -175,4 +175,19 @@ menu "Sensor Node Configuration"
                 Default: 200 ms (recommended range: 50 - 1000 ms).
     endmenu
 
+    menu "Operation Mode & Lab Test Mode"
+        config NODE_TEST_MODE
+            bool "Enable Automated 100-Event Lab Test Mode"
+            default n
+            help
+                Default (n): Normal operation mode (100% preserved).
+                When enabled (y): After OTA V2 Join completes, pressing the EXT0 wakeup button
+                starts an automated lab test that transmits 100 UP_EVENT (0x41, 26B) frames
+                via MAC V2 CAD + exponential random backoff + Stop-and-Wait ARQ, using a random
+                timer wakeup interval in [1000..5000] ms (step 500 ms) between events.
+                Downlink handling accepts only verified DOWN_EVENT_ACK frames and discards
+                failed head events so the queue cannot stall.
+                LAB TEST ONLY: 1..5 s intervals exceed the VN920 1.0% commercial duty cycle.
+    endmenu
+
 endmenu

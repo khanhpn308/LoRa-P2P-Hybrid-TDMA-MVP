@@ -16,29 +16,45 @@
 
 static const char *TAG = "node_event_tx";
 
-esp_err_t node_cad_event_tx_and_ack(const node_mac_config_t *cfg,
-                                    node_event_fifo_t *fifo,
-                                    uint32_t *inout_uplink_counter,
-                                    bool *out_event_acked)
+esp_err_t node_cad_event_tx_and_ack_ex(const node_mac_config_t *cfg,
+                                       node_event_fifo_t *fifo,
+                                       uint32_t *inout_uplink_counter,
+                                       const node_event_tx_options_t *options,
+                                       node_event_tx_result_t *out_result)
 {
-    if (cfg == NULL || fifo == NULL || inout_uplink_counter == NULL || out_event_acked == NULL) {
+    if (cfg == NULL || fifo == NULL || inout_uplink_counter == NULL || out_result == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
 
-    *out_event_acked = false;
+    (void)memset(out_result, 0, sizeof(*out_result));
+    out_result->outcome = NODE_EVENT_TX_OUTCOME_NONE;
+
+    const bool ack_only_downlink = (options != NULL) ? options->ack_only_downlink : false;
+    const bool discard_head_on_failure = (options != NULL) ? options->discard_head_on_failure : false;
 
     node_event_fifo_item_t event_item;
     esp_err_t peek_err = node_event_fifo_peek_pending(fifo, &event_item);
     if (peek_err != ESP_OK) {
         ESP_LOGD(TAG, "No pending event in FIFO");
+        out_result->outcome = NODE_EVENT_TX_OUTCOME_NONE;
         return ESP_OK;
     }
 
     ESP_LOGI(TAG, "==================================================");
     ESP_LOGI(TAG, ">>> CAD + ARQ EVENT TRANSMISSION SESSION <<<");
-    ESP_LOGI(TAG, "Pending Event: Ref=%" PRIu32 ", Code=%u, Value=%" PRIu32,
-             event_item.event_ref, event_item.event_code, event_item.event_value);
+    ESP_LOGI(TAG, "Pending Event: Ref=%" PRIu32 ", Code=%u, Value=%d",
+             event_item.event_ref, (unsigned int)event_item.event_code, (int)event_item.event_value);
     ESP_LOGI(TAG, "==================================================");
+
+    /* Fail closed on uplink frame counter exhaustion to preserve AES-CCM nonce uniqueness (SEC-005) */
+    if (*inout_uplink_counter == UINT32_MAX) {
+        ESP_LOGE(TAG, "Uplink frame counter exhausted; blocking TX to prevent nonce reuse");
+        out_result->outcome = NODE_EVENT_TX_OUTCOME_ERROR;
+        if (discard_head_on_failure) {
+            (void)node_event_fifo_discard_head(fifo);
+        }
+        return ESP_ERR_INVALID_STATE;
+    }
 
     /* 1. Assemble and encrypt UP_EVENT (26 bytes) once for this session */
     uint32_t uplink_counter = ++(*inout_uplink_counter);
@@ -50,10 +66,29 @@ esp_err_t node_cad_event_tx_and_ack(const node_mac_config_t *cfg,
     };
     uint8_t raw_hdr[7];
     size_t hdr_written = 0U;
-    (void)lora_mac_v2_header_encode(&hdr, raw_hdr, sizeof(raw_hdr), &hdr_written);
+    esp_err_t hdr_err = lora_mac_v2_header_encode(&hdr, raw_hdr, sizeof(raw_hdr), &hdr_written);
+    if (hdr_err != ESP_OK || hdr_written != sizeof(raw_hdr)) {
+        ESP_LOGE(TAG, "UP_EVENT header encode failed: %s", esp_err_to_name(hdr_err));
+        out_result->outcome = NODE_EVENT_TX_OUTCOME_ERROR;
+        if (discard_head_on_failure) {
+            (void)node_event_fifo_discard_head(fifo);
+        }
+        return (hdr_err != ESP_OK) ? hdr_err : ESP_ERR_INVALID_SIZE;
+    }
 
     uint8_t nonce[13];
-    (void)lora_mac_v2_build_nonce(cfg->session_nonce_prefix, LORA_MAC_V2_DIR_UPLINK, uplink_counter, nonce);
+    esp_err_t nonce_err = lora_mac_v2_build_nonce(cfg->session_nonce_prefix,
+                                                  LORA_MAC_V2_DIR_UPLINK,
+                                                  uplink_counter,
+                                                  nonce);
+    if (nonce_err != ESP_OK) {
+        ESP_LOGE(TAG, "UP_EVENT nonce construction failed: %s", esp_err_to_name(nonce_err));
+        out_result->outcome = NODE_EVENT_TX_OUTCOME_ERROR;
+        if (discard_head_on_failure) {
+            (void)node_event_fifo_discard_head(fifo);
+        }
+        return nonce_err;
+    }
 
     lora_mac_v2_up_event_t up_evt = {
         .event_ref = event_item.event_ref,
@@ -63,7 +98,16 @@ esp_err_t node_cad_event_tx_and_ack(const node_mac_config_t *cfg,
     };
     uint8_t pt[11];
     size_t pt_written = 0U;
-    (void)lora_mac_v2_up_event_serialize(&up_evt, pt, sizeof(pt), &pt_written);
+    esp_err_t ser_err = lora_mac_v2_up_event_serialize(&up_evt, pt, sizeof(pt), &pt_written);
+    if (ser_err != ESP_OK || pt_written != sizeof(pt)) {
+        lora_mac_crypto_zeroize(pt, sizeof(pt));
+        ESP_LOGE(TAG, "UP_EVENT plaintext serialization failed: %s", esp_err_to_name(ser_err));
+        out_result->outcome = NODE_EVENT_TX_OUTCOME_ERROR;
+        if (discard_head_on_failure) {
+            (void)node_event_fifo_discard_head(fifo);
+        }
+        return (ser_err != ESP_OK) ? ser_err : ESP_ERR_INVALID_SIZE;
+    }
 
     uint8_t ct[11];
     uint8_t ccm_tag[8];
@@ -75,13 +119,20 @@ esp_err_t node_cad_event_tx_and_ack(const node_mac_config_t *cfg,
     lora_mac_crypto_zeroize(pt, sizeof(pt));
     if (enc_err != ESP_OK) {
         ESP_LOGE(TAG, "UP_EVENT encryption failed: %s", esp_err_to_name(enc_err));
+        out_result->outcome = NODE_EVENT_TX_OUTCOME_ERROR;
+        if (discard_head_on_failure) {
+            (void)node_event_fifo_discard_head(fifo);
+        }
         return enc_err;
     }
 
     uint8_t wire_tx[26];
-    (void)memcpy(&wire_tx[0], raw_hdr, 7);
-    (void)memcpy(&wire_tx[7], ct, 11);
-    (void)memcpy(&wire_tx[18], ccm_tag, 8);
+    (void)memcpy(&wire_tx[0], raw_hdr, 7U);
+    (void)memcpy(&wire_tx[7], ct, 11U);
+    (void)memcpy(&wire_tx[18], ccm_tag, 8U);
+
+    /* Ensure SX1276 is in STANDBY before starting CAD + ARQ loop */
+    (void)sx1276_standby();
 
     /* 2. Intra-session Stop-and-Wait ARQ loop */
     uint8_t tx_retries = 0U;
@@ -93,13 +144,14 @@ esp_err_t node_cad_event_tx_and_ack(const node_mac_config_t *cfg,
 
         /* 2a. CAD with exponential random backoff (ADR-0004: up to MAX_CAD_RETRIES=5) */
         bool channel_clear = false;
-        for (uint8_t attempt = 1; attempt <= NODE_CAD_MAX_RETRIES; attempt++) {
+        for (uint8_t attempt = 1U; attempt <= NODE_CAD_MAX_RETRIES; attempt++) {
+            out_result->cad_attempts++;
             bool activity = false;
             esp_err_t cad_err = sx1276_cad(&activity, pdMS_TO_TICKS(50));
             if (cad_err == ESP_OK && !activity) {
                 channel_clear = true;
                 ESP_LOGI(TAG, "[CAD] Channel CLEAR on attempt #%u/%u (Freq=920.250 MHz CH0)",
-                         attempt, NODE_CAD_MAX_RETRIES);
+                         (unsigned int)attempt, (unsigned int)NODE_CAD_MAX_RETRIES);
                 break;
             }
 
@@ -107,22 +159,29 @@ esp_err_t node_cad_event_tx_and_ack(const node_mac_config_t *cfg,
             (void)cw_k;
             uint32_t backoff_ms = node_calculate_cad_backoff_ms(attempt);
             ESP_LOGW(TAG, "[CAD] Channel BUSY on attempt #%u/%u (CW_k=%" PRIu32 " ms), backing off %" PRIu32 " ms...",
-                     attempt, NODE_CAD_MAX_RETRIES, cw_k, backoff_ms);
+                     (unsigned int)attempt, (unsigned int)NODE_CAD_MAX_RETRIES, cw_k, backoff_ms);
             (void)node_smart_backoff(backoff_ms);
         }
 
         if (!channel_clear) {
             ESP_LOGE(TAG, "[CAD] Channel persistently busy after %u retries (activity detected); aborting TX session",
-                     NODE_CAD_MAX_RETRIES);
-            (void)node_event_fifo_record_retry(fifo, event_item.event_ref);
-            ESP_LOGW(TAG, "Event Ref #%" PRIu32 " preserved in FIFO for retry", event_item.event_ref);
+                     (unsigned int)NODE_CAD_MAX_RETRIES);
+            out_result->outcome = NODE_EVENT_TX_OUTCOME_CAD_EXHAUSTED;
+            if (discard_head_on_failure) {
+                (void)node_event_fifo_discard_head(fifo);
+                ESP_LOGW(TAG, "Event Ref #%" PRIu32 " discarded from FIFO after CAD exhaustion", event_item.event_ref);
+            } else {
+                (void)node_event_fifo_record_retry(fifo, event_item.event_ref);
+                ESP_LOGW(TAG, "Event Ref #%" PRIu32 " preserved in FIFO for retry", event_item.event_ref);
+            }
             (void)sx1276_sleep();
             return ESP_ERR_TIMEOUT;
         }
 
         /* 2b. Transmit UP_EVENT */
+        out_result->tx_attempts++;
         ESP_LOGI(TAG, "[EVENT TX] Transmitting UP_EVENT (26B, Node #%u, Ctr=%" PRIu32 ", Attempt #%u/%u) on 920.250 MHz...",
-                 hdr.node_id, uplink_counter, (unsigned int)(tx_retries + 1U), (unsigned int)tx_max);
+                 (unsigned int)hdr.node_id, uplink_counter, (unsigned int)(tx_retries + 1U), (unsigned int)tx_max);
         esp_err_t tx_err = sx1276_tx(wire_tx, sizeof(wire_tx), pdMS_TO_TICKS(600));
         if (tx_err != ESP_OK) {
             ESP_LOGE(TAG, "[EVENT TX] Transmission failed: %s", esp_err_to_name(tx_err));
@@ -152,51 +211,56 @@ esp_err_t node_cad_event_tx_and_ack(const node_mac_config_t *cfg,
                 ack_hdr.node_id == cfg->node_id) {
 
                 uint8_t dl_nonce[13];
-                (void)lora_mac_v2_build_nonce(cfg->session_nonce_prefix,
-                                              LORA_MAC_V2_DIR_DOWNLINK,
-                                              ack_hdr.frame_counter,
-                                              dl_nonce);
-
-                if (ack_hdr.ver_type == LORA_MAC_V2_TYPE_DOWN_REVOKE) {
-                    uint8_t dl_pt[4];
-                    if (lora_mac_crypto_decrypt_down_revoke(cfg->k_session_down,
-                                                            dl_nonce,
-                                                            ack_buf, 7U,
-                                                            &ack_buf[7], 4U,
-                                                            &ack_buf[11],
-                                                            dl_pt) == ESP_OK) {
-                        lora_mac_crypto_zeroize(dl_pt, sizeof(dl_pt));
-                        ESP_LOGI(TAG, "DOWN_REVOKE received during event ACK window");
-                        return ESP_ERR_INVALID_STATE;
-                    } else {
-                        ESP_LOGW(TAG, "DOWN_REVOKE decryption/MIC check failed");
-                    }
-                } else if (ack_hdr.ver_type == LORA_MAC_V2_TYPE_DOWN_EVENT_ACK) {
-                    uint8_t dl_pt[4];
-                    if (lora_mac_crypto_decrypt_down_ack(cfg->k_session_down,
-                                                         dl_nonce,
-                                                         ack_buf, 7U,
-                                                         &ack_buf[7], 4U,
-                                                         &ack_buf[11],
-                                                         dl_pt) == ESP_OK) {
-                        lora_mac_v2_down_event_ack_t ack_payload;
-                        if (lora_mac_v2_down_event_ack_deserialize(dl_pt, 4U, &ack_payload) == ESP_OK &&
-                            ack_payload.event_ref == event_item.event_ref) {
-                            ack_valid = true;
-                            ESP_LOGI(TAG, "==================================================");
-                            ESP_LOGI(TAG, ">>> DOWN_EVENT_ACK RECEIVED & VERIFIED! <<< (Ref: %" PRIu32 ")",
-                                     ack_payload.event_ref);
-                            ESP_LOGI(TAG, "==================================================");
+                if (lora_mac_v2_build_nonce(cfg->session_nonce_prefix,
+                                            LORA_MAC_V2_DIR_DOWNLINK,
+                                            ack_hdr.frame_counter,
+                                            dl_nonce) == ESP_OK) {
+                    if (ack_hdr.ver_type == LORA_MAC_V2_TYPE_DOWN_REVOKE) {
+                        if (ack_only_downlink) {
+                            ESP_LOGW(TAG, "ACK-only mode: dropping DOWN_REVOKE downlink");
                         } else {
-                            ESP_LOGW(TAG, "ACK event_ref mismatch (received %" PRIu32 ", expected %" PRIu32 ")",
-                                     ack_payload.event_ref, event_item.event_ref);
+                            uint8_t dl_pt[4];
+                            if (lora_mac_crypto_decrypt_down_revoke(cfg->k_session_down,
+                                                                    dl_nonce,
+                                                                    ack_buf, 7U,
+                                                                    &ack_buf[7], 4U,
+                                                                    &ack_buf[11],
+                                                                    dl_pt) == ESP_OK) {
+                                lora_mac_crypto_zeroize(dl_pt, sizeof(dl_pt));
+                                ESP_LOGI(TAG, "DOWN_REVOKE received during event ACK window");
+                                out_result->outcome = NODE_EVENT_TX_OUTCOME_REVOKED;
+                                return ESP_ERR_INVALID_STATE;
+                            } else {
+                                ESP_LOGW(TAG, "DOWN_REVOKE decryption/MIC check failed");
+                            }
                         }
-                        lora_mac_crypto_zeroize(dl_pt, sizeof(dl_pt));
+                    } else if (ack_hdr.ver_type == LORA_MAC_V2_TYPE_DOWN_EVENT_ACK) {
+                        uint8_t dl_pt[4];
+                        if (lora_mac_crypto_decrypt_down_ack(cfg->k_session_down,
+                                                             dl_nonce,
+                                                             ack_buf, 7U,
+                                                             &ack_buf[7], 4U,
+                                                             &ack_buf[11],
+                                                             dl_pt) == ESP_OK) {
+                            lora_mac_v2_down_event_ack_t ack_payload = {0};
+                            if (lora_mac_v2_down_event_ack_deserialize(dl_pt, 4U, &ack_payload) == ESP_OK &&
+                                ack_payload.event_ref == event_item.event_ref) {
+                                ack_valid = true;
+                                ESP_LOGI(TAG, "==================================================");
+                                ESP_LOGI(TAG, ">>> DOWN_EVENT_ACK RECEIVED & VERIFIED! <<< (Ref: %" PRIu32 ")",
+                                         ack_payload.event_ref);
+                                ESP_LOGI(TAG, "==================================================");
+                            } else {
+                                ESP_LOGW(TAG, "ACK event_ref mismatch (received %" PRIu32 ", expected %" PRIu32 ")",
+                                         ack_payload.event_ref, event_item.event_ref);
+                            }
+                            lora_mac_crypto_zeroize(dl_pt, sizeof(dl_pt));
+                        } else {
+                            ESP_LOGW(TAG, "DOWN_EVENT_ACK decryption/MIC check failed");
+                        }
                     } else {
-                        ESP_LOGW(TAG, "DOWN_EVENT_ACK decryption/MIC check failed");
+                        ESP_LOGW(TAG, "Unexpected downlink message type: 0x%02X", (unsigned int)ack_hdr.ver_type);
                     }
-                } else {
-                    ESP_LOGW(TAG, "Unexpected downlink message type: 0x%02X", ack_hdr.ver_type);
                 }
             } else {
                 ESP_LOGW(TAG, "Corrupted ACK header received");
@@ -211,11 +275,12 @@ esp_err_t node_cad_event_tx_and_ack(const node_mac_config_t *cfg,
             if (fifo_ack_err != ESP_OK) {
                 ESP_LOGE(TAG, "Failed to dequeue ACKed event Ref #%" PRIu32 " from FIFO: %s",
                          event_item.event_ref, esp_err_to_name(fifo_ack_err));
-                *out_event_acked = false;
+                out_result->event_acked = false;
+                out_result->outcome = NODE_EVENT_TX_OUTCOME_ERROR;
                 return fifo_ack_err;
             }
-            *out_event_acked = true;
-            tx_retries = 0U;
+            out_result->event_acked = true;
+            out_result->outcome = NODE_EVENT_TX_OUTCOME_ACKED;
             ESP_LOGI(TAG, "Event Ref #%" PRIu32 " ACKed and removed from FIFO. Remaining pending: %zu",
                      event_item.event_ref, node_event_fifo_get_pending_count(fifo));
             return ESP_OK;
@@ -236,10 +301,33 @@ esp_err_t node_cad_event_tx_and_ack(const node_mac_config_t *cfg,
         }
     }
 
-    /* 3. Retries exhausted without valid ACK: record retry in FIFO and end session */
-    (void)node_event_fifo_record_retry(fifo, event_item.event_ref);
-    ESP_LOGW(TAG, "Event Ref #%" PRIu32 " preserved in FIFO for retry in next wake cycle", event_item.event_ref);
+    /* 3. Retries exhausted without valid ACK: discard or record retry per options */
+    out_result->outcome = NODE_EVENT_TX_OUTCOME_TX_EXHAUSTED;
+    if (discard_head_on_failure) {
+        (void)node_event_fifo_discard_head(fifo);
+        ESP_LOGW(TAG, "Event Ref #%" PRIu32 " discarded from FIFO after ARQ exhaustion", event_item.event_ref);
+    } else {
+        (void)node_event_fifo_record_retry(fifo, event_item.event_ref);
+        ESP_LOGW(TAG, "Event Ref #%" PRIu32 " preserved in FIFO for retry in next wake cycle", event_item.event_ref);
+    }
     return ESP_ERR_TIMEOUT;
+}
+
+esp_err_t node_cad_event_tx_and_ack(const node_mac_config_t *cfg,
+                                    node_event_fifo_t *fifo,
+                                    uint32_t *inout_uplink_counter,
+                                    bool *out_event_acked)
+{
+    if (cfg == NULL || fifo == NULL || inout_uplink_counter == NULL || out_event_acked == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    *out_event_acked = false;
+
+    node_event_tx_result_t result;
+    esp_err_t err = node_cad_event_tx_and_ack_ex(cfg, fifo, inout_uplink_counter, NULL, &result);
+    *out_event_acked = result.event_acked;
+    return err;
 }
 
 esp_err_t node_send_heartbeat_ack(uint8_t node_id, uint16_t seq)

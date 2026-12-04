@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "src/node_app.c"
+    SRCS "src/node_app.c" "src/node_test_mode.c"
     INCLUDE_DIRS "include"
     REQUIRES
         lora_mac
