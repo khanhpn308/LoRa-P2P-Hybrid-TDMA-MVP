@@ -14,6 +14,10 @@
 #include "node_radio_hal.h"
 #include "node_arq.h"
 
+#ifndef CONFIG_SX1276_HOST_RX_BUFFER_SIZE
+#define CONFIG_SX1276_HOST_RX_BUFFER_SIZE 128U
+#endif
+
 static const char *TAG = "node_event_tx";
 
 esp_err_t node_cad_event_tx_and_ack_ex(const node_mac_config_t *cfg,
@@ -199,13 +203,13 @@ esp_err_t node_cad_event_tx_and_ack_ex(const node_mac_config_t *cfg,
 
         /* 2c. Open RX window to wait for DOWN_EVENT_ACK (timeout: 800 ms) */
         (void)node_radio_hal_rx_single(800);
-        uint8_t ack_buf[64];
+        uint8_t ack_buf[CONFIG_SX1276_HOST_RX_BUFFER_SIZE];
         size_t ack_len = 0U;
         esp_err_t ack_rx_err = node_radio_hal_read_frame(ack_buf, &ack_len, 800);
         (void)sx1276_standby();
 
         bool ack_valid = false;
-        if (ack_rx_err == ESP_OK && ack_len >= LORA_MAC_V2_LEN_DOWN_EVENT_ACK) {
+        if (ack_rx_err == ESP_OK && ack_len <= sizeof(ack_buf) && ack_len == LORA_MAC_V2_LEN_DOWN_EVENT_ACK) {
             lora_mac_v2_header_t ack_hdr;
             if (lora_mac_v2_header_parse(ack_buf, ack_len, &ack_hdr) == ESP_OK &&
                 ack_hdr.node_id == cfg->node_id) {

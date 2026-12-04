@@ -6,7 +6,7 @@
 
 static const char *TAG = "node_test_mode";
 
-uint32_t node_test_mode_next_timer_ms(uint32_t random_value)
+uint32_t node_test_mode_calculate_next_timer_ms(uint32_t random_value)
 {
     uint32_t step = random_value % NODE_TEST_MODE_TIMER_STEP_COUNT;
     return NODE_TEST_MODE_TIMER_MIN_MS + (step * NODE_TEST_MODE_TIMER_STEP_MS);
@@ -45,11 +45,11 @@ esp_err_t node_test_mode_start(node_test_mode_state_t *state,
         }
     }
 
-    *out_timer_ms = node_test_mode_next_timer_ms(random_value);
+    *out_timer_ms = node_test_mode_calculate_next_timer_ms(random_value);
     return ESP_OK;
 }
 
-bool node_test_mode_should_run_cycle(const node_test_mode_state_t *state)
+bool node_test_mode_can_run_cycle(const node_test_mode_state_t *state)
 {
     return (state != NULL) &&
            state->test_active &&
@@ -66,7 +66,7 @@ esp_err_t node_test_mode_prepare_event(node_test_mode_state_t *state,
         return ESP_ERR_INVALID_ARG;
     }
 
-    if (!node_test_mode_should_run_cycle(state)) {
+    if (!node_test_mode_can_run_cycle(state)) {
         return ESP_ERR_INVALID_STATE;
     }
 
@@ -121,7 +121,7 @@ esp_err_t node_test_mode_complete_cycle(node_test_mode_state_t *state,
     } else {
         out_action->end_test = false;
         out_action->enable_timer_wakeup = true;
-        out_action->next_timer_ms = node_test_mode_next_timer_ms(random_value);
+        out_action->next_timer_ms = node_test_mode_calculate_next_timer_ms(random_value);
     }
 
     return ESP_OK;
