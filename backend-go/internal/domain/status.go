@@ -20,7 +20,7 @@ var (
 	ErrInvalidNodeCount       = errors.New("node_count must be between 0 and 254")
 	ErrInvalidLimit           = errors.New("limit must be between 1 and 100")
 	ErrInvalidCursor          = errors.New("cursor must be a valid non-negative integer")
-	ErrInvalidNodeHealthState = errors.New("status must be ONLINE, OFFLINE, UNSYNCED, or UNKNOWN")
+	ErrInvalidNodeHealthState = errors.New("status must be ONLINE, OFFLINE, UNSYNCED, UNKNOWN, WAITING, or HANDSHAKE_FAIL")
 )
 
 // GatewayMode represents the operating mode of a Gateway.
@@ -134,7 +134,7 @@ func (f *NodeFilter) Validate() error {
 	}
 	if f.Status != "" {
 		switch f.Status {
-		case "ONLINE", "OFFLINE", "UNSYNCED", "UNKNOWN":
+		case "ONLINE", "OFFLINE", "UNSYNCED", "UNKNOWN", "WAITING", "HANDSHAKE_FAIL":
 		default:
 			return fmt.Errorf("%w: '%s'", ErrInvalidNodeHealthState, f.Status)
 		}

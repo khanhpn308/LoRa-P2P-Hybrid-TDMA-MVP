@@ -111,6 +111,20 @@ paths:
           "$ref": "#/components/parameters/Cursor"
         -
           "$ref": "#/components/parameters/Limit"
+        -
+          name: "status"
+          in: "query"
+          required: false
+          description: "Filter nodes by health/handshake status"
+          schema:
+            type: "string"
+            enum:
+              - "ONLINE"
+              - "OFFLINE"
+              - "UNSYNCED"
+              - "UNKNOWN"
+              - "WAITING"
+              - "HANDSHAKE_FAIL"
       responses:
         "200":
           description: "Successful operation"
@@ -753,6 +767,8 @@ components:
             - "OFFLINE"
             - "UNSYNCED"
             - "UNKNOWN"
+            - "WAITING"
+            - "HANDSHAKE_FAIL"
     TelemetryReading:
       type: "object"
       additionalProperties: false

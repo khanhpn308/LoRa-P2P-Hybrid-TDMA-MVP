@@ -36,6 +36,7 @@ typedef enum {
 
 #define HEARTBEAT_TYPE_GATEWAY        (0x01)
 #define HEARTBEAT_TYPE_NODES_BITMAP   (0x02)
+#define HEARTBEAT_TYPE_HANDSHAKE_DONE (0x03)
 
 typedef struct __attribute__((packed)) {
     uint8_t  type;             /* 0x01: HEARTBEAT_TYPE_GATEWAY */
@@ -53,6 +54,17 @@ typedef struct __attribute__((packed)) {
     uint8_t  bitmap[4];        /* Bitmap for 32 nodes (Bit k = Node k+1) */
     uint32_t timestamp;        /* Gateway timestamp */
 } gateway_nodes_bitmap_pkt_t;
+
+typedef struct __attribute__((packed)) {
+    uint8_t type;              /* 0x03: HEARTBEAT_TYPE_HANDSHAKE_DONE */
+    uint8_t node_id;           /* Assigned node ID (1..254) */
+} gateway_handshake_done_pkt_t;
+
+#ifdef __cplusplus
+static_assert(sizeof(gateway_handshake_done_pkt_t) == 2U, "gateway_handshake_done_pkt_t must be 2 bytes");
+#else
+_Static_assert(sizeof(gateway_handshake_done_pkt_t) == 2U, "gateway_handshake_done_pkt_t must be 2 bytes");
+#endif
 
 typedef struct {
     char gateway_id[GATEWAY_ID_MAX_LEN];

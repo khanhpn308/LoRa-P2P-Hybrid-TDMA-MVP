@@ -6,16 +6,21 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/api"
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/domain"
+	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/presence"
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/storage"
 )
 
 type mockJoinRequestStorage struct {
-	requests map[int64]*domain.DeviceJoinRequest
+	mu          sync.Mutex
+	requests    map[int64]*domain.DeviceJoinRequest
+	nodeHealth  map[string]domain.HealthStatus
+	transitions []string
 }
 
 func newMockJoinRequestStorage() *mockJoinRequestStorage {
@@ -33,6 +38,7 @@ func newMockJoinRequestStorage() *mockJoinRequestStorage {
 				UpdatedAt:      now,
 			},
 		},
+		nodeHealth: make(map[string]domain.HealthStatus),
 	}
 }
 
@@ -51,6 +57,8 @@ func (m *mockJoinRequestStorage) ListPendingRequests(ctx context.Context) ([]*do
 }
 
 func (m *mockJoinRequestStorage) ApproveRequest(ctx context.Context, id int64, requestedNodeID *int) (*domain.DeviceJoinRequest, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	req, ok := m.requests[id]
 	if !ok {
 		return nil, storage.ErrRequestNotFound
@@ -62,7 +70,24 @@ func (m *mockJoinRequestStorage) ApproveRequest(ctx context.Context, id int64, r
 	if requestedNodeID != nil {
 		req.AssignedNodeID = requestedNodeID
 	}
+	if req.AssignedNodeID != nil {
+		key := req.GatewayID + ":" + strconv.Itoa(*req.AssignedNodeID)
+		m.nodeHealth[key] = domain.HealthStatusWaiting
+	}
 	return req, nil
+}
+
+func (m *mockJoinRequestStorage) TransitionNodeHealthStatus(ctx context.Context, gatewayID string, nodeID int, fromStatus, toStatus domain.HealthStatus) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := gatewayID + ":" + strconv.Itoa(nodeID)
+	m.transitions = append(m.transitions, key+":"+string(fromStatus)+"->"+string(toStatus))
+	cur, ok := m.nodeHealth[key]
+	if !ok || cur != fromStatus {
+		return false, nil
+	}
+	m.nodeHealth[key] = toStatus
+	return true, nil
 }
 
 func (m *mockJoinRequestStorage) RejectRequestWithDetails(ctx context.Context, id int64) (*domain.DeviceJoinRequest, error) {
@@ -390,4 +415,128 @@ func TestJoinRequestHandler_RBAC_Table(t *testing.T) {
 			t.Fatalf("expected status REJECTED, got %s", store.requests[2].Status)
 		}
 	})
+}
+
+type testHandshakeTimer struct {
+	mu      sync.Mutex
+	stopped bool
+	delay   time.Duration
+	fn      func()
+}
+
+func (t *testHandshakeTimer) Stop() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	wasActive := !t.stopped
+	t.stopped = true
+	return wasActive
+}
+
+func (t *testHandshakeTimer) isStopped() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.stopped
+}
+
+func (t *testHandshakeTimer) fire() {
+	t.mu.Lock()
+	stopped := t.stopped
+	fn := t.fn
+	t.mu.Unlock()
+	if !stopped && fn != nil {
+		fn()
+	}
+}
+
+func TestJoinRequestHandler_ApproveStartsWaitingAnd30sTimeout(t *testing.T) {
+	store := newMockJoinRequestStorage()
+	pub := &mockDownlinkPublisher{}
+	auth := api.NewStaticAuthenticator(map[string]api.Role{
+		"admin-tok": api.RoleAdmin,
+	})
+
+	var mu sync.Mutex
+	var timers []*testHandshakeTimer
+	tracker := presence.NewTracker(presence.WithAfterFunc(func(d time.Duration, f func()) presence.HandshakeTimer {
+		tm := &testHandshakeTimer{delay: d, fn: f}
+		mu.Lock()
+		timers = append(timers, tm)
+		mu.Unlock()
+		return tm
+	}))
+
+	handler := api.NewJoinRequestHandler(store, pub, auth)
+	handler.SetPresenceTracker(tracker)
+	mux := http.NewServeMux()
+	handler.RegisterRoutes(mux)
+
+	// 1. Approve sets WAITING in DB and tracker, starts 30s timer, publishes join-grant
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/devices/requests/1/approve", nil)
+	req.Header.Set("Authorization", "Bearer admin-tok")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	st, ok := tracker.GetNodeHandshakeStatus("gw01", 10)
+	if !ok || st != domain.HealthStatusWaiting {
+		t.Fatalf("expected tracker status (WAITING, true), got (%q, %v)", st, ok)
+	}
+	if tracker.IsNodeOnline(10) {
+		t.Fatalf("expected node 10 not to be online while WAITING")
+	}
+	if store.nodeHealth["gw01:10"] != domain.HealthStatusWaiting {
+		t.Fatalf("expected DB node_health WAITING, got %q", store.nodeHealth["gw01:10"])
+	}
+	if len(pub.published) != 1 || pub.published[0] != "gw01:001122334455" {
+		t.Fatalf("expected join-grant downlink published, got %+v", pub.published)
+	}
+
+	mu.Lock()
+	if len(timers) != 1 || timers[0].delay != 30*time.Second {
+		mu.Unlock()
+		t.Fatalf("expected 1 timer with 30s timeout, got %d", len(timers))
+	}
+	firstTimer := timers[0]
+	mu.Unlock()
+
+	// 2. Fire 30s timeout -> transitions tracker and DB to HANDSHAKE_FAIL
+	firstTimer.fire()
+
+	st, ok = tracker.GetNodeHandshakeStatus("gw01", 10)
+	if !ok || st != domain.HealthStatusHandshakeFail {
+		t.Fatalf("expected tracker status (HANDSHAKE_FAIL, true), got (%q, %v)", st, ok)
+	}
+	if store.nodeHealth["gw01:10"] != domain.HealthStatusHandshakeFail {
+		t.Fatalf("expected DB node_health HANDSHAKE_FAIL after timeout, got %q", store.nodeHealth["gw01:10"])
+	}
+
+	// 3. Re-approve resets to WAITING and schedules a new 30s timer; completing handshake stops it
+	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/devices/requests/1/approve", nil)
+	req2.Header.Set("Authorization", "Bearer admin-tok")
+	rec2 := httptest.NewRecorder()
+	mux.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK on re-approve, got %d", rec2.Code)
+	}
+
+	mu.Lock()
+	if len(timers) != 2 {
+		mu.Unlock()
+		t.Fatalf("expected 2 timers after re-approve, got %d", len(timers))
+	}
+	secondTimer := timers[1]
+	mu.Unlock()
+
+	if res := tracker.CompleteHandshake("gw01", 10); res != presence.HandshakeCompleted {
+		t.Fatalf("expected HandshakeCompleted, got %v", res)
+	}
+	if !secondTimer.isStopped() {
+		t.Fatalf("expected second timer stopped after CompleteHandshake")
+	}
+	secondTimer.fire()
+	if st, _ := tracker.GetNodeHandshakeStatus("gw01", 10); st != domain.HealthStatusOnline {
+		t.Fatalf("expected node 10 to stay ONLINE after stopped timer, got %q", st)
+	}
 }

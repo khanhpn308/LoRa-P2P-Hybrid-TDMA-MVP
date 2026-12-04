@@ -9,9 +9,11 @@ import (
 type HealthStatus string
 
 const (
-	HealthStatusOnline  HealthStatus = "ONLINE"
-	HealthStatusOffline HealthStatus = "OFFLINE"
-	HealthStatusUnknown HealthStatus = "UNKNOWN"
+	HealthStatusOnline        HealthStatus = "ONLINE"
+	HealthStatusOffline       HealthStatus = "OFFLINE"
+	HealthStatusUnknown       HealthStatus = "UNKNOWN"
+	HealthStatusWaiting       HealthStatus = "WAITING"
+	HealthStatusHandshakeFail HealthStatus = "HANDSHAKE_FAIL"
 )
 
 var (
@@ -49,7 +51,8 @@ func (h *NodeHealth) Validate() error {
 	}
 
 	switch h.HealthStatus {
-	case HealthStatusOnline, HealthStatusOffline, HealthStatusUnknown:
+	case HealthStatusOnline, HealthStatusOffline, HealthStatusUnknown,
+		HealthStatusWaiting, HealthStatusHandshakeFail:
 	default:
 		return fmt.Errorf("%w: '%s'", ErrInvalidHealthStatus, h.HealthStatus)
 	}

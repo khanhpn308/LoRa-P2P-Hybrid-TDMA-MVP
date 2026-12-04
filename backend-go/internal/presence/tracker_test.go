@@ -1,7 +1,11 @@
 package presence
 
 import (
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/domain"
 )
 
 func TestTracker_GatewayPresence(t *testing.T) {
@@ -95,5 +99,265 @@ func TestTracker_GatewayHeartbeatAndTimeout(t *testing.T) {
 	timedOut := tracker.CheckGatewayTimeouts(3600 * 1000000000)
 	if len(timedOut) > 0 {
 		t.Errorf("expected no timed out gateways, got %v", timedOut)
+	}
+}
+
+type fakeHandshakeTimer struct {
+	mu      sync.Mutex
+	stopped bool
+	delay   time.Duration
+	fn      func()
+}
+
+func (f *fakeHandshakeTimer) Stop() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	wasActive := !f.stopped
+	f.stopped = true
+	return wasActive
+}
+
+func (f *fakeHandshakeTimer) isStopped() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.stopped
+}
+
+func (f *fakeHandshakeTimer) fire() {
+	f.mu.Lock()
+	stopped := f.stopped
+	fn := f.fn
+	f.mu.Unlock()
+	if !stopped && fn != nil {
+		fn()
+	}
+}
+
+// fireRaw invokes the scheduled callback even if Stop() was called, to simulate an in-flight timer race.
+func (f *fakeHandshakeTimer) fireRaw() {
+	if f.fn != nil {
+		f.fn()
+	}
+}
+
+type fakeScheduler struct {
+	mu     sync.Mutex
+	timers []*fakeHandshakeTimer
+}
+
+func (s *fakeScheduler) afterFunc(d time.Duration, f func()) HandshakeTimer {
+	t := &fakeHandshakeTimer{delay: d, fn: f}
+	s.mu.Lock()
+	s.timers = append(s.timers, t)
+	s.mu.Unlock()
+	return t
+}
+
+func (s *fakeScheduler) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.timers)
+}
+
+func (s *fakeScheduler) at(idx int) *fakeHandshakeTimer {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.timers[idx]
+}
+
+func TestTracker_HandshakeCompleteWithinWindow(t *testing.T) {
+	sched := &fakeScheduler{}
+	fixedNow := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	tracker := NewTracker(
+		WithAfterFunc(sched.afterFunc),
+		WithNowFunc(func() time.Time { return fixedNow }),
+	)
+
+	var timeoutCalls int
+	tracker.StartHandshake("gw-01", 3, 30*time.Second, func(gw string, nodeID int) {
+		timeoutCalls++
+	})
+
+	if sched.count() != 1 || sched.at(0).delay != 30*time.Second {
+		t.Fatalf("expected 1 timer with 30s delay, got count=%d", sched.count())
+	}
+
+	st, ok := tracker.GetNodeHandshakeStatus("gw-01", 3)
+	if !ok || st != domain.HealthStatusWaiting {
+		t.Fatalf("expected (WAITING, true), got (%q, %v)", st, ok)
+	}
+	if tracker.IsNodeOnline(3) {
+		t.Fatalf("expected node 3 not to be online while WAITING")
+	}
+
+	if res := tracker.CompleteHandshake("gw-01", 3); res != HandshakeCompleted {
+		t.Fatalf("expected HandshakeCompleted, got %v", res)
+	}
+	if !sched.at(0).isStopped() {
+		t.Fatalf("expected timer to be stopped upon handshake completion")
+	}
+	st, ok = tracker.GetNodeHandshakeStatus("gw-01", 3)
+	if !ok || st != domain.HealthStatusOnline {
+		t.Fatalf("expected (ONLINE, true), got (%q, %v)", st, ok)
+	}
+	if !tracker.IsNodeOnline(3) {
+		t.Fatalf("expected node 3 to be online after CompleteHandshake")
+	}
+
+	// Duplicate 0x03 is idempotent
+	if res := tracker.CompleteHandshake("gw-01", 3); res != HandshakeAlreadyOnline {
+		t.Fatalf("expected HandshakeAlreadyOnline, got %v", res)
+	}
+
+	// Even if old timer callback raced in-flight, it MUST NOT regress ONLINE to HANDSHAKE_FAIL
+	sched.at(0).fireRaw()
+	if timeoutCalls != 0 {
+		t.Fatalf("expected 0 timeout callbacks after completion, got %d", timeoutCalls)
+	}
+	st, _ = tracker.GetNodeHandshakeStatus("gw-01", 3)
+	if st != domain.HealthStatusOnline || !tracker.IsNodeOnline(3) {
+		t.Fatalf("late timer regressed status: status=%q online=%v", st, tracker.IsNodeOnline(3))
+	}
+}
+
+func TestTracker_HandshakeTimeoutAndFailClosedLate(t *testing.T) {
+	sched := &fakeScheduler{}
+	tracker := NewTracker(WithAfterFunc(sched.afterFunc))
+
+	var timedOut []string
+	tracker.StartHandshake("gw-01", 4, 30*time.Second, func(gw string, nodeID int) {
+		timedOut = append(timedOut, gw)
+	})
+
+	sched.at(0).fire()
+	if len(timedOut) != 1 || timedOut[0] != "gw-01" {
+		t.Fatalf("expected timeout callback for gw-01, got %v", timedOut)
+	}
+
+	st, ok := tracker.GetNodeHandshakeStatus("gw-01", 4)
+	if !ok || st != domain.HealthStatusHandshakeFail {
+		t.Fatalf("expected (HANDSHAKE_FAIL, true), got (%q, %v)", st, ok)
+	}
+	if tracker.IsNodeOnline(4) {
+		t.Fatalf("expected node 4 offline after timeout")
+	}
+
+	// Late 0x03 after timeout must fail closed
+	if res := tracker.CompleteHandshake("gw-01", 4); res != HandshakeRejectedTimeout {
+		t.Fatalf("expected HandshakeRejectedTimeout, got %v", res)
+	}
+	st, _ = tracker.GetNodeHandshakeStatus("gw-01", 4)
+	if st != domain.HealthStatusHandshakeFail || tracker.IsNodeOnline(4) {
+		t.Fatalf("late 0x03 mutated HANDSHAKE_FAIL: status=%q online=%v", st, tracker.IsNodeOnline(4))
+	}
+}
+
+func TestTracker_HandshakeWrongGatewayAndInvalid(t *testing.T) {
+	sched := &fakeScheduler{}
+	tracker := NewTracker(WithAfterFunc(sched.afterFunc))
+
+	tracker.StartHandshake("gw-01", 5, 30*time.Second, nil)
+
+	if res := tracker.CompleteHandshake("gw-02", 5); res != HandshakeRejectedNotWaiting {
+		t.Fatalf("expected HandshakeRejectedNotWaiting for wrong gateway, got %v", res)
+	}
+	st, _ := tracker.GetNodeHandshakeStatus("gw-01", 5)
+	if st != domain.HealthStatusWaiting {
+		t.Fatalf("wrong gateway mutated gw-01 status to %q", st)
+	}
+
+	if res := tracker.CompleteHandshake("gw-01", 0); res != HandshakeInvalid {
+		t.Fatalf("expected HandshakeInvalid for node_id 0, got %v", res)
+	}
+	if res := tracker.CompleteHandshake("gw-01", 255); res != HandshakeInvalid {
+		t.Fatalf("expected HandshakeInvalid for node_id 255, got %v", res)
+	}
+	if res := tracker.CompleteHandshake("", 5); res != HandshakeInvalid {
+		t.Fatalf("expected HandshakeInvalid for empty gateway, got %v", res)
+	}
+}
+
+func TestTracker_HandshakeReapproveAndCancel(t *testing.T) {
+	sched := &fakeScheduler{}
+	tracker := NewTracker(WithAfterFunc(sched.afterFunc))
+
+	var timeoutCount int
+	tracker.StartHandshake("gw-01", 6, 30*time.Second, func(string, int) { timeoutCount++ })
+	tracker.StartHandshake("gw-01", 6, 30*time.Second, func(string, int) { timeoutCount++ })
+
+	if !sched.at(0).isStopped() {
+		t.Fatalf("expected first timer to be stopped on re-approve")
+	}
+	if sched.at(1).isStopped() {
+		t.Fatalf("expected second timer to remain active")
+	}
+
+	// Old timer firing raw must be ignored via generation check
+	sched.at(0).fireRaw()
+	if timeoutCount != 0 {
+		t.Fatalf("stale timer fired after re-approve")
+	}
+	if st, _ := tracker.GetNodeHandshakeStatus("gw-01", 6); st != domain.HealthStatusWaiting {
+		t.Fatalf("expected WAITING after stale timer, got %q", st)
+	}
+
+	// CancelHandshake stops active timer cleanly
+	tracker.CancelHandshake("gw-01", 6)
+	if !sched.at(1).isStopped() {
+		t.Fatalf("expected active timer to be stopped on CancelHandshake")
+	}
+	sched.at(1).fireRaw()
+	if timeoutCount != 0 {
+		t.Fatalf("cancelled timer still triggered timeout callback")
+	}
+	if _, ok := tracker.GetNodeHandshakeStatus("gw-01", 6); ok {
+		t.Fatalf("expected handshake entry removed after CancelHandshake")
+	}
+
+	// CancelGatewayHandshakes only cancels matching gateway
+	tracker.StartHandshake("gw-01", 8, 30*time.Second, func(string, int) { timeoutCount++ })
+	tracker.StartHandshake("gw-02", 8, 30*time.Second, func(string, int) { timeoutCount++ })
+	tracker.CancelGatewayHandshakes("gw-01")
+	if !sched.at(2).isStopped() {
+		t.Fatalf("expected gw-01 timer stopped")
+	}
+	if sched.at(3).isStopped() {
+		t.Fatalf("expected gw-02 timer untouched")
+	}
+}
+
+func TestTracker_ApplyNodeBitmap_PreservesWaitingAndHandshakeFail(t *testing.T) {
+	sched := &fakeScheduler{}
+	tracker := NewTracker(WithAfterFunc(sched.afterFunc))
+
+	tracker.StartHandshake("gw-01", 1, 30*time.Second, nil) // WAITING
+	tracker.StartHandshake("gw-01", 2, 30*time.Second, nil)
+	sched.at(1).fire() // HANDSHAKE_FAIL
+	tracker.StartHandshake("gw-01", 3, 30*time.Second, nil)
+	tracker.CompleteHandshake("gw-01", 3) // ONLINE
+
+	// All-zero bitmap reports every node offline; WAITING and HANDSHAKE_FAIL must stay intact
+	tracker.ApplyNodeBitmap("gw-01", 8, []byte{0x00})
+
+	if st, ok := tracker.GetNodeHandshakeStatus("gw-01", 1); !ok || st != domain.HealthStatusWaiting {
+		t.Fatalf("expected node 1 to remain WAITING, got (%q, %v)", st, ok)
+	}
+	if st, ok := tracker.GetNodeHandshakeStatus("gw-01", 2); !ok || st != domain.HealthStatusHandshakeFail {
+		t.Fatalf("expected node 2 to remain HANDSHAKE_FAIL, got (%q, %v)", st, ok)
+	}
+	if tracker.IsNodeOnline(3) {
+		t.Fatalf("expected node 3 to be offline after zero bitmap")
+	}
+
+	// All-one bitmap must not bypass WAITING or HANDSHAKE_FAIL either
+	tracker.ApplyNodeBitmap("gw-01", 8, []byte{0xFF})
+	if st, _ := tracker.GetNodeHandshakeStatus("gw-01", 1); st != domain.HealthStatusWaiting || tracker.IsNodeOnline(1) {
+		t.Fatalf("expected node 1 to remain WAITING and not online")
+	}
+	if st, _ := tracker.GetNodeHandshakeStatus("gw-01", 2); st != domain.HealthStatusHandshakeFail || tracker.IsNodeOnline(2) {
+		t.Fatalf("expected node 2 to remain HANDSHAKE_FAIL and not online")
+	}
+	if !tracker.IsNodeOnline(3) {
+		t.Fatalf("expected node 3 to come back online from bitmap")
 	}
 }

@@ -26,6 +26,11 @@ type JoinRequestStorage interface {
 	IsDeviceRegistered(ctx context.Context, mac string) (bool, error)
 }
 
+// NodeHandshakeStatusUpdater is an optional interface for atomic CAS transitions on node_health.health_status.
+type NodeHandshakeStatusUpdater interface {
+	TransitionNodeHealthStatus(ctx context.Context, gatewayID string, nodeID int, fromStatus, toStatus domain.HealthStatus) (bool, error)
+}
+
 // PostgresJoinRequestStorage implements JoinRequestStorage with PostgreSQL.
 type PostgresJoinRequestStorage struct {
 	db *sql.DB
@@ -232,14 +237,14 @@ func (s *PostgresJoinRequestStorage) ApproveRequest(ctx context.Context, id int6
 		return nil, fmt.Errorf("update request status: %w", err)
 	}
 
-	// Upsert into node_health
+	// Upsert into node_health in WAITING state until 0x03 handshake_done or 30s timeout
 	const upsertHealth = `
 		INSERT INTO node_health (
 			gateway_id, node_id, session_sel, frame_counter, maint_seq, status_flags,
 			pending_event_count, health_status, updated_at
-		) VALUES ($1, $2, 0, 0, 0, 0, 0, 'ONLINE', CURRENT_TIMESTAMP)
+		) VALUES ($1, $2, 0, 0, 0, 0, 0, 'WAITING', CURRENT_TIMESTAMP)
 		ON CONFLICT (gateway_id, node_id) DO UPDATE SET
-			health_status = 'ONLINE',
+			health_status = 'WAITING',
 			updated_at = CURRENT_TIMESTAMP;
 	`
 	if _, err := tx.ExecContext(ctx, upsertHealth, r.GatewayID, nodeID); err != nil {
@@ -340,4 +345,48 @@ func (s *PostgresJoinRequestStorage) IsDeviceRegistered(ctx context.Context, mac
 		return false, fmt.Errorf("failed to query device registration: %w", err)
 	}
 	return true, nil
+}
+
+func isValidHealthStatus(status domain.HealthStatus) bool {
+	switch status {
+	case domain.HealthStatusOnline, domain.HealthStatusOffline, domain.HealthStatusUnknown,
+		domain.HealthStatusWaiting, domain.HealthStatusHandshakeFail:
+		return true
+	default:
+		return false
+	}
+}
+
+// TransitionNodeHealthStatus atomically transitions node_health.health_status from fromStatus to toStatus via SQL CAS.
+func (s *PostgresJoinRequestStorage) TransitionNodeHealthStatus(ctx context.Context, gatewayID string, nodeID int, fromStatus, toStatus domain.HealthStatus) (bool, error) {
+	if !domain.GatewayIDPattern.MatchString(gatewayID) {
+		return false, fmt.Errorf("%w: '%s'", domain.ErrInvalidGatewayID, gatewayID)
+	}
+	if nodeID < 1 || nodeID > 254 {
+		return false, fmt.Errorf("%w: %d", domain.ErrInvalidHealthNodeID, nodeID)
+	}
+	if !isValidHealthStatus(fromStatus) {
+		return false, fmt.Errorf("%w: '%s'", domain.ErrInvalidHealthStatus, fromStatus)
+	}
+	if !isValidHealthStatus(toStatus) {
+		return false, fmt.Errorf("%w: '%s'", domain.ErrInvalidHealthStatus, toStatus)
+	}
+
+	const query = `
+		UPDATE node_health
+		SET health_status = $1,
+		    updated_at = CURRENT_TIMESTAMP
+		WHERE gateway_id = $2
+		  AND node_id = $3
+		  AND health_status = $4;
+	`
+	res, err := s.db.ExecContext(ctx, query, string(toStatus), gatewayID, nodeID, string(fromStatus))
+	if err != nil {
+		return false, fmt.Errorf("transition node health status: %w", err)
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("transition node health status rows affected: %w", err)
+	}
+	return rows > 0, nil
 }

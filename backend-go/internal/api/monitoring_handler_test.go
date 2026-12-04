@@ -1349,3 +1349,165 @@ func TestMonitoringHandler_RFMetrics_GatewayRebootAndRESTOverlay(t *testing.T) {
 		t.Fatalf("REST overlay was corrupted by retired epoch1: %+v", page3.Items)
 	}
 }
+
+type fakeMonitorTimer struct {
+	mu      sync.Mutex
+	stopped bool
+	fn      func()
+}
+
+func (f *fakeMonitorTimer) Stop() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	was := !f.stopped
+	f.stopped = true
+	return was
+}
+
+func (f *fakeMonitorTimer) isStopped() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.stopped
+}
+
+func (f *fakeMonitorTimer) fireRaw() {
+	if f.fn != nil {
+		f.fn()
+	}
+}
+
+func TestMonitoringHandler_NodeHandshakeStatusesAndFilterAndDeleteCancel(t *testing.T) {
+	authMap := map[string]api.Role{
+		"token-admin":  api.RoleAdmin,
+		"token-viewer": api.RoleViewer,
+	}
+	staticAuth := api.NewStaticAuthenticator(authMap)
+
+	store := newMockMonitoringStorage()
+	store.gateways["gw01"] = &domain.GatewayStatusRecord{GatewayID: "gw01", Mode: domain.GatewayModeActive}
+	store.nodes = []domain.NodeSummary{
+		{NodeID: 1, GatewayID: "gw01", Status: "WAITING"},
+		{NodeID: 2, GatewayID: "gw01", Status: "HANDSHAKE_FAIL"},
+		{NodeID: 3, GatewayID: "gw01", Status: "ONLINE"},
+		{NodeID: 4, GatewayID: "gw01", Status: "ONLINE"},         // no tracker online -> becomes OFFLINE
+		{NodeID: 5, GatewayID: "gw01", Status: "WAITING"},        // DB-only WAITING -> preserved
+		{NodeID: 6, GatewayID: "gw01", Status: "HANDSHAKE_FAIL"}, // DB-only HANDSHAKE_FAIL -> preserved
+	}
+
+	var mu sync.Mutex
+	var timers []*fakeMonitorTimer
+	tracker := presence.NewTracker(presence.WithAfterFunc(func(d time.Duration, f func()) presence.HandshakeTimer {
+		tm := &fakeMonitorTimer{fn: f}
+		mu.Lock()
+		timers = append(timers, tm)
+		mu.Unlock()
+		return tm
+	}))
+
+	var timeoutCalls int
+	tracker.StartHandshake("gw01", 1, 30*time.Second, func(string, int) { timeoutCalls++ })
+	tracker.StartHandshake("gw01", 2, 30*time.Second, func(string, int) { timeoutCalls++ })
+	timers[1].fn() // node 2 times out -> HANDSHAKE_FAIL
+	tracker.StartHandshake("gw01", 3, 30*time.Second, func(string, int) { timeoutCalls++ })
+	tracker.CompleteHandshake("gw01", 3) // node 3 -> ONLINE
+
+	handler := api.NewMonitoringHandler(store, 5*time.Minute, tracker, staticAuth)
+	mux := http.NewServeMux()
+	handler.RegisterRoutes(mux)
+
+	// 1. Unfiltered GET /api/v1/nodes preserves WAITING & HANDSHAKE_FAIL (not overwritten to OFFLINE)
+	reqAll := httptest.NewRequest(http.MethodGet, "/api/v1/nodes", nil)
+	reqAll.Header.Set("Authorization", "Bearer token-viewer")
+	recAll := httptest.NewRecorder()
+	mux.ServeHTTP(recAll, reqAll)
+	if recAll.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d: %s", recAll.Code, recAll.Body.String())
+	}
+	var allPage domain.NodePage
+	if err := json.Unmarshal(recAll.Body.Bytes(), &allPage); err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	gotStatuses := make(map[int]string)
+	for _, it := range allPage.Items {
+		gotStatuses[it.NodeID] = it.Status
+	}
+	wantStatuses := map[int]string{
+		1: "WAITING",
+		2: "HANDSHAKE_FAIL",
+		3: "ONLINE",
+		4: "OFFLINE",
+		5: "WAITING",
+		6: "HANDSHAKE_FAIL",
+	}
+	for id, want := range wantStatuses {
+		if gotStatuses[id] != want {
+			t.Fatalf("node %d: expected status %q, got %q", id, want, gotStatuses[id])
+		}
+	}
+
+	// 2. Filter ?status=WAITING
+	reqWait := httptest.NewRequest(http.MethodGet, "/api/v1/nodes?status=WAITING", nil)
+	reqWait.Header.Set("Authorization", "Bearer token-viewer")
+	recWait := httptest.NewRecorder()
+	mux.ServeHTTP(recWait, reqWait)
+	if recWait.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for status=WAITING, got %d: %s", recWait.Code, recWait.Body.String())
+	}
+	var waitPage domain.NodePage
+	if err := json.Unmarshal(recWait.Body.Bytes(), &waitPage); err != nil {
+		t.Fatalf("decode waitPage failed: %v", err)
+	}
+	if len(waitPage.Items) != 2 || waitPage.Items[0].Status != "WAITING" || waitPage.Items[1].Status != "WAITING" {
+		t.Fatalf("unexpected WAITING filter result: %+v", waitPage.Items)
+	}
+
+	// 3. Filter ?status=HANDSHAKE_FAIL
+	reqFail := httptest.NewRequest(http.MethodGet, "/api/v1/nodes?status=HANDSHAKE_FAIL", nil)
+	reqFail.Header.Set("Authorization", "Bearer token-viewer")
+	recFail := httptest.NewRecorder()
+	mux.ServeHTTP(recFail, reqFail)
+	if recFail.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for status=HANDSHAKE_FAIL, got %d: %s", recFail.Code, recFail.Body.String())
+	}
+	var failPage domain.NodePage
+	if err := json.Unmarshal(recFail.Body.Bytes(), &failPage); err != nil {
+		t.Fatalf("decode failPage failed: %v", err)
+	}
+	if len(failPage.Items) != 2 || failPage.Items[0].Status != "HANDSHAKE_FAIL" || failPage.Items[1].Status != "HANDSHAKE_FAIL" {
+		t.Fatalf("unexpected HANDSHAKE_FAIL filter result: %+v", failPage.Items)
+	}
+
+	// 4. DELETE /api/v1/nodes/1 cancels node 1's active handshake timer
+	reqDelNode := httptest.NewRequest(http.MethodDelete, "/api/v1/nodes/1", nil)
+	reqDelNode.Header.Set("Authorization", "Bearer token-admin")
+	recDelNode := httptest.NewRecorder()
+	mux.ServeHTTP(recDelNode, reqDelNode)
+	if recDelNode.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK on node delete, got %d: %s", recDelNode.Code, recDelNode.Body.String())
+	}
+	if !timers[0].isStopped() {
+		t.Fatalf("expected node 1 handshake timer to be stopped on delete")
+	}
+	prevTimeoutCalls := timeoutCalls
+	timers[0].fireRaw()
+	if timeoutCalls != prevTimeoutCalls {
+		t.Fatalf("expected deleted node 1 timer callback to be no-op")
+	}
+
+	// 5. DELETE /api/v1/gateways/gw01 cancels remaining handshake timers on gw01
+	tracker.StartHandshake("gw01", 9, 30*time.Second, func(string, int) { timeoutCalls++ })
+	reqDelGw := httptest.NewRequest(http.MethodDelete, "/api/v1/gateways/gw01", nil)
+	reqDelGw.Header.Set("Authorization", "Bearer token-admin")
+	recDelGw := httptest.NewRecorder()
+	mux.ServeHTTP(recDelGw, reqDelGw)
+	if recDelGw.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK on gateway delete, got %d: %s", recDelGw.Code, recDelGw.Body.String())
+	}
+	if !timers[3].isStopped() {
+		t.Fatalf("expected gw01 node 9 handshake timer to be stopped on gateway delete")
+	}
+	timers[3].fireRaw()
+	if timeoutCalls != prevTimeoutCalls {
+		t.Fatalf("expected deleted gateway timer callback to be no-op")
+	}
+}

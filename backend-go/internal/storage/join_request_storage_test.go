@@ -2,7 +2,11 @@ package storage_test
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/domain"
@@ -96,6 +100,23 @@ func TestPostgresJoinRequestStorage_ApproveRequest_PurgesOrphanEvents(t *testing
 
 	if !foundEventPurge {
 		t.Fatalf("expected orphan event purge query 'DELETE FROM events WHERE gateway_id = $1 AND node_id = $2;' to be executed, but got: %+v", queries)
+	}
+
+	var foundWaitingHealth bool
+	for _, q := range queries {
+		lq := strings.ToLower(q)
+		if strings.Contains(lq, "insert into node_health") {
+			if !strings.Contains(q, "'WAITING'") {
+				t.Fatalf("expected ApproveRequest to set initial health_status = 'WAITING', got query: %s", q)
+			}
+			if strings.Contains(q, "'ONLINE'") {
+				t.Fatalf("ApproveRequest must not set initial health_status = 'ONLINE', got query: %s", q)
+			}
+			foundWaitingHealth = true
+		}
+	}
+	if !foundWaitingHealth {
+		t.Fatalf("expected node_health upsert query to be executed, got: %+v", queries)
 	}
 }
 
@@ -204,4 +225,139 @@ func TestPostgresJoinRequestStorage_RejectRequestWithDetails_NotFound(t *testing
 	if err == nil || !strings.Contains(err.Error(), "join request not found") {
 		t.Fatalf("expected ErrRequestNotFound, got %v", err)
 	}
+}
+
+var (
+	casDriverOnce sync.Once
+	casMockMu     sync.Mutex
+	casMockCalls  []casMockExecCall
+)
+
+type casMockExecCall struct {
+	query string
+	args  []driver.Value
+}
+
+type casMockDriver struct{}
+
+func (d *casMockDriver) Open(name string) (driver.Conn, error) {
+	return &casMockConn{mode: name}, nil
+}
+
+type casMockConn struct{ mode string }
+
+func (c *casMockConn) Prepare(query string) (driver.Stmt, error) {
+	return &casMockStmt{query: query, mode: c.mode}, nil
+}
+func (c *casMockConn) Close() error              { return nil }
+func (c *casMockConn) Begin() (driver.Tx, error) { return &casMockTx{}, nil }
+
+type casMockTx struct{}
+
+func (t *casMockTx) Commit() error   { return nil }
+func (t *casMockTx) Rollback() error { return nil }
+
+type casMockStmt struct {
+	query string
+	mode  string
+}
+
+func (s *casMockStmt) Close() error                              { return nil }
+func (s *casMockStmt) NumInput() int                             { return -1 }
+func (s *casMockStmt) Query([]driver.Value) (driver.Rows, error) { return nil, errors.New("unused") }
+func (s *casMockStmt) Exec(args []driver.Value) (driver.Result, error) {
+	casMockMu.Lock()
+	casMockCalls = append(casMockCalls, casMockExecCall{query: s.query, args: append([]driver.Value(nil), args...)})
+	casMockMu.Unlock()
+	switch s.mode {
+	case "zero_rows":
+		return driver.RowsAffected(0), nil
+	case "exec_err":
+		return nil, errors.New("db error")
+	default:
+		return driver.RowsAffected(1), nil
+	}
+}
+
+func initCASMockDB(mode string) *sql.DB {
+	casDriverOnce.Do(func() {
+		sql.Register("mock_cas_join_req", &casMockDriver{})
+	})
+	db, err := sql.Open("mock_cas_join_req", mode)
+	if err != nil {
+		panic(err)
+	}
+	return db
+}
+
+func TestPostgresJoinRequestStorage_TransitionNodeHealthStatus(t *testing.T) {
+	t.Run("CAS transition WAITING -> ONLINE updates 1 row", func(t *testing.T) {
+		casMockMu.Lock()
+		casMockCalls = nil
+		casMockMu.Unlock()
+
+		store := storage.NewPostgresJoinRequestStorage(initCASMockDB("one_row"))
+		updated, err := store.TransitionNodeHealthStatus(context.Background(), "gw01", 5, domain.HealthStatusWaiting, domain.HealthStatusOnline)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !updated {
+			t.Fatalf("expected updated=true, got false")
+		}
+
+		casMockMu.Lock()
+		defer casMockMu.Unlock()
+		if len(casMockCalls) != 1 {
+			t.Fatalf("expected 1 SQL exec, got %d", len(casMockCalls))
+		}
+		lq := strings.ToLower(casMockCalls[0].query)
+		if !strings.Contains(lq, "update node_health") ||
+			!strings.Contains(lq, "where gateway_id = $2") ||
+			!strings.Contains(lq, "and node_id = $3") ||
+			!strings.Contains(lq, "and health_status = $4") {
+			t.Fatalf("unexpected CAS SQL query: %s", casMockCalls[0].query)
+		}
+		args := casMockCalls[0].args
+		if len(args) != 4 || args[0] != "ONLINE" || args[1] != "gw01" || args[2] != int64(5) || args[3] != "WAITING" {
+			t.Fatalf("unexpected CAS args: %#v", args)
+		}
+	})
+
+	t.Run("CAS mismatch returns updated=false without error", func(t *testing.T) {
+		store := storage.NewPostgresJoinRequestStorage(initCASMockDB("zero_rows"))
+		updated, err := store.TransitionNodeHealthStatus(context.Background(), "gw01", 5, domain.HealthStatusWaiting, domain.HealthStatusHandshakeFail)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if updated {
+			t.Fatalf("expected updated=false on CAS mismatch")
+		}
+	})
+
+	t.Run("DB error propagates", func(t *testing.T) {
+		store := storage.NewPostgresJoinRequestStorage(initCASMockDB("exec_err"))
+		updated, err := store.TransitionNodeHealthStatus(context.Background(), "gw01", 5, domain.HealthStatusWaiting, domain.HealthStatusOnline)
+		if err == nil || updated {
+			t.Fatalf("expected error and updated=false, got updated=%v err=%v", updated, err)
+		}
+	})
+
+	t.Run("invalid arguments fail validation before SQL", func(t *testing.T) {
+		store := storage.NewPostgresJoinRequestStorage(initCASMockDB("exec_err"))
+		if _, err := store.TransitionNodeHealthStatus(context.Background(), "bad gw!", 5, domain.HealthStatusWaiting, domain.HealthStatusOnline); err == nil {
+			t.Fatalf("expected error for invalid gateway_id")
+		}
+		if _, err := store.TransitionNodeHealthStatus(context.Background(), "gw01", 0, domain.HealthStatusWaiting, domain.HealthStatusOnline); err == nil {
+			t.Fatalf("expected error for node_id=0")
+		}
+		if _, err := store.TransitionNodeHealthStatus(context.Background(), "gw01", 255, domain.HealthStatusWaiting, domain.HealthStatusOnline); err == nil {
+			t.Fatalf("expected error for node_id=255")
+		}
+		if _, err := store.TransitionNodeHealthStatus(context.Background(), "gw01", 5, domain.HealthStatus("BOGUS"), domain.HealthStatusOnline); err == nil {
+			t.Fatalf("expected error for invalid fromStatus")
+		}
+		if _, err := store.TransitionNodeHealthStatus(context.Background(), "gw01", 5, domain.HealthStatusWaiting, domain.HealthStatus("BOGUS")); err == nil {
+			t.Fatalf("expected error for invalid toStatus")
+		}
+	})
 }

@@ -44,6 +44,11 @@ type mockJoinReqStorage struct {
 
 	customReq *domain.DeviceJoinRequest
 	isNew     bool
+
+	mu          sync.Mutex
+	transitions []string
+	casUpdated  bool
+	casErr      error
 }
 
 func (m *mockJoinReqStorage) IsDeviceRegistered(ctx context.Context, mac string) (bool, error) {
@@ -89,6 +94,16 @@ func (m *mockJoinReqStorage) ApproveRequest(ctx context.Context, id int64, reque
 
 func (m *mockJoinReqStorage) RejectRequest(ctx context.Context, id int64) error {
 	return nil
+}
+
+func (m *mockJoinReqStorage) TransitionNodeHealthStatus(ctx context.Context, gatewayID string, nodeID int, fromStatus, toStatus domain.HealthStatus) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.transitions = append(m.transitions, fmt.Sprintf("%s:%d:%s->%s", gatewayID, nodeID, fromStatus, toStatus))
+	if m.casErr != nil {
+		return false, m.casErr
+	}
+	return m.casUpdated, nil
 }
 
 func TestHandleJoinMessage_UnregisteredDevice_Dropped(t *testing.T) {
@@ -1252,4 +1267,173 @@ func TestHandleAlertMessage_RebootEpochTransitionAndConvergenceWithDedicatedTopi
 	if viewFinal.RssiDbm != -75 || viewFinal.SnrDb != 8.25 {
 		t.Fatalf("snapshot was corrupted by late sample from retired epoch1: %+v", viewFinal)
 	}
+}
+
+type mockSubTimer struct {
+	mu      sync.Mutex
+	stopped bool
+	fn      func()
+}
+
+func (m *mockSubTimer) Stop() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	was := !m.stopped
+	m.stopped = true
+	return was
+}
+
+func (m *mockSubTimer) isStopped() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.stopped
+}
+
+func (m *mockSubTimer) fire() {
+	m.mu.Lock()
+	stopped := m.stopped
+	fn := m.fn
+	m.mu.Unlock()
+	if !stopped && fn != nil {
+		fn()
+	}
+}
+
+func TestHandleHeartbeatMessage_HandshakeDone_0x03(t *testing.T) {
+	t.Run("valid 0x03 within 30s transitions WAITING -> ONLINE, cancels timer, persists DB, idempotent on QoS1 dup", func(t *testing.T) {
+		var mu sync.Mutex
+		var timers []*mockSubTimer
+		tracker := presence.NewTracker(presence.WithAfterFunc(func(d time.Duration, f func()) presence.HandshakeTimer {
+			tm := &mockSubTimer{fn: f}
+			mu.Lock()
+			timers = append(timers, tm)
+			mu.Unlock()
+			return tm
+		}))
+
+		mockStore := &mockJoinReqStorage{casUpdated: true}
+		sub := NewGatewayStatusSubscriber("tcp://localhost:1883", nil, nil, nil, mockStore, tracker)
+
+		var timeoutCalls int
+		tracker.StartHandshake("gw-01", 5, 30*time.Second, func(string, int) { timeoutCalls++ })
+
+		sub.handleHeartbeatMessage(nil, &mockMessage{
+			topic:   "iot/v1/gw/gw-01/uplink/heartbeat",
+			payload: []byte{0x03, 5},
+		})
+
+		st, ok := tracker.GetNodeHandshakeStatus("gw-01", 5)
+		if !ok || st != domain.HealthStatusOnline || !tracker.IsNodeOnline(5) {
+			t.Fatalf("expected node 5 ONLINE, got status=%q ok=%v online=%v", st, ok, tracker.IsNodeOnline(5))
+		}
+		if !timers[0].isStopped() {
+			t.Fatalf("expected 30s handshake timer to be stopped")
+		}
+		if len(mockStore.transitions) != 1 || mockStore.transitions[0] != "gw-01:5:WAITING->ONLINE" {
+			t.Fatalf("expected single CAS WAITING->ONLINE transition, got %+v", mockStore.transitions)
+		}
+
+		// Firing timer callback after completion must not regress
+		timers[0].fire()
+		if timeoutCalls != 0 {
+			t.Fatalf("expected 0 timeout callbacks after handshake completion")
+		}
+
+		// Duplicate QoS 1 0x03 when already ONLINE is an idempotent no-op
+		sub.handleHeartbeatMessage(nil, &mockMessage{
+			topic:   "iot/v1/gw/gw-01/uplink/heartbeat",
+			payload: []byte{0x03, 5},
+		})
+		if len(mockStore.transitions) != 1 {
+			t.Fatalf("expected duplicate 0x03 not to re-write DB, got %+v", mockStore.transitions)
+		}
+	})
+
+	t.Run("late 0x03 after HANDSHAKE_FAIL is fail-closed ignored", func(t *testing.T) {
+		var timers []*mockSubTimer
+		tracker := presence.NewTracker(presence.WithAfterFunc(func(d time.Duration, f func()) presence.HandshakeTimer {
+			tm := &mockSubTimer{fn: f}
+			timers = append(timers, tm)
+			return tm
+		}))
+		mockStore := &mockJoinReqStorage{casUpdated: true}
+		sub := NewGatewayStatusSubscriber("tcp://localhost:1883", nil, nil, nil, mockStore, tracker)
+
+		tracker.StartHandshake("gw-01", 7, 30*time.Second, nil)
+		timers[0].fire() // expires -> HANDSHAKE_FAIL
+
+		sub.handleHeartbeatMessage(nil, &mockMessage{
+			topic:   "iot/v1/gw/gw-01/uplink/heartbeat",
+			payload: []byte{0x03, 7},
+		})
+
+		st, _ := tracker.GetNodeHandshakeStatus("gw-01", 7)
+		if st != domain.HealthStatusHandshakeFail || tracker.IsNodeOnline(7) {
+			t.Fatalf("late 0x03 must not flip HANDSHAKE_FAIL to ONLINE, got status=%q online=%v", st, tracker.IsNodeOnline(7))
+		}
+		if len(mockStore.transitions) != 0 {
+			t.Fatalf("expected no DB transition on late 0x03, got %+v", mockStore.transitions)
+		}
+	})
+
+	t.Run("wrong gateway_id, invalid lengths, and invalid node_id fail closed", func(t *testing.T) {
+		tracker := presence.NewTracker(presence.WithAfterFunc(func(d time.Duration, f func()) presence.HandshakeTimer {
+			return &mockSubTimer{fn: f}
+		}))
+		mockStore := &mockJoinReqStorage{casUpdated: true}
+		sub := NewGatewayStatusSubscriber("tcp://localhost:1883", nil, nil, nil, mockStore, tracker)
+
+		tracker.StartHandshake("gw-01", 9, 30*time.Second, nil)
+
+		cases := []struct {
+			name    string
+			topic   string
+			payload []byte
+		}{
+			{"wrong gateway", "iot/v1/gw/gw-02/uplink/heartbeat", []byte{0x03, 9}},
+			{"too short 1B", "iot/v1/gw/gw-01/uplink/heartbeat", []byte{0x03}},
+			{"too long 3B", "iot/v1/gw/gw-01/uplink/heartbeat", []byte{0x03, 9, 0x00}},
+			{"node_id 0", "iot/v1/gw/gw-01/uplink/heartbeat", []byte{0x03, 0}},
+			{"node_id 255", "iot/v1/gw/gw-01/uplink/heartbeat", []byte{0x03, 255}},
+		}
+
+		for _, tc := range cases {
+			sub.handleHeartbeatMessage(nil, &mockMessage{topic: tc.topic, payload: tc.payload})
+		}
+
+		st, _ := tracker.GetNodeHandshakeStatus("gw-01", 9)
+		if st != domain.HealthStatusWaiting || tracker.IsNodeOnline(9) {
+			t.Fatalf("expected gw-01 node 9 to remain WAITING, got status=%q online=%v", st, tracker.IsNodeOnline(9))
+		}
+		if len(mockStore.transitions) != 0 {
+			t.Fatalf("expected 0 DB transitions on invalid/wrong-gw packets, got %+v", mockStore.transitions)
+		}
+	})
+
+	t.Run("0x02 bitmap does not clobber WAITING or HANDSHAKE_FAIL", func(t *testing.T) {
+		var timers []*mockSubTimer
+		tracker := presence.NewTracker(presence.WithAfterFunc(func(d time.Duration, f func()) presence.HandshakeTimer {
+			tm := &mockSubTimer{fn: f}
+			timers = append(timers, tm)
+			return tm
+		}))
+		sub := NewGatewayStatusSubscriber("tcp://localhost:1883", nil, nil, nil, nil, tracker)
+
+		tracker.StartHandshake("gw-01", 1, 30*time.Second, nil) // WAITING
+		tracker.StartHandshake("gw-01", 2, 30*time.Second, nil)
+		timers[1].fire() // HANDSHAKE_FAIL
+
+		// Type 0x02 bitmap for 8 nodes, all bits 0 (offline)
+		sub.handleHeartbeatMessage(nil, &mockMessage{
+			topic:   "iot/v1/gw/gw-01/uplink/heartbeat",
+			payload: []byte{0x02, 8, 0x00},
+		})
+
+		if st, _ := tracker.GetNodeHandshakeStatus("gw-01", 1); st != domain.HealthStatusWaiting {
+			t.Fatalf("expected node 1 to remain WAITING after 0x02 bitmap, got %q", st)
+		}
+		if st, _ := tracker.GetNodeHandshakeStatus("gw-01", 2); st != domain.HealthStatusHandshakeFail {
+			t.Fatalf("expected node 2 to remain HANDSHAKE_FAIL after 0x02 bitmap, got %q", st)
+		}
+	})
 }

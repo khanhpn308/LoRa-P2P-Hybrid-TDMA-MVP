@@ -146,6 +146,24 @@ esp_err_t process_radio_frame(const sx1276_rx_frame_t *frame)
                     esp_err_t tx_err = sx1276_tx(finish_buf, (uint8_t)finish_len, pdMS_TO_TICKS(300));
                     if (tx_err == ESP_OK) {
                         ESP_LOGI(TAG, "[JOIN TX] DOWN_JOIN_FINISH transmitted successfully");
+                        uint8_t node_id = payload[2];
+                        if (node_id >= 1U && node_id <= 254U) {
+                            const gateway_handshake_done_pkt_t done_pkt = {
+                                .type = HEARTBEAT_TYPE_HANDSHAKE_DONE,
+                                .node_id = node_id,
+                            };
+                            esp_err_t hb_err = gateway_transport_publish_heartbeat(
+                                (const uint8_t *)&done_pkt,
+                                sizeof(done_pkt));
+                            if (hb_err != ESP_OK) {
+                                ESP_LOGW(TAG, "[JOIN TX] Failed to enqueue handshake_done for Node #%u: %s",
+                                         node_id, esp_err_to_name(hb_err));
+                            } else {
+                                ESP_LOGI(TAG, "[JOIN TX] Enqueued handshake_done (0x03) for Node #%u", node_id);
+                            }
+                        } else {
+                            ESP_LOGW(TAG, "[JOIN TX] Skipping handshake_done: invalid node_id=%u", node_id);
+                        }
                     } else {
                         ESP_LOGE(TAG, "[JOIN TX] Failed to transmit DOWN_JOIN_FINISH: %s", esp_err_to_name(tx_err));
                     }

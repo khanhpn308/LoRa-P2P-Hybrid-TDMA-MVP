@@ -15,6 +15,7 @@ Root `iot/v1/gw/{gateway_id}`. **MQTT 5.0 bắt buộc** cho Gateway và Backend
 | `uplink/join-hello` (NEW · V2) | Gateway → Backend | 1 | **false** | [join-hello](schemas/join-hello.schema.json) (V2 `UP_JOIN_HELLO` 0x45, 68B) | **ACTIVE_V2_JOIN_PLANE** (Relay bản tin Hello gia nhập mạng V2) |
 | `uplink/rf-metrics` (NEW · V2) | Gateway → Backend | 1 | false | [rf-metrics](schemas/rf-metrics.schema.json) | **ACTIVE_V2_RF_PLANE** (Chất lượng tín hiệu RSSI/SNR node & năng lượng kênh) |
 | `uplink/session-key-ack` (NEW · DRAFT) | Gateway → Backend | 1 | **false** | [session-key-ack](schemas/session-key-ack.schema.json) | **DRAFT** (Xác nhận cài đặt khóa phiên bền vững vào NVS) |
+| `uplink/heartbeat` (NEW · V2) | Gateway → Backend | 1 | **false** | Nhị phân đóng gói (`0x01` Gateway 16B, `0x02` Bitmap, `0x03` `handshake_done` 2B) | **ACTIVE_V2_PRESENCE** (Liveness Gateway/Node & hoàn tất bắt tay Join) |
 | `downlink/schedule` | Backend → Gateway | 1 | **false** | [schedule](schemas/schedule.schema.json) | **SUPERSEDED_DEPRECATED** (Bãi bỏ theo DEC-273-01 / ADR-0004) |
 | `downlink/command` | Backend → Gateway | 1 | false | [command](schemas/command.schema.json) | **ACTIVE** (Lệnh điều khiển Node; cấm SET_PERIODIC_MODE) |
 | `downlink/session-key-install` (NEW · DRAFT) | Backend → Gateway | 1 | **false** | [session-key-install](schemas/session-key-install.schema.json) | **DRAFT** (Cài đặt cặp khóa phiên được bọc AES-256-GCM) |
@@ -111,3 +112,16 @@ Chuyển tiếp bản tin gia nhập mạng V2 `UP_JOIN_HELLO` (0x45, 68B) nhậ
 - **Nguyên tắc Zero-Knowledge biên:** Gateway SX1276 chỉ đóng gói khung tin thô 68 byte (`raw_frame_hex`), metadata sóng RF (`rssi`, `snr`), định danh trạm đích (`target_gw_id`) và timestamp vào envelope. Gateway **tuyệt đối không nắm giữ** khóa gốc $K_{\text{JOIN}}$ hay khóa yêu cầu $K_{\text{JREQ}}$ và không được can thiệp sửa đổi byte nào trong khung 68B.
 - **Ràng buộc định danh trạm (Identity Binding):** Broker MQTT xác thực Gateway qua TLS client certificate (mTLS principal). Topic `iot/v1/gw/{gateway_id}/uplink/join-hello` và trường `gateway_id` trong payload phải khớp chính xác với danh tính đã xác thực. Backend độc lập ánh xạ `gateway_id` sang mã số trạm nội bộ và đối chiếu với `target_gw_id` trong payload cũng như byte 7 (`TARGET_GW_ID`) của khung tin thô; nếu không khớp, gói tin bị từ chối fail-closed.
 - **Tính lũy thừa & Khử trùng lặp:** Bản tin xuất bản với QoS 1, `Retain=false`. Khử trùng lặp hop mạng thông qua `(gateway_id, event_id)` với `event_id` bất biến `gateway_id:gateway_epoch:event_seq`. Tại tầng ứng dụng, Backend thực hiện khóa hàng (`FOR UPDATE`) trên bảng CSDL PostgreSQL, kiểm tra tính đơn điệu của `JOIN_COUNTER` và đối chiếu SHA-256 (`raw_hello_sha256`) để bảo đảm xử lý idempotent cho các gói tin truyền lại nguyên vẹn hoặc từ chối đòn tấn công phát lại (Replay Attack).
+
+## 11. Binary Heartbeat & Handshake Done (`uplink/heartbeat`) (#487)
+
+Topic `iot/v1/gw/{gateway_id}/uplink/heartbeat` (`QoS 1`, `Retain=false`) truyền các khung nhị phân đóng gói từ Gateway lên Backend Go:
+
+- **Ràng buộc danh tính (mTLS/ACL):** Broker Mosquitto xác thực danh tính Gateway qua mTLS client certificate / ACL. `{gateway_id}` trên topic phải khớp chính xác với danh tính đã được Broker xác thực.
+- **Các loại gói tin:**
+  - `0x01` (`HEARTBEAT_TYPE_GATEWAY`, 16B): trạng thái sống Gateway (`flags`, `wifi_rssi`, `uptime_s`, `free_heap_bytes`, `rx_events_count`).
+  - `0x02` (`HEARTBEAT_TYPE_NODES_BITMAP`, `2 + ceil(node_count/8)` B): bitmap hiện diện các Node đang hoạt động.
+  - `0x03` (`HEARTBEAT_TYPE_HANDSHAKE_DONE`, **cố định 2 byte packed**): báo hiệu Gateway đã hoàn tất phát khung `DOWN_JOIN_FINISH` (`0x48`) xuống Node.
+    - Byte 0: `type = 0x03` (`uint8`)
+    - Byte 1: `node_id` (`uint8`, giá trị hợp lệ `1..254`)
+- **Điều kiện phát `0x03`:** Gateway chỉ đưa `handshake_done` (`0x03`) vào hàng đợi không chặn của `gateway_transport` sau khi `sx1276_tx` truyền `DOWN_JOIN_FINISH` thành công (`ESP_OK`). Nếu độ dài khung khác 2 byte, `node_id` ngoài `[1, 254]`, hoặc `gateway_id` không khớp node đang ở trạng thái `WAITING`, Backend từ chối fail-closed (ghi log và bỏ qua).
