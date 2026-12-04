@@ -54,6 +54,7 @@ typedef enum {
     LORA_MAC_V2_TYPE_DOWN_REVOKE         = 0x50, /**< GW -> Node: Immediate node revocation command (19B total) */
     LORA_MAC_V2_TYPE_DOWN_JOIN_WAIT      = 0x51, /**< GW -> Node: Join wait pending approval (20B total) */
     LORA_MAC_V2_TYPE_DOWN_JOIN_REJECT    = 0x52, /**< GW -> Node: Join reject notice (20B total) */
+    LORA_MAC_V2_TYPE_DOWN_TEST_MODE      = 0x53, /**< GW -> Broadcast: Lab-only test mode trigger (1B total) */
 } lora_mac_v2_msg_type_t;
 
 /**
@@ -78,6 +79,7 @@ typedef enum {
 #define LORA_MAC_V2_LEN_DOWN_REVOKE        (19U)     /**< 7B header + 4B cipher + 8B tag */
 #define LORA_MAC_V2_LEN_DOWN_JOIN_WAIT     (20U)     /**< 1B type + 6B MAC + 1B gw_id + 4B ctr + 8B tag */
 #define LORA_MAC_V2_LEN_DOWN_JOIN_REJECT   (20U)     /**< 1B type + 6B MAC + 1B gw_id + 4B ctr + 8B tag */
+#define LORA_MAC_V2_LEN_DOWN_TEST_MODE     (1U)      /**< 1B fixed lab-only broadcast trigger [0x53] */
 
 /**
  * @brief V2 Unicast Header (7 octets, unencrypted AAD)

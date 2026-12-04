@@ -36,6 +36,7 @@ static gateway_downlink_join_grant_cb_t s_join_grant_cb = NULL;
 static gateway_downlink_join_wait_cb_t s_join_wait_cb = NULL;
 static gateway_downlink_join_reject_cb_t s_join_reject_cb = NULL;
 static gateway_downlink_node_revoke_cb_t s_node_revoke_cb = NULL;
+static gateway_downlink_test_mode_cb_t s_test_mode_cb = NULL;
 static gateway_transport_status_cb_t s_transport_status_cb = NULL;
 
 static uint32_t s_dropped_events = 0;
@@ -171,6 +172,19 @@ static void on_mqtt_status(bool connected)
     }
 }
 
+static bool has_topic_suffix(const char *topic, size_t topic_len,
+                             const char *suffix, size_t suffix_len)
+{
+    if (topic == NULL || suffix == NULL || topic_len < suffix_len) {
+        return false;
+    }
+    if (topic_len == suffix_len) {
+        return memcmp(topic, suffix, suffix_len) == 0;
+    }
+    return (topic[topic_len - suffix_len - 1U] == '/') &&
+           (memcmp(topic + (topic_len - suffix_len), suffix, suffix_len) == 0);
+}
+
 static void on_mqtt_downlink(const char *topic, size_t topic_len,
                              const uint8_t *data, size_t data_len)
 {
@@ -211,6 +225,28 @@ static void on_mqtt_downlink(const char *topic, size_t topic_len,
     } else if (strstr(topic_buf, "downlink/node-revoke") != NULL) {
         if (s_node_revoke_cb) {
             s_node_revoke_cb(data, data_len);
+        }
+    } else if (has_topic_suffix(topic_buf, topic_len,
+                                "downlink/test-mode",
+                                sizeof("downlink/test-mode") - 1U)) {
+        gateway_downlink_test_mode_cb_t cb = NULL;
+#ifdef ESP_PLATFORM
+        if (s_state_mutex != NULL) {
+            if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+                cb = s_test_mode_cb;
+                xSemaphoreGive(s_state_mutex);
+            } else {
+                ESP_LOGW(TAG, "Timed out acquiring state mutex for test-mode downlink");
+                return;
+            }
+        } else {
+            cb = s_test_mode_cb;
+        }
+#else
+        cb = s_test_mode_cb;
+#endif
+        if (cb != NULL) {
+            cb(data, data_len);
         }
     } else {
         ESP_LOGW(TAG, "Unhandled downlink topic: %s", topic_buf);
@@ -544,6 +580,22 @@ esp_err_t gateway_transport_register_node_revoke_callback(gateway_downlink_node_
     return ESP_OK;
 }
 
+esp_err_t gateway_transport_register_test_mode_callback(gateway_downlink_test_mode_cb_t cb)
+{
+#ifdef ESP_PLATFORM
+    if (s_state_mutex != NULL) {
+        if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+            return ESP_ERR_TIMEOUT;
+        }
+        s_test_mode_cb = cb;
+        xSemaphoreGive(s_state_mutex);
+        return ESP_OK;
+    }
+#endif
+    s_test_mode_cb = cb;
+    return ESP_OK;
+}
+
 esp_err_t gateway_transport_register_status_callback(gateway_transport_status_cb_t cb)
 {
 #ifdef ESP_PLATFORM
@@ -666,7 +718,16 @@ esp_err_t gateway_transport_deinit(void)
     s_join_wait_cb = NULL;
     s_join_reject_cb = NULL;
     s_node_revoke_cb = NULL;
+    s_test_mode_cb = NULL;
     s_transport_status_cb = NULL;
     s_initialized = false;
     return ESP_OK;
 }
+
+#ifndef ESP_PLATFORM
+void gateway_transport_test_dispatch_downlink(const char *topic, size_t topic_len,
+                                              const uint8_t *data, size_t data_len)
+{
+    on_mqtt_downlink(topic, topic_len, data, data_len);
+}
+#endif /* !ESP_PLATFORM */

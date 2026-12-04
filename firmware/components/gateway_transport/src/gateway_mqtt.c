@@ -29,6 +29,7 @@ static char s_sub_topic_join_grant[GATEWAY_MQTT_TOPIC_MAX_LEN];
 static char s_sub_topic_join_wait[GATEWAY_MQTT_TOPIC_MAX_LEN];
 static char s_sub_topic_join_reject[GATEWAY_MQTT_TOPIC_MAX_LEN];
 static char s_sub_topic_node_revoke[GATEWAY_MQTT_TOPIC_MAX_LEN];
+static char s_sub_topic_test_mode[GATEWAY_MQTT_TOPIC_MAX_LEN];
 static char s_pub_topic_status[GATEWAY_MQTT_TOPIC_MAX_LEN];
 static char s_will_msg[128];
 static char s_birth_msg[128];
@@ -64,6 +65,13 @@ static void mqtt5_event_handler(void *handler_args, esp_event_base_t base,
 
         int sub_id6 = esp_mqtt_client_subscribe(client, s_sub_topic_node_revoke, 1);
         ESP_LOGI(TAG, "Subscribed to %s (msg_id=%d)", s_sub_topic_node_revoke, sub_id6);
+
+        int sub_id7 = esp_mqtt_client_subscribe(client, s_sub_topic_test_mode, 1);
+        if (sub_id7 < 0) {
+            ESP_LOGW(TAG, "Failed to subscribe to %s (msg_id=%d)", s_sub_topic_test_mode, sub_id7);
+        } else {
+            ESP_LOGI(TAG, "Subscribed to %s (msg_id=%d)", s_sub_topic_test_mode, sub_id7);
+        }
 
         /* Publish retained birth/online status */
         int pub_id = esp_mqtt_client_publish(client, s_pub_topic_status,
@@ -458,6 +466,10 @@ esp_err_t gateway_mqtt_init(const gateway_mqtt_config_t *config)
 
     err = gateway_mqtt_build_topic(s_sub_topic_node_revoke, sizeof(s_sub_topic_node_revoke),
                                    s_config.gateway_id, "downlink/node-revoke");
+    if (err != ESP_OK) return err;
+
+    err = gateway_mqtt_build_topic(s_sub_topic_test_mode, sizeof(s_sub_topic_test_mode),
+                                   s_config.gateway_id, "downlink/test-mode");
     if (err != ESP_OK) return err;
 
     err = gateway_mqtt_build_topic(s_pub_topic_status, sizeof(s_pub_topic_status),
