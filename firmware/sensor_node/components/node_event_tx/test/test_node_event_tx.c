@@ -50,6 +50,13 @@ typedef enum {
     MOCK_SCENARIO_ENC_FAIL,
     MOCK_SCENARIO_TRAILING_BYTE_ACK,
     MOCK_SCENARIO_OVERSIZED_FRAME_68B,
+    MOCK_SCENARIO_TRUNCATED_ACK_18B,
+    MOCK_SCENARIO_TRUNCATED_REVOKE_18B,
+    MOCK_SCENARIO_TRAILING_BYTE_REVOKE_20B,
+    MOCK_SCENARIO_OVERSIZED_REVOKE_68B,
+    MOCK_SCENARIO_TRUNCATED_PROBE_6B,
+    MOCK_SCENARIO_TRAILING_BYTE_PROBE_8B,
+    MOCK_SCENARIO_OVERSIZED_PROBE_68B,
 } mock_scenario_t;
 
 static mock_scenario_t s_scenario = MOCK_SCENARIO_SUCCESS_ACK;
@@ -196,6 +203,88 @@ esp_err_t node_radio_hal_read_frame(uint8_t *buffer, size_t *out_length, uint32_
         memset(&buffer[7], 0xAA, 4); /* ciphertext */
         memset(&buffer[11], 0xBB, 8); /* MIC/tag */
         memset(&buffer[19], 0x5A, 49U);
+        *out_length = 68U;
+        return ESP_OK;
+    }
+
+    if (s_scenario == MOCK_SCENARIO_TRUNCATED_ACK_18B) {
+        /* Truncated 18-byte DOWN_EVENT_ACK (off-by-one boundary) */
+        buffer[0] = (uint8_t)(LORA_MAC_V2_TYPE_DOWN_EVENT_ACK & 0xFF);
+        buffer[1] = 1; /* node_id */
+        buffer[2] = 0; /* session_sel */
+        buffer[3] = 1; buffer[4] = 0; buffer[5] = 0; buffer[6] = 0; /* frame_counter */
+        memset(&buffer[7], 0xAA, 4U); /* ciphertext */
+        memset(&buffer[11], 0xBB, 7U); /* truncated MIC/tag */
+        *out_length = 18U;
+        return ESP_OK;
+    }
+
+    if (s_scenario == MOCK_SCENARIO_TRUNCATED_REVOKE_18B) {
+        /* Truncated 18-byte DOWN_REVOKE (off-by-one boundary) */
+        buffer[0] = (uint8_t)(LORA_MAC_V2_TYPE_DOWN_REVOKE & 0xFF);
+        buffer[1] = 1; /* node_id */
+        buffer[2] = 0; /* session_sel */
+        buffer[3] = 1; buffer[4] = 0; buffer[5] = 0; buffer[6] = 0; /* frame_counter */
+        memset(&buffer[7], 0xAA, 4U); /* ciphertext */
+        memset(&buffer[11], 0xBB, 7U); /* truncated MIC/tag */
+        *out_length = 18U;
+        return ESP_OK;
+    }
+
+    if (s_scenario == MOCK_SCENARIO_TRAILING_BYTE_REVOKE_20B) {
+        /* Valid 19-byte DOWN_REVOKE prefix + 1 trailing byte (20B total) */
+        buffer[0] = (uint8_t)(LORA_MAC_V2_TYPE_DOWN_REVOKE & 0xFF);
+        buffer[1] = 1; /* node_id */
+        buffer[2] = 0; /* session_sel */
+        buffer[3] = 1; buffer[4] = 0; buffer[5] = 0; buffer[6] = 0; /* frame_counter */
+        memset(&buffer[7], 0xAA, 4U); /* ciphertext */
+        memset(&buffer[11], 0xBB, 8U); /* MIC/tag */
+        buffer[19] = 0xEE;
+        *out_length = 20U;
+        return ESP_OK;
+    }
+
+    if (s_scenario == MOCK_SCENARIO_OVERSIZED_REVOKE_68B) {
+        /* Valid 19-byte DOWN_REVOKE prefix + 49 extra bytes (68B total, >64B stack boundary) */
+        buffer[0] = (uint8_t)(LORA_MAC_V2_TYPE_DOWN_REVOKE & 0xFF);
+        buffer[1] = 1; /* node_id */
+        buffer[2] = 0; /* session_sel */
+        buffer[3] = 1; buffer[4] = 0; buffer[5] = 0; buffer[6] = 0; /* frame_counter */
+        memset(&buffer[7], 0xAA, 4U); /* ciphertext */
+        memset(&buffer[11], 0xBB, 8U); /* MIC/tag */
+        memset(&buffer[19], 0x5A, 49U);
+        *out_length = 68U;
+        return ESP_OK;
+    }
+
+    if (s_scenario == MOCK_SCENARIO_TRUNCATED_PROBE_6B) {
+        /* Truncated 6-byte DOWN_HEARTBEAT_PROBE (off-by-one boundary) */
+        buffer[0] = (uint8_t)(LORA_MAC_V2_TYPE_DOWN_HEARTBEAT_PROBE & 0xFF);
+        buffer[1] = 0x01;
+        buffer[2] = 0x00;
+        memset(&buffer[3], 0x5A, 3U);
+        *out_length = 6U;
+        return ESP_OK;
+    }
+
+    if (s_scenario == MOCK_SCENARIO_TRAILING_BYTE_PROBE_8B) {
+        /* Valid 7-byte DOWN_HEARTBEAT_PROBE prefix + 1 trailing byte (8B total) */
+        buffer[0] = (uint8_t)(LORA_MAC_V2_TYPE_DOWN_HEARTBEAT_PROBE & 0xFF);
+        buffer[1] = 0x01;
+        buffer[2] = 0x00;
+        memset(&buffer[3], 0x5A, 4U);
+        buffer[7] = 0xEE;
+        *out_length = 8U;
+        return ESP_OK;
+    }
+
+    if (s_scenario == MOCK_SCENARIO_OVERSIZED_PROBE_68B) {
+        /* Valid 7-byte DOWN_HEARTBEAT_PROBE prefix + 61 extra bytes (68B total, >64B stack boundary) */
+        buffer[0] = (uint8_t)(LORA_MAC_V2_TYPE_DOWN_HEARTBEAT_PROBE & 0xFF);
+        buffer[1] = 0x01;
+        buffer[2] = 0x00;
+        memset(&buffer[3], 0x5A, 4U);
+        memset(&buffer[7], 0x5A, 61U);
         *out_length = 68U;
         return ESP_OK;
     }
@@ -771,6 +860,120 @@ static int test_ex_rejects_trailing_byte_and_oversized_downlink(void)
     return 0;
 }
 
+static int test_ex_rejects_truncated_and_normal_mode_trailing_revoke(void)
+{
+    node_mac_config_t cfg = { .node_id = 1, .gw_id = 1, .session_sel = 0 };
+    node_event_fifo_t fifo;
+    ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_init(&fifo, 0U, 1U));
+
+    uint32_t counter = 0U;
+
+    /* Case 1: 18-byte truncated DOWN_EVENT_ACK (off-by-one) must be rejected fail-closed */
+    const node_event_tx_options_t ack_only_opts = {
+        .ack_only_downlink = true,
+        .discard_head_on_failure = true,
+    };
+    uint32_t ref1 = 0U;
+    ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_push(&fifo, 100U, 0x01U, 0, &ref1));
+    node_event_tx_result_t res1;
+    s_mock_target_ack_ref = ref1;
+    s_scenario = MOCK_SCENARIO_TRUNCATED_ACK_18B;
+
+    esp_err_t err1 = node_cad_event_tx_and_ack_ex(&cfg, &fifo, &counter, &ack_only_opts, &res1);
+    ASSERT_EQUAL_INT(ESP_ERR_TIMEOUT, err1);
+    ASSERT_TRUE(!res1.event_acked);
+    ASSERT_EQUAL_INT(NODE_EVENT_TX_OUTCOME_TX_EXHAUSTED, res1.outcome);
+    ASSERT_EQUAL_INT((int)NODE_ARQ_MAX_RETRIES, (int)res1.tx_attempts);
+    ASSERT_EQUAL_INT(0, (int)node_event_fifo_get_pending_count(&fifo));
+    ASSERT_EQUAL_INT(1, (int)node_event_fifo_get_dropped_count(&fifo));
+
+    /* Case 2: 20-byte trailing-byte DOWN_REVOKE in Normal mode must be rejected fail-closed */
+    const node_event_tx_options_t normal_opts = {
+        .ack_only_downlink = false,
+        .discard_head_on_failure = false,
+    };
+    uint32_t ref2 = 0U;
+    ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_push(&fifo, 101U, 0x01U, 1, &ref2));
+    node_event_tx_result_t res2;
+    s_scenario = MOCK_SCENARIO_TRAILING_BYTE_REVOKE_20B;
+
+    esp_err_t err2 = node_cad_event_tx_and_ack_ex(&cfg, &fifo, &counter, &normal_opts, &res2);
+    ASSERT_EQUAL_INT(ESP_ERR_TIMEOUT, err2);
+    ASSERT_TRUE(!res2.event_acked);
+    ASSERT_EQUAL_INT(NODE_EVENT_TX_OUTCOME_TX_EXHAUSTED, res2.outcome);
+    ASSERT_EQUAL_INT((int)NODE_ARQ_MAX_RETRIES, (int)res2.tx_attempts);
+    ASSERT_EQUAL_INT(1, (int)node_event_fifo_get_pending_count(&fifo));
+    ASSERT_EQUAL_INT(1, (int)node_event_fifo_get_dropped_count(&fifo));
+
+    node_event_fifo_item_t head_item;
+    ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_peek_pending(&fifo, &head_item));
+    ASSERT_EQUAL_INT((int)ref2, (int)head_item.event_ref);
+
+    return 0;
+}
+
+static int test_listen_downlink_revoke_bounds(void)
+{
+    node_mac_config_t cfg = { .node_id = 1, .gw_id = 1, .session_sel = 0 };
+    bool revoked = false;
+
+    /* Valid 19B DOWN_REVOKE -> ESP_OK and revoked == true */
+    s_scenario = MOCK_SCENARIO_DOWN_REVOKE;
+    ASSERT_EQUAL_INT(ESP_OK, node_listen_downlink_revoke(&cfg, 400U, &revoked));
+    ASSERT_TRUE(revoked);
+
+    /* 18B truncated DOWN_REVOKE -> rejected fail-closed */
+    revoked = true;
+    s_scenario = MOCK_SCENARIO_TRUNCATED_REVOKE_18B;
+    ASSERT_EQUAL_INT(ESP_OK, node_listen_downlink_revoke(&cfg, 400U, &revoked));
+    ASSERT_TRUE(!revoked);
+
+    /* 20B trailing-byte DOWN_REVOKE -> rejected fail-closed */
+    revoked = true;
+    s_scenario = MOCK_SCENARIO_TRAILING_BYTE_REVOKE_20B;
+    ASSERT_EQUAL_INT(ESP_OK, node_listen_downlink_revoke(&cfg, 400U, &revoked));
+    ASSERT_TRUE(!revoked);
+
+    /* 68B oversized DOWN_REVOKE-prefixed frame (>64B stack boundary) -> rejected safely */
+    revoked = true;
+    s_scenario = MOCK_SCENARIO_OVERSIZED_REVOKE_68B;
+    ASSERT_EQUAL_INT(ESP_OK, node_listen_downlink_revoke(&cfg, 400U, &revoked));
+    ASSERT_TRUE(!revoked);
+
+    return 0;
+}
+
+static int test_listen_and_respond_probe_bounds(void)
+{
+    node_mac_config_t cfg = { .node_id = 1, .gw_id = 1, .session_sel = 0 };
+
+    /* Valid 7B DOWN_HEARTBEAT_PROBE -> ESP_OK and 1 heartbeat ACK TX */
+    s_tx_call_count = 0U;
+    s_scenario = MOCK_SCENARIO_HEARTBEAT_PROBE;
+    ASSERT_EQUAL_INT(ESP_OK, node_listen_and_respond_probe(&cfg, 400U));
+    ASSERT_TRUE(s_tx_call_count == 1U);
+
+    /* 6B truncated DOWN_HEARTBEAT_PROBE -> rejected fail-closed, 0 TX */
+    s_tx_call_count = 0U;
+    s_scenario = MOCK_SCENARIO_TRUNCATED_PROBE_6B;
+    ASSERT_EQUAL_INT(ESP_OK, node_listen_and_respond_probe(&cfg, 400U));
+    ASSERT_TRUE(s_tx_call_count == 0U);
+
+    /* 8B trailing-byte DOWN_HEARTBEAT_PROBE -> rejected fail-closed, 0 TX */
+    s_tx_call_count = 0U;
+    s_scenario = MOCK_SCENARIO_TRAILING_BYTE_PROBE_8B;
+    ASSERT_EQUAL_INT(ESP_OK, node_listen_and_respond_probe(&cfg, 400U));
+    ASSERT_TRUE(s_tx_call_count == 0U);
+
+    /* 68B oversized DOWN_HEARTBEAT_PROBE-prefixed frame (>64B stack boundary) -> rejected safely */
+    s_tx_call_count = 0U;
+    s_scenario = MOCK_SCENARIO_OVERSIZED_PROBE_68B;
+    ASSERT_EQUAL_INT(ESP_OK, node_listen_and_respond_probe(&cfg, 400U));
+    ASSERT_TRUE(s_tx_call_count == 0U);
+
+    return 0;
+}
+
 #define TEST_RUN(name) do { \
     printf("Running %s ... ", #name); \
     if (name() == 0) { \
@@ -804,6 +1007,9 @@ int main(void)
     TEST_RUN(test_ex_valid_ack_and_encrypt_error_discard);
     TEST_RUN(test_ex_uplink_counter_rollover_guard);
     TEST_RUN(test_ex_rejects_trailing_byte_and_oversized_downlink);
+    TEST_RUN(test_ex_rejects_truncated_and_normal_mode_trailing_revoke);
+    TEST_RUN(test_listen_downlink_revoke_bounds);
+    TEST_RUN(test_listen_and_respond_probe_bounds);
 
     printf("\nTest summary: %s (%d failures)\n", failures == 0 ? "ALL PASSED" : "FAILED", failures);
     return failures;

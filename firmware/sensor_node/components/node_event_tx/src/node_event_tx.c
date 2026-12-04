@@ -18,6 +18,8 @@
 #define CONFIG_SX1276_HOST_RX_BUFFER_SIZE 128U
 #endif
 
+#define NODE_DOWN_HEARTBEAT_PROBE_LEN (7U)
+
 static const char *TAG = "node_event_tx";
 
 esp_err_t node_cad_event_tx_and_ack_ex(const node_mac_config_t *cfg,
@@ -364,12 +366,12 @@ esp_err_t node_listen_downlink_revoke(const node_mac_config_t *cfg, uint32_t wai
         return ESP_ERR_INVALID_ARG;
     }
     (void)node_radio_hal_rx_single(wait_ms);
-    uint8_t dl_buf[64];
+    uint8_t dl_buf[CONFIG_SX1276_HOST_RX_BUFFER_SIZE];
     size_t dl_len = 0U;
     esp_err_t dl_rx_err = node_radio_hal_read_frame(dl_buf, &dl_len, wait_ms);
     (void)sx1276_standby();
 
-    if (dl_rx_err == ESP_OK && dl_len >= LORA_MAC_V2_LEN_DOWN_REVOKE) {
+    if (dl_rx_err == ESP_OK && dl_len <= sizeof(dl_buf) && dl_len == LORA_MAC_V2_LEN_DOWN_REVOKE) {
         lora_mac_v2_header_t dl_hdr;
         if (lora_mac_v2_header_parse(dl_buf, dl_len, &dl_hdr) == ESP_OK &&
             dl_hdr.ver_type == LORA_MAC_V2_TYPE_DOWN_REVOKE &&
@@ -406,12 +408,12 @@ esp_err_t node_listen_and_respond_probe(const node_mac_config_t *cfg, uint32_t w
         return ESP_ERR_INVALID_ARG;
     }
     (void)node_radio_hal_rx_single(wait_ms);
-    uint8_t rx_buf[64];
+    uint8_t rx_buf[CONFIG_SX1276_HOST_RX_BUFFER_SIZE];
     size_t rx_len = 0U;
     esp_err_t err = node_radio_hal_read_frame(rx_buf, &rx_len, wait_ms);
     (void)sx1276_standby();
 
-    if (err == ESP_OK && rx_len >= 7 && rx_buf[0] == LORA_MAC_V2_TYPE_DOWN_HEARTBEAT_PROBE) {
+    if (err == ESP_OK && rx_len <= sizeof(rx_buf) && rx_len == NODE_DOWN_HEARTBEAT_PROBE_LEN && rx_buf[0] == LORA_MAC_V2_TYPE_DOWN_HEARTBEAT_PROBE) {
         uint16_t probe_seq = (uint16_t)rx_buf[1] | ((uint16_t)rx_buf[2] << 8);
         ESP_LOGI(TAG, "==================================================");
         ESP_LOGI(TAG, ">>> DOWN_HEARTBEAT_PROBE RECEIVED! <<< (Seq: %u)", probe_seq);
