@@ -15,6 +15,7 @@ import (
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/realtime"
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/security"
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/storage"
+	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/testmode"
 )
 
 // Option configures an App instance during composition.
@@ -81,6 +82,7 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 
 	// Initialize MQTT Status Subscriber for live gateway tracking
 	presenceTracker := presence.NewTracker()
+	testModeTracker := testmode.NewSessionTracker()
 
 	var statusSub *mqtt.GatewayStatusSubscriber
 	if statusStore != nil {
@@ -98,7 +100,9 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 			}
 			return nil, fmt.Errorf("failed to configure MQTT TLS: %w", err)
 		}
-		var subOpts []mqtt.SubscriberOption
+		subOpts := []mqtt.SubscriberOption{
+			mqtt.WithTestModeTracker(testModeTracker),
+		}
 		if tlsCfg != nil {
 			subOpts = append(subOpts, mqtt.WithTLSConfig(tlsCfg))
 		}
@@ -145,7 +149,13 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 		provisionHandler = api.NewProvisionHandler(provisionRepo, keyWrapper, jwtAuth)
 	}
 
-	mux := api.BuildServeMux(
+	var testModePub api.TestModePublisher
+	if statusSub != nil {
+		testModePub = statusSub
+	}
+	testModeHandler := api.NewTestModeHandler(testModeTracker, testModePub, jwtAuth)
+
+	mux := api.BuildServeMuxWithTestMode(
 		statusStore,
 		cfg.OfflineThreshold,
 		wsHandler,
@@ -156,6 +166,7 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 		joinReqHandler,
 		presenceTracker,
 		nodeHandler,
+		testModeHandler,
 		jwtService,
 		jwtAuth,
 	)

@@ -11,6 +11,10 @@ const (
 	TopicPrefixGw = "iot/v1/gw/"
 	// TopicSuffixJoinHello is the canonical MQTT 5.0 topic suffix for Join Hello uplink relay.
 	TopicSuffixJoinHello = "/uplink/join-hello"
+	// TopicSuffixDownlinkTestMode is the canonical MQTT 5.0 topic suffix for ADMIN test-mode downlink.
+	TopicSuffixDownlinkTestMode = "/downlink/test-mode"
+	// TestModePayloadByte is the exact 1-byte raw binary payload matching LORA_MAC_V2_TYPE_DOWN_TEST_MODE.
+	TestModePayloadByte byte = 0x53
 )
 
 var (
@@ -21,6 +25,14 @@ var (
 // BuildJoinHelloTopic formats the canonical Join Hello topic for a given gateway ID.
 func BuildJoinHelloTopic(gatewayID string) string {
 	return TopicPrefixGw + gatewayID + TopicSuffixJoinHello
+}
+
+// BuildDownlinkTestModeTopic validates gatewayID and formats the canonical test-mode downlink topic.
+func BuildDownlinkTestModeTopic(gatewayID string) (string, error) {
+	if !regexGatewayID.MatchString(gatewayID) {
+		return "", fmt.Errorf("%w: %q", ErrInvalidGatewayID, gatewayID)
+	}
+	return TopicPrefixGw + gatewayID + TopicSuffixDownlinkTestMode, nil
 }
 
 // ParseJoinHelloTopic extracts and validates the gateway ID from a canonical Join Hello topic.

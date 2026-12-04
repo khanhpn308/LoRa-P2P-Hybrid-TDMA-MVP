@@ -18,6 +18,7 @@ Root `iot/v1/gw/{gateway_id}`. **MQTT 5.0 bắt buộc** cho Gateway và Backend
 | `downlink/schedule` | Backend → Gateway | 1 | **false** | [schedule](schemas/schedule.schema.json) | **SUPERSEDED_DEPRECATED** (Bãi bỏ theo DEC-273-01 / ADR-0004) |
 | `downlink/command` | Backend → Gateway | 1 | false | [command](schemas/command.schema.json) | **ACTIVE** (Lệnh điều khiển Node; cấm SET_PERIODIC_MODE) |
 | `downlink/session-key-install` (NEW · DRAFT) | Backend → Gateway | 1 | **false** | [session-key-install](schemas/session-key-install.schema.json) | **DRAFT** (Cài đặt cặp khóa phiên được bọc AES-256-GCM) |
+| `downlink/test-mode` (NEW · V2) | Backend → Gateway | 1 | **false** | Raw binary 1 byte `[0x53]` (`LORA_MAC_V2_TYPE_DOWN_TEST_MODE = 0x53`) | **ACTIVE_V2_LAB_TEST** (Kích hoạt chế độ đo kiểm gói tin RF cho phòng lab; chỉ ADMIN khởi tạo) |
 
 Gateway chỉ publish `uplink/#` và subscribe `downlink/#` của **chính mình**; Backend ngược lại. Topic `gateway_id` phải khớp danh tính đã được Broker xác thực; payload `gateway_id` phải khớp topic/identity (semantic check), không dùng riêng `ClientID` tự khai báo để cấp quyền. Web/Mobile không truy cập MQTT trực tiếp. Không tạo ngầm alias `iot/gw/{id}/control/schedule/set` hay `uplink/sched_ack` nêu trong tài liệu đính kèm: namespace canonical là của repository.
 
@@ -111,3 +112,10 @@ Chuyển tiếp bản tin gia nhập mạng V2 `UP_JOIN_HELLO` (0x45, 68B) nhậ
 - **Nguyên tắc Zero-Knowledge biên:** Gateway SX1276 chỉ đóng gói khung tin thô 68 byte (`raw_frame_hex`), metadata sóng RF (`rssi`, `snr`), định danh trạm đích (`target_gw_id`) và timestamp vào envelope. Gateway **tuyệt đối không nắm giữ** khóa gốc $K_{\text{JOIN}}$ hay khóa yêu cầu $K_{\text{JREQ}}$ và không được can thiệp sửa đổi byte nào trong khung 68B.
 - **Ràng buộc định danh trạm (Identity Binding):** Broker MQTT xác thực Gateway qua TLS client certificate (mTLS principal). Topic `iot/v1/gw/{gateway_id}/uplink/join-hello` và trường `gateway_id` trong payload phải khớp chính xác với danh tính đã xác thực. Backend độc lập ánh xạ `gateway_id` sang mã số trạm nội bộ và đối chiếu với `target_gw_id` trong payload cũng như byte 7 (`TARGET_GW_ID`) của khung tin thô; nếu không khớp, gói tin bị từ chối fail-closed.
 - **Tính lũy thừa & Khử trùng lặp:** Bản tin xuất bản với QoS 1, `Retain=false`. Khử trùng lặp hop mạng thông qua `(gateway_id, event_id)` với `event_id` bất biến `gateway_id:gateway_epoch:event_seq`. Tại tầng ứng dụng, Backend thực hiện khóa hàng (`FOR UPDATE`) trên bảng CSDL PostgreSQL, kiểm tra tính đơn điệu của `JOIN_COUNTER` và đối chiếu SHA-256 (`raw_hello_sha256`) để bảo đảm xử lý idempotent cho các gói tin truyền lại nguyên vẹn hoặc từ chối đòn tấn công phát lại (Replay Attack).
+
+## 11. Downlink kích hoạt Lab Test Mode (`downlink/test-mode`) (#491)
+
+Chủ đề `iot/v1/gw/{gateway_id}/downlink/test-mode` dùng để Backend Go phát tín hiệu kích hoạt chế độ kiểm thử RF trên từng Gateway đích trong phiên đo kiểm phòng lab:
+- **Payload nhị phân cố định:** Đúng **1 byte** thô `[0x53]` (khớp hằng số `LORA_MAC_V2_TYPE_DOWN_TEST_MODE = 0x53`), không bọc JSON envelope và không kèm byte phụ.
+- **Thuộc tính MQTT 5.0:** `QoS = 1`, `Retain = false` (tránh kích hoạt lại phiên test cũ sau khi Gateway kết nối lại).
+- **Quyền khởi tạo & Ranh giới:** Chỉ tài khoản vai trò `ADMIN` mới được khởi tạo qua REST API Backend Go (`POST /api/v1/admin/test-mode/start`); Backend kiểm tra định dạng `gateway_id` (`^[A-Za-z0-9_-]{1,32}$`) và phát tối đa 1 bản tin cho mỗi `gateway_id` duy nhất trong phiên test. Web/Mobile tuyệt đối không publish trực tiếp lên broker MQTT. Gateway giữ toàn quyền thực thi RF tại biên theo ADR-0004.

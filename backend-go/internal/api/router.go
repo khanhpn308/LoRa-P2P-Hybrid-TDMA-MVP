@@ -26,6 +26,39 @@ func BuildServeMux(
 	jwtService *auth.JWTService,
 	authenticators ...Authenticator,
 ) *http.ServeMux {
+	return BuildServeMuxWithTestMode(
+		statusStore,
+		offlineThreshold,
+		wsHandler,
+		authHandler,
+		channelHandler,
+		alertHandler,
+		provisionHandler,
+		joinReqHandler,
+		presenceTracker,
+		nodeHandler,
+		nil,
+		jwtService,
+		authenticators...,
+	)
+}
+
+// BuildServeMuxWithTestMode wires all standard REST/WSS endpoints plus the optional ADMIN test-mode handler.
+func BuildServeMuxWithTestMode(
+	statusStore storage.StatusStorage,
+	offlineThreshold time.Duration,
+	wsHandler *WebSocketHandler,
+	authHandler *auth.Handler,
+	channelHandler *ChannelHandler,
+	alertHandler *AlertHandler,
+	provisionHandler *ProvisionHandler,
+	joinReqHandler *JoinRequestHandler,
+	presenceTracker *presence.Tracker,
+	nodeHandler *NodeHandler,
+	testModeHandler *TestModeHandler,
+	jwtService *auth.JWTService,
+	authenticators ...Authenticator,
+) *http.ServeMux {
 	rootMux := http.NewServeMux()
 	apiMux := http.NewServeMux()
 
@@ -70,6 +103,11 @@ func BuildServeMux(
 	if joinReqHandler != nil {
 		joinReqHandler.RegisterRoutes(apiMux)
 		log.Println("Device join request approval REST API registered at /api/v1/devices/requests.")
+	}
+
+	if testModeHandler != nil {
+		testModeHandler.RegisterRoutes(apiMux)
+		log.Println("Admin test-mode REST API registered at /api/v1/admin/test-mode/{start,status}.")
 	}
 
 	if jwtService == nil && len(authenticators) > 0 {

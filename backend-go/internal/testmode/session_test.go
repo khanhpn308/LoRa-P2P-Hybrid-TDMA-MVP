@@ -1,0 +1,393 @@
+package testmode_test
+
+import (
+	"context"
+	"errors"
+	"math"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/testmode"
+)
+
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newFakeClock(start time.Time) *fakeClock {
+	return &fakeClock{now: start.UTC()}
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
+func floatPtr(v float64) *float64 {
+	return &v
+}
+
+func TestSessionTracker_InitialIdleSnapshot(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC))
+	tracker := testmode.NewSessionTracker(testmode.WithClock(clk.Now))
+
+	snap := tracker.Snapshot()
+	if snap.Status != testmode.StatusIdle {
+		t.Fatalf("expected status %q, got %q", testmode.StatusIdle, snap.Status)
+	}
+	if snap.SessionID != nil {
+		t.Errorf("expected nil SessionID in IDLE, got %v", *snap.SessionID)
+	}
+	if snap.StartedAt != nil || snap.EndsAt != nil {
+		t.Errorf("expected nil timestamps in IDLE, got started=%v ends=%v", snap.StartedAt, snap.EndsAt)
+	}
+	if snap.ExpectedPacketsPerNode != testmode.ExpectedPacketsPerNode {
+		t.Errorf("expected ExpectedPacketsPerNode=%d, got %d", testmode.ExpectedPacketsPerNode, snap.ExpectedPacketsPerNode)
+	}
+	if snap.Nodes == nil || len(snap.Nodes) != 0 {
+		t.Errorf("expected non-nil empty Nodes slice in IDLE, got %#v", snap.Nodes)
+	}
+}
+
+func TestSessionTracker_ValidationAndDeduplication(t *testing.T) {
+	t.Run("empty selection rejected", func(t *testing.T) {
+		tracker := testmode.NewSessionTracker()
+		_, err := tracker.StartWithPublish(context.Background(), nil, func(context.Context, []string) error {
+			t.Fatal("publishFn must not be called on empty targets")
+			return nil
+		})
+		if !errors.Is(err, testmode.ErrEmptyNodeSelection) {
+			t.Fatalf("expected ErrEmptyNodeSelection, got %v", err)
+		}
+	})
+
+	t.Run("invalid targets rejected", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			target testmode.NodeTarget
+		}{
+			{name: "empty gateway", target: testmode.NodeTarget{GatewayID: "", NodeID: 1}},
+			{name: "slash in gateway", target: testmode.NodeTarget{GatewayID: "gw/1", NodeID: 1}},
+			{name: "wildcard in gateway", target: testmode.NodeTarget{GatewayID: "gw+", NodeID: 1}},
+			{name: "gateway too long", target: testmode.NodeTarget{GatewayID: "abcdefghijklmnopqrstuvwxyz0123456", NodeID: 1}},
+			{name: "node zero", target: testmode.NodeTarget{GatewayID: "gw-1", NodeID: 0}},
+			{name: "node negative", target: testmode.NodeTarget{GatewayID: "gw-1", NodeID: -5}},
+			{name: "node 255", target: testmode.NodeTarget{GatewayID: "gw-1", NodeID: 255}},
+		}
+		tracker := testmode.NewSessionTracker()
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := tracker.StartWithPublish(context.Background(), []testmode.NodeTarget{tc.target}, func(context.Context, []string) error {
+					t.Fatal("publishFn must not be called on invalid target")
+					return nil
+				})
+				if !errors.Is(err, testmode.ErrInvalidNodeTarget) {
+					t.Fatalf("expected ErrInvalidNodeTarget, got %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("too many unique nodes rejected", func(t *testing.T) {
+		targets := make([]testmode.NodeTarget, 0, 255)
+		for i := 1; i <= 254; i++ {
+			targets = append(targets, testmode.NodeTarget{GatewayID: "gw-a", NodeID: i})
+		}
+		targets = append(targets, testmode.NodeTarget{GatewayID: "gw-b", NodeID: 1})
+
+		tracker := testmode.NewSessionTracker()
+		_, err := tracker.StartWithPublish(context.Background(), targets, func(context.Context, []string) error {
+			t.Fatal("publishFn must not be called when exceeding MaxSelectedNodes")
+			return nil
+		})
+		if !errors.Is(err, testmode.ErrTooManyNodes) {
+			t.Fatalf("expected ErrTooManyNodes, got %v", err)
+		}
+	})
+
+	t.Run("raw input exceeding maxItems 254 with duplicates rejected before deduplication", func(t *testing.T) {
+		targets := make([]testmode.NodeTarget, 255)
+		for i := range targets {
+			targets[i] = testmode.NodeTarget{GatewayID: "gw-01", NodeID: 1}
+		}
+
+		tracker := testmode.NewSessionTracker()
+		_, err := tracker.StartWithPublish(context.Background(), targets, func(context.Context, []string) error {
+			t.Fatal("publishFn must not be called when raw targets length exceeds MaxSelectedNodes")
+			return nil
+		})
+		if !errors.Is(err, testmode.ErrTooManyNodes) {
+			t.Fatalf("expected ErrTooManyNodes for 255 duplicate targets, got %v", err)
+		}
+	})
+
+	t.Run("deduplicates nodes and gateways in deterministic order", func(t *testing.T) {
+		clk := newFakeClock(time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC))
+		tracker := testmode.NewSessionTracker(testmode.WithClock(clk.Now))
+
+		var publishedGWs []string
+		snap, err := tracker.StartWithPublish(context.Background(), []testmode.NodeTarget{
+			{GatewayID: "gw-b", NodeID: 2},
+			{GatewayID: "gw-a", NodeID: 1},
+			{GatewayID: "gw-b", NodeID: 2}, // duplicate
+			{GatewayID: "gw-b", NodeID: 3},
+		}, func(_ context.Context, gatewayIDs []string) error {
+			publishedGWs = append([]string(nil), gatewayIDs...)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("StartWithPublish failed: %v", err)
+		}
+
+		// 3 unique nodes -> 3 * 5 = 15s
+		if snap.DurationSeconds != 15 {
+			t.Errorf("expected duration 15s, got %d", snap.DurationSeconds)
+		}
+		if snap.RemainingSeconds != 15 {
+			t.Errorf("expected remaining 15s, got %d", snap.RemainingSeconds)
+		}
+		if snap.Status != testmode.StatusRunning {
+			t.Errorf("expected RUNNING, got %q", snap.Status)
+		}
+		if len(publishedGWs) != 2 || publishedGWs[0] != "gw-b" || publishedGWs[1] != "gw-a" {
+			t.Errorf("expected unique gateways [gw-b gw-a], got %v", publishedGWs)
+		}
+		if len(snap.Nodes) != 3 {
+			t.Fatalf("expected 3 deduplicated nodes, got %d", len(snap.Nodes))
+		}
+		if snap.Nodes[0].GatewayID != "gw-b" || snap.Nodes[0].NodeID != 2 ||
+			snap.Nodes[1].GatewayID != "gw-a" || snap.Nodes[1].NodeID != 1 ||
+			snap.Nodes[2].GatewayID != "gw-b" || snap.Nodes[2].NodeID != 3 {
+			t.Errorf("unexpected node order: %+v", snap.Nodes)
+		}
+		for _, n := range snap.Nodes {
+			if n.CompletionRate != nil {
+				t.Errorf("expected nil completion_rate while RUNNING, got %v", *n.CompletionRate)
+			}
+			if n.AvgRSSIDbm != nil || n.AvgSNRDb != nil {
+				t.Errorf("expected nil RF averages initially, got rssi=%v snr=%v", n.AvgRSSIDbm, n.AvgSNRDb)
+			}
+		}
+	})
+}
+
+func TestSessionTracker_PublishFailureDoesNotMutateState(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC))
+	tracker := testmode.NewSessionTracker(testmode.WithClock(clk.Now))
+
+	pubErr := errors.New("broker down")
+	_, err := tracker.StartWithPublish(context.Background(), []testmode.NodeTarget{
+		{GatewayID: "gw-1", NodeID: 1},
+	}, func(context.Context, []string) error {
+		return pubErr
+	})
+	if !errors.Is(err, pubErr) {
+		t.Fatalf("expected %v, got %v", pubErr, err)
+	}
+
+	snap := tracker.Snapshot()
+	if snap.Status != testmode.StatusIdle {
+		t.Fatalf("expected IDLE after failed publish, got %q", snap.Status)
+	}
+	if snap.SessionID != nil {
+		t.Errorf("expected nil SessionID after failed publish")
+	}
+
+	// Nil publish callback also fails cleanly without entering RUNNING
+	if _, err := tracker.StartWithPublish(context.Background(), []testmode.NodeTarget{
+		{GatewayID: "gw-1", NodeID: 1},
+	}, nil); err == nil {
+		t.Fatal("expected error for nil publishFn")
+	}
+	if snap := tracker.Snapshot(); snap.Status != testmode.StatusIdle {
+		t.Fatalf("expected IDLE after nil publishFn, got %q", snap.Status)
+	}
+}
+
+func TestSessionTracker_ConcurrentStartGuardWithoutHoldingLock(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC))
+	tracker := testmode.NewSessionTracker(testmode.WithClock(clk.Now))
+
+	enteredPublish := make(chan struct{})
+	releasePublish := make(chan struct{})
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	var firstErr error
+	go func() {
+		defer wg.Done()
+		_, firstErr = tracker.StartWithPublish(context.Background(), []testmode.NodeTarget{
+			{GatewayID: "gw-1", NodeID: 1},
+		}, func(context.Context, []string) error {
+			close(enteredPublish)
+			<-releasePublish
+			return nil
+		})
+	}()
+
+	<-enteredPublish
+
+	// Snapshot MUST NOT block while publishFn is in progress (mutex not held during I/O)
+	snapDuringPublish := tracker.Snapshot()
+	if snapDuringPublish.Status != testmode.StatusIdle {
+		t.Errorf("expected IDLE while publish is still in flight, got %q", snapDuringPublish.Status)
+	}
+
+	// Concurrent second start MUST fail immediately with ErrSessionAlreadyRunning
+	_, secondErr := tracker.StartWithPublish(context.Background(), []testmode.NodeTarget{
+		{GatewayID: "gw-1", NodeID: 2},
+	}, func(context.Context, []string) error {
+		t.Error("second start must not invoke publishFn")
+		return nil
+	})
+	if !errors.Is(secondErr, testmode.ErrSessionAlreadyRunning) {
+		t.Fatalf("expected ErrSessionAlreadyRunning for concurrent start, got %v", secondErr)
+	}
+
+	close(releasePublish)
+	wg.Wait()
+
+	if firstErr != nil {
+		t.Fatalf("first StartWithPublish failed: %v", firstErr)
+	}
+
+	// Starting again while RUNNING also returns ErrSessionAlreadyRunning
+	_, thirdErr := tracker.StartWithPublish(context.Background(), []testmode.NodeTarget{
+		{GatewayID: "gw-1", NodeID: 2},
+	}, func(context.Context, []string) error {
+		t.Error("third start while running must not invoke publishFn")
+		return nil
+	})
+	if !errors.Is(thirdErr, testmode.ErrSessionAlreadyRunning) {
+		t.Fatalf("expected ErrSessionAlreadyRunning while RUNNING, got %v", thirdErr)
+	}
+}
+
+func TestSessionTracker_StrictTimeWindowAndAggregationAndRestart(t *testing.T) {
+	t0 := time.Date(2026, 12, 4, 15, 0, 0, 0, time.UTC)
+	clk := newFakeClock(t0)
+	tracker := testmode.NewSessionTracker(testmode.WithClock(clk.Now))
+
+	snap, err := tracker.StartWithPublish(context.Background(), []testmode.NodeTarget{
+		{GatewayID: "gw-1", NodeID: 10},
+		{GatewayID: "gw-1", NodeID: 20},
+	}, func(context.Context, []string) error { return nil })
+	if err != nil {
+		t.Fatalf("StartWithPublish failed: %v", err)
+	}
+	if snap.DurationSeconds != 10 {
+		t.Fatalf("expected 10s for 2 nodes, got %d", snap.DurationSeconds)
+	}
+	endsAt := t0.Add(10 * time.Second)
+
+	// 1. Before started_at -> ignored
+	if tracker.RecordPacket("gw-1", 10, floatPtr(-80), floatPtr(9.0), t0.Add(-time.Nanosecond)) {
+		t.Error("packet before started_at must be ignored")
+	}
+	// 2. Exactly at started_at -> accepted (inclusive start)
+	if !tracker.RecordPacket("gw-1", 10, floatPtr(-80), floatPtr(8.0), t0) {
+		t.Error("packet at exact started_at must be accepted")
+	}
+	// 3. Inside window with valid RF -> accepted
+	if !tracker.RecordPacket("gw-1", 10, floatPtr(-90), floatPtr(10.0), t0.Add(4*time.Second)) {
+		t.Error("packet inside window must be accepted")
+	}
+	// 4. Inside window with missing RF & non-finite RF -> packet counted, RF average unaffected
+	nan := math.NaN()
+	inf := math.Inf(1)
+	if !tracker.RecordPacket("gw-1", 10, &nan, &inf, t0.Add(5*time.Second)) {
+		t.Error("packet with non-finite RF must still count packet")
+	}
+	if !tracker.RecordPacket("gw-1", 20, nil, nil, t0.Add(6*time.Second)) {
+		t.Error("packet without RF for node 20 must be accepted")
+	}
+	// 5. Unselected node or gateway -> ignored
+	if tracker.RecordPacket("gw-1", 99, floatPtr(-70), floatPtr(12.0), t0.Add(3*time.Second)) {
+		t.Error("unselected node must be ignored")
+	}
+	if tracker.RecordPacket("gw-other", 10, floatPtr(-70), floatPtr(12.0), t0.Add(3*time.Second)) {
+		t.Error("unselected gateway must be ignored")
+	}
+	// 6. Exactly at ends_at -> ignored (exclusive end)
+	if tracker.RecordPacket("gw-1", 10, floatPtr(-50), floatPtr(15.0), endsAt) {
+		t.Error("packet at exact ends_at must be ignored")
+	}
+	// 7. After ends_at -> ignored
+	if tracker.RecordPacket("gw-1", 10, floatPtr(-50), floatPtr(15.0), endsAt.Add(time.Second)) {
+		t.Error("packet after ends_at must be ignored")
+	}
+
+	// Mid-session check at t0 + 3.2s -> RUNNING, remaining ceil(6.8) = 7, completion_rate == nil
+	clk.Advance(3200 * time.Millisecond)
+	midSnap := tracker.Snapshot()
+	if midSnap.Status != testmode.StatusRunning {
+		t.Fatalf("expected RUNNING at t+3.2s, got %q", midSnap.Status)
+	}
+	if midSnap.RemainingSeconds != 7 {
+		t.Errorf("expected remaining 7s, got %d", midSnap.RemainingSeconds)
+	}
+	if midSnap.Nodes[0].CompletionRate != nil || midSnap.Nodes[1].CompletionRate != nil {
+		t.Errorf("expected nil completion_rate while RUNNING")
+	}
+
+	// Complete at exact ends_at -> COMPLETED, remaining = 0, completion_rate = received / 100.0
+	clk.Advance(6800 * time.Millisecond)
+	doneSnap := tracker.Snapshot()
+	if doneSnap.Status != testmode.StatusCompleted {
+		t.Fatalf("expected COMPLETED at ends_at, got %q", doneSnap.Status)
+	}
+	if doneSnap.RemainingSeconds != 0 {
+		t.Errorf("expected remaining 0s after completion, got %d", doneSnap.RemainingSeconds)
+	}
+
+	n10 := doneSnap.Nodes[0]
+	if n10.ReceivedPackets != 3 {
+		t.Errorf("expected node 10 received=3, got %d", n10.ReceivedPackets)
+	}
+	if n10.AvgRSSIDbm == nil || *n10.AvgRSSIDbm != -85.0 {
+		t.Errorf("expected node 10 avg_rssi=-85.0, got %v", n10.AvgRSSIDbm)
+	}
+	if n10.AvgSNRDb == nil || *n10.AvgSNRDb != 9.0 {
+		t.Errorf("expected node 10 avg_snr=9.0, got %v", n10.AvgSNRDb)
+	}
+	if n10.CompletionRate == nil || math.Abs(*n10.CompletionRate-0.03) > 1e-9 {
+		t.Errorf("expected node 10 completion_rate=0.03, got %v", n10.CompletionRate)
+	}
+
+	n20 := doneSnap.Nodes[1]
+	if n20.ReceivedPackets != 1 {
+		t.Errorf("expected node 20 received=1, got %d", n20.ReceivedPackets)
+	}
+	if n20.AvgRSSIDbm != nil || n20.AvgSNRDb != nil {
+		t.Errorf("expected nil RF averages for node 20 without RF, got rssi=%v snr=%v", n20.AvgRSSIDbm, n20.AvgSNRDb)
+	}
+	if n20.CompletionRate == nil || math.Abs(*n20.CompletionRate-0.01) > 1e-9 {
+		t.Errorf("expected node 20 completion_rate=0.01, got %v", n20.CompletionRate)
+	}
+
+	// Starting a new session after COMPLETED succeeds and resets counters
+	newSnap, err := tracker.StartWithPublish(context.Background(), []testmode.NodeTarget{
+		{GatewayID: "gw-2", NodeID: 5},
+	}, func(context.Context, []string) error { return nil })
+	if err != nil {
+		t.Fatalf("expected restart after COMPLETED to succeed, got %v", err)
+	}
+	if newSnap.Status != testmode.StatusRunning {
+		t.Errorf("expected new session RUNNING, got %q", newSnap.Status)
+	}
+	if newSnap.SessionID == nil || *newSnap.SessionID == *doneSnap.SessionID {
+		t.Errorf("expected distinct session ID on new session")
+	}
+	if newSnap.DurationSeconds != 5 || len(newSnap.Nodes) != 1 || newSnap.Nodes[0].ReceivedPackets != 0 {
+		t.Errorf("unexpected restarted session snapshot: %+v", newSnap)
+	}
+}
