@@ -19,6 +19,8 @@ const (
 	ExpectedPacketsPerNode = 100
 	// MaxSelectedNodes bounds the number of unique nodes allowed in a single test session.
 	MaxSelectedNodes = 254
+	// MaxSeenEventsPerSession bounds the per-session QoS 1 event deduplication cache.
+	MaxSeenEventsPerSession = 65536
 
 	// StatusIdle indicates no test session has been started yet.
 	StatusIdle = "IDLE"
@@ -103,6 +105,7 @@ type activeSession struct {
 	durationSeconds int
 	nodes           []*nodeAccumulator
 	index           map[nodeKey]*nodeAccumulator
+	seenEvents      map[string]struct{}
 }
 
 // SessionTracker owns the single active in-memory ADMIN test-mode session invariant.
@@ -206,6 +209,7 @@ func (t *SessionTracker) StartWithPublish(
 		durationSeconds: durationSeconds,
 		nodes:           nodes,
 		index:           index,
+		seenEvents:      make(map[string]struct{}),
 	}
 
 	return t.snapshotLocked(startedAt), nil
@@ -216,6 +220,20 @@ func (t *SessionTracker) StartWithPublish(
 func (t *SessionTracker) RecordPacket(
 	gatewayID string,
 	nodeID int,
+	rssiDbm *float64,
+	snrDb *float64,
+	receivedAt time.Time,
+) bool {
+	return t.RecordPacketWithKey(gatewayID, nodeID, "", rssiDbm, snrDb, receivedAt)
+}
+
+// RecordPacketWithKey counts an incoming uplink packet if its timestamp falls within the strict
+// [started_at, ends_at) window, its (gatewayID, nodeID) belongs to the active session, and
+// (when eventKey is non-empty) eventKey has not already been counted in the current session.
+func (t *SessionTracker) RecordPacketWithKey(
+	gatewayID string,
+	nodeID int,
+	eventKey string,
 	rssiDbm *float64,
 	snrDb *float64,
 	receivedAt time.Time,
@@ -235,6 +253,15 @@ func (t *SessionTracker) RecordPacket(
 	acc, ok := t.session.index[nodeKey{gatewayID: gatewayID, nodeID: nodeID}]
 	if !ok {
 		return false
+	}
+
+	if eventKey != "" {
+		if _, seen := t.session.seenEvents[eventKey]; seen {
+			return false
+		}
+		if len(t.session.seenEvents) < MaxSeenEventsPerSession {
+			t.session.seenEvents[eventKey] = struct{}{}
+		}
 	}
 
 	acc.receivedPackets++

@@ -382,8 +382,10 @@ func (s *GatewayStatusSubscriber) handleAlertMessage(client paho.Client, msg pah
 
 	now := s.nowUTC()
 	seqStr := fmt.Sprintf("%d", now.UnixNano())
+	hasExplicitEventSeq := false
 	if es, ok := wire["event_seq"].(string); ok && es != "" {
 		seqStr = es
+		hasExplicitEventSeq = true
 	}
 	epochStr := "00000000-0000-0000-0000-000000000001"
 	if ep, ok := wire["gateway_epoch"].(string); ok && ep != "" {
@@ -468,8 +470,13 @@ func (s *GatewayStatusSubscriber) handleAlertMessage(client paho.Client, msg pah
 		s.ingestAlertRF(gwID, nodeID, rfRaw, epochStr, seqStr)
 		testRSSI, testSNR = extractAlertRFValues(rfRaw)
 	}
-	if s.testModeTracker != nil {
-		s.testModeTracker.RecordPacket(gwID, nodeID, testRSSI, testSNR, now)
+	isBuffered, _ := wire["buffered"].(bool)
+	if s.testModeTracker != nil && !isBuffered {
+		if hasExplicitEventSeq {
+			s.testModeTracker.RecordPacketWithKey(gwID, nodeID, eventID, testRSSI, testSNR, now)
+		} else if !msg.Duplicate() {
+			s.testModeTracker.RecordPacket(gwID, nodeID, testRSSI, testSNR, now)
+		}
 	}
 
 	if s.eventStore != nil {

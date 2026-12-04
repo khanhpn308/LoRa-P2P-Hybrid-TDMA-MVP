@@ -78,6 +78,8 @@ export default function AdminTestModePage() {
   const dropdownRef = useRef<HTMLDivElement | null>(null);
   const finalSyncTriggeredRef = useRef<boolean>(false);
   const deadlineMsRef = useRef<number | null>(null);
+  const syncSeqRef = useRef<number>(0);
+  const syncInFlightRef = useRef<boolean>(false);
 
   const handleRouteChange = useCallback(
     (route: NavItemKey) => {
@@ -168,18 +170,31 @@ export default function AdminTestModePage() {
     }
   }, []);
 
-  const syncStatus = useCallback(async (signal?: AbortSignal) => {
-    try {
-      const snap = await getTestModeStatus({ signal });
-      if (signal?.aborted) return;
-      applySessionSnapshot(snap);
-    } catch (err: unknown) {
-      if (signal?.aborted) return;
-      if (err instanceof ApiClientError) {
-        setErrorMessage(err.message);
+  const syncStatus = useCallback(
+    async (signal?: AbortSignal, options?: { force?: boolean }) => {
+      if (!options?.force && syncInFlightRef.current) {
+        return;
       }
-    }
-  }, [applySessionSnapshot]);
+      const seq = ++syncSeqRef.current;
+      syncInFlightRef.current = true;
+      try {
+        const snap = await getTestModeStatus({ signal });
+        if (signal?.aborted || seq !== syncSeqRef.current) return;
+        applySessionSnapshot(snap);
+        setErrorMessage(null);
+      } catch (err: unknown) {
+        if (signal?.aborted || seq !== syncSeqRef.current) return;
+        if (err instanceof ApiClientError) {
+          setErrorMessage(err.message);
+        }
+      } finally {
+        if (seq === syncSeqRef.current) {
+          syncInFlightRef.current = false;
+        }
+      }
+    },
+    [applySessionSnapshot]
+  );
 
   // Only invoke ADMIN APIs once auth is confirmed as ADMIN
   useEffect(() => {
@@ -189,7 +204,11 @@ export default function AdminTestModePage() {
     const controller = new AbortController();
     void loadNodes(controller.signal);
     void syncStatus(controller.signal);
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      syncInFlightRef.current = false;
+      syncSeqRef.current += 1;
+    };
   }, [isLoading, role, loadNodes, syncStatus]);
 
   const isRunning = session?.status === "RUNNING";
@@ -210,7 +229,7 @@ export default function AdminTestModePage() {
       setCountdownSeconds(remaining);
       if (remaining === 0 && !finalSyncTriggeredRef.current) {
         finalSyncTriggeredRef.current = true;
-        void syncStatus(controller.signal);
+        void syncStatus(controller.signal, { force: true });
       }
     }, 250);
 
@@ -220,6 +239,8 @@ export default function AdminTestModePage() {
 
     return () => {
       controller.abort();
+      syncInFlightRef.current = false;
+      syncSeqRef.current += 1;
       window.clearInterval(tickInterval);
       window.clearInterval(pollInterval);
     };
@@ -286,6 +307,8 @@ export default function AdminTestModePage() {
 
     try {
       const snap = await startTestMode(selectedTargets);
+      syncSeqRef.current += 1;
+      syncInFlightRef.current = false;
       applySessionSnapshot(snap);
     } catch (err: unknown) {
       if (err instanceof ApiClientError) {

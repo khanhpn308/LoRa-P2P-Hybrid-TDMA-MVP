@@ -22,11 +22,12 @@ import (
 )
 
 type mockMessage struct {
-	topic   string
-	payload []byte
+	topic     string
+	payload   []byte
+	duplicate bool
 }
 
-func (m *mockMessage) Duplicate() bool   { return false }
+func (m *mockMessage) Duplicate() bool   { return m.duplicate }
 func (m *mockMessage) Qos() byte         { return 1 }
 func (m *mockMessage) Retained() bool    { return false }
 func (m *mockMessage) Topic() string     { return m.topic }
@@ -1502,5 +1503,91 @@ func TestHandleAlertMessage_RecordsTestModePackets(t *testing.T) {
 	}
 	if n6.CompletionRate == nil || *n6.CompletionRate != 0.01 {
 		t.Errorf("expected node 6 completion_rate=0.01, got %v", n6.CompletionRate)
+	}
+}
+
+func TestHandleAlertMessage_TestMode_DeduplicatesQoS1AndExcludesBuffered(t *testing.T) {
+	now := time.Date(2026, 12, 4, 17, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	tracker := testmode.NewSessionTracker(testmode.WithClock(clock))
+	if _, err := tracker.StartWithPublish(context.Background(), []testmode.NodeTarget{
+		{GatewayID: "gw01", NodeID: 5},
+	}, func(context.Context, []string) error { return nil }); err != nil {
+		t.Fatalf("StartWithPublish failed: %v", err)
+	}
+
+	sub := NewGatewayStatusSubscriber(
+		"tcp://localhost:1883",
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		WithTestModeTracker(tracker),
+		WithClock(clock),
+	)
+
+	// (a) Initial alert with explicit event_seq -> counted
+	now = now.Add(1 * time.Second)
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:   "iot/v1/gw/gw01/uplink/alert",
+		payload: []byte(`{"node_id": 5, "gateway_epoch": "ep-1", "event_seq": "100", "buffered": false, "rf": {"rssi_dbm": -80, "snr_db": 8.0}}`),
+	})
+
+	// (a) Duplicate QoS 1 redelivery with identical event_seq (both duplicate=true and duplicate=false) -> deduplicated, RF not skewed
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:     "iot/v1/gw/gw01/uplink/alert",
+		payload:   []byte(`{"node_id": 5, "gateway_epoch": "ep-1", "event_seq": "100", "buffered": false, "rf": {"rssi_dbm": -20, "snr_db": 20.0}}`),
+		duplicate: true,
+	})
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:     "iot/v1/gw/gw01/uplink/alert",
+		payload:   []byte(`{"node_id": 5, "gateway_epoch": "ep-1", "event_seq": "100", "buffered": false, "rf": {"rssi_dbm": -10, "snr_db": 25.0}}`),
+		duplicate: false,
+	})
+
+	// (a) Distinct event_seq -> counted
+	now = now.Add(1 * time.Second)
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:   "iot/v1/gw/gw01/uplink/alert",
+		payload: []byte(`{"node_id": 5, "gateway_epoch": "ep-1", "event_seq": "101", "buffered": false, "rf": {"rssi_dbm": -90, "snr_db": 10.0}}`),
+	})
+
+	// (b) Offline-buffered historical replay (buffered: true) -> ignored by test-mode tracker
+	now = now.Add(1 * time.Second)
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:   "iot/v1/gw/gw01/uplink/alert",
+		payload: []byte(`{"node_id": 5, "gateway_epoch": "ep-1", "event_seq": "102", "buffered": true, "rf": {"rssi_dbm": -30, "snr_db": 18.0}}`),
+	})
+
+	// (c) Alert without event_seq and msg.Duplicate() == true -> skipped by test-mode tracker
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:     "iot/v1/gw/gw01/uplink/alert",
+		payload:   []byte(`{"node_id": 5, "rf": {"rssi_dbm": -30, "snr_db": 18.0}}`),
+		duplicate: true,
+	})
+
+	// Non-duplicate alert without event_seq -> still counted
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:     "iot/v1/gw/gw01/uplink/alert",
+		payload:   []byte(`{"node_id": 5, "rf": {"rssi_dbm": -70, "snr_db": 6.0}}`),
+		duplicate: false,
+	})
+
+	snap := tracker.Snapshot()
+	if len(snap.Nodes) != 1 {
+		t.Fatalf("expected 1 node in snapshot, got %d", len(snap.Nodes))
+	}
+	n5 := snap.Nodes[0]
+	if n5.ReceivedPackets != 3 {
+		t.Errorf("expected exactly 3 counted packets (seq 100, seq 101, non-dup without seq), got %d", n5.ReceivedPackets)
+	}
+	// Expected averages: RSSI = (-80 + -90 + -70) / 3 = -80.0; SNR = (8.0 + 10.0 + 6.0) / 3 = 8.0
+	if n5.AvgRSSIDbm == nil || *n5.AvgRSSIDbm != -80.0 {
+		t.Errorf("expected unskewed avg_rssi=-80.0, got %v", n5.AvgRSSIDbm)
+	}
+	if n5.AvgSNRDb == nil || *n5.AvgSNRDb != 8.0 {
+		t.Errorf("expected unskewed avg_snr=8.0, got %v", n5.AvgSNRDb)
 	}
 }

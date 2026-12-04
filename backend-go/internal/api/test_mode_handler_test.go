@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -418,4 +419,81 @@ func TestTestModeHandler_StartConflictAndLifecycleStatus(t *testing.T) {
 	if doneSnap.Nodes[1].CompletionRate == nil || *doneSnap.Nodes[1].CompletionRate != 0 {
 		t.Errorf("expected completion_rate=0 for node with 0 packets, got %v", doneSnap.Nodes[1].CompletionRate)
 	}
+}
+
+func TestTestModeHandler_Start_LogCorrelationAndPartialPublishAuditTrail(t *testing.T) {
+	t.Run("success log includes request_id and session_id", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		origOut := log.Writer()
+		log.SetOutput(&logBuf)
+		t.Cleanup(func() { log.SetOutput(origOut) })
+
+		tracker := testmode.NewSessionTracker()
+		pub := &stubTestModePublisher{}
+		mux := newTestModeMux(tracker, pub)
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/test-mode/start",
+			bytes.NewBufferString(`{"nodes":[{"gateway_id":"gw01","node_id":1}]}`))
+		req.Header.Set("Authorization", "Bearer admin-token")
+		req.Header.Set("X-Request-Id", "req-audit-ok-01")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		var snap testmode.StatusSnapshot
+		if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
+			t.Fatalf("decode start snapshot: %v", err)
+		}
+		if snap.SessionID == nil || *snap.SessionID == "" {
+			t.Fatalf("expected non-empty session_id in response")
+		}
+
+		logged := logBuf.String()
+		if !strings.Contains(logged, "request_id=req-audit-ok-01") {
+			t.Errorf("expected success log to include request_id=req-audit-ok-01, got: %s", logged)
+		}
+		if !strings.Contains(logged, "session_id="+*snap.SessionID) {
+			t.Errorf("expected success log to include session_id=%s, got: %s", *snap.SessionID, logged)
+		}
+	})
+
+	t.Run("partial publish failure logs matching response request_id and already_published_gateways", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		origOut := log.Writer()
+		log.SetOutput(&logBuf)
+		t.Cleanup(func() { log.SetOutput(origOut) })
+
+		tracker := testmode.NewSessionTracker()
+		pub := &stubTestModePublisher{
+			failOnGW: map[string]error{"gw02": errors.New("broker timeout")},
+		}
+		mux := newTestModeMux(tracker, pub)
+
+		// Omit X-Request-Id to verify the single generated request_id matches between response and log
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/test-mode/start",
+			bytes.NewBufferString(`{"nodes":[{"gateway_id":"gw01","node_id":1},{"gateway_id":"gw02","node_id":2}]}`))
+		req.Header.Set("Authorization", "Bearer admin-token")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+
+		assertOpenAPIErrorResponse(t, rec, http.StatusBadGateway, "MQTT_PUBLISH_FAILED", "")
+
+		var errBody struct {
+			RequestID string `json:"request_id"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &errBody); err != nil {
+			t.Fatalf("decode error body: %v", err)
+		}
+
+		logged := logBuf.String()
+		wantReqID := "request_id=" + errBody.RequestID
+		if !strings.Contains(logged, wantReqID) {
+			t.Errorf("expected partial failure log to contain %q matching response request_id, got: %s", wantReqID, logged)
+		}
+		if !strings.Contains(logged, "already_published_gateways=[gw01]") {
+			t.Errorf("expected partial failure log to contain already_published_gateways=[gw01], got: %s", logged)
+		}
+	})
 }

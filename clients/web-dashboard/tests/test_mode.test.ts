@@ -306,5 +306,26 @@ describe("ADMIN RF Test Mode API & Helpers (#491)", () => {
         "Polling useEffect must depend on stable session_id/ends_at and exclude session?.remaining_seconds"
       );
     });
+
+    test("src/app/test/page.tsx guards status polling with monotonic sequence, in-flight lock, forced final sync, and error clearing", () => {
+      const pagePath = resolve(__dirname, "../src/app/test/page.tsx");
+      const src = readFileSync(pagePath, "utf-8");
+
+      assert.ok(src.includes("syncSeqRef"), "Test page must track monotonic sync sequence in syncSeqRef");
+      assert.ok(src.includes("syncInFlightRef"), "Test page must prevent overlapping polls with syncInFlightRef");
+      assert.ok(
+        src.includes("seq !== syncSeqRef.current"),
+        "Test page must discard stale out-of-order status responses"
+      );
+      assert.ok(
+        src.includes("void syncStatus(controller.signal, { force: true })"),
+        "Final sync at countdown zero must bypass in-flight guard with { force: true }"
+      );
+      assert.match(
+        src,
+        /const syncStatus = useCallback\([\s\S]*?applySessionSnapshot\(snap\);\s*setErrorMessage\(null\);/,
+        "syncStatus must clear transient poll errorMessage on successful status sync"
+      );
+    });
   });
 });

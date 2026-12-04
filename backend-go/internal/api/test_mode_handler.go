@@ -142,12 +142,16 @@ func isValidTestModeRequestID(s string) bool {
 	return true
 }
 
-func writeTestModeError(w http.ResponseWriter, r *http.Request, status int, code string, message string) {
+func writeTestModeErrorWithRequestID(w http.ResponseWriter, status int, code string, message string, requestID string) {
 	writeJSON(w, status, testModeErrorResponse{
 		Code:      code,
 		Message:   message,
-		RequestID: resolveTestModeRequestID(r),
+		RequestID: requestID,
 	})
+}
+
+func writeTestModeError(w http.ResponseWriter, r *http.Request, status int, code string, message string) {
+	writeTestModeErrorWithRequestID(w, status, code, message, resolveTestModeRequestID(r))
 }
 
 func writeTestModeAuthError(w http.ResponseWriter, r *http.Request, status int, msg string) {
@@ -166,8 +170,10 @@ func (h *TestModeHandler) handleStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	requestID := resolveTestModeRequestID(r)
+
 	if r.Body == nil {
-		writeTestModeError(w, r, http.StatusBadRequest, "INVALID_BODY", "request body is required")
+		writeTestModeErrorWithRequestID(w, http.StatusBadRequest, "INVALID_BODY", "request body is required", requestID)
 		return
 	}
 
@@ -179,16 +185,16 @@ func (h *TestModeHandler) handleStart(w http.ResponseWriter, r *http.Request) {
 	if err := dec.Decode(&dto); err != nil {
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(err, &maxBytesErr) {
-			writeTestModeError(w, r, http.StatusBadRequest, "PAYLOAD_TOO_LARGE", "request body exceeds maximum allowed size")
+			writeTestModeErrorWithRequestID(w, http.StatusBadRequest, "PAYLOAD_TOO_LARGE", "request body exceeds maximum allowed size", requestID)
 			return
 		}
-		writeTestModeError(w, r, http.StatusBadRequest, "MALFORMED_JSON", "request body must be valid JSON matching TestModeStartRequest")
+		writeTestModeErrorWithRequestID(w, http.StatusBadRequest, "MALFORMED_JSON", "request body must be valid JSON matching TestModeStartRequest", requestID)
 		return
 	}
 
 	var trailing any
 	if err := dec.Decode(&trailing); err != io.EOF {
-		writeTestModeError(w, r, http.StatusBadRequest, "MALFORMED_JSON", "request body must contain a single JSON object")
+		writeTestModeErrorWithRequestID(w, http.StatusBadRequest, "MALFORMED_JSON", "request body must contain a single JSON object", requestID)
 		return
 	}
 
@@ -215,19 +221,19 @@ func (h *TestModeHandler) handleStart(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch {
 		case errors.Is(err, testmode.ErrEmptyNodeSelection):
-			writeTestModeError(w, r, http.StatusBadRequest, "EMPTY_NODE_SELECTION", "at least one node must be selected")
+			writeTestModeErrorWithRequestID(w, http.StatusBadRequest, "EMPTY_NODE_SELECTION", "at least one node must be selected", requestID)
 		case errors.Is(err, testmode.ErrInvalidNodeTarget):
-			writeTestModeError(w, r, http.StatusBadRequest, "INVALID_NODE_TARGET", "invalid gateway_id or node_id in nodes list")
+			writeTestModeErrorWithRequestID(w, http.StatusBadRequest, "INVALID_NODE_TARGET", "invalid gateway_id or node_id in nodes list", requestID)
 		case errors.Is(err, testmode.ErrTooManyNodes):
-			writeTestModeError(w, r, http.StatusBadRequest, "TOO_MANY_NODES", "selected node count exceeds maximum limit of 254")
+			writeTestModeErrorWithRequestID(w, http.StatusBadRequest, "TOO_MANY_NODES", "selected node count exceeds maximum limit of 254", requestID)
 		case errors.Is(err, testmode.ErrSessionAlreadyRunning):
-			writeTestModeError(w, r, http.StatusConflict, "SESSION_ALREADY_RUNNING", "a test-mode session is already running")
+			writeTestModeErrorWithRequestID(w, http.StatusConflict, "SESSION_ALREADY_RUNNING", "a test-mode session is already running", requestID)
 		case errors.Is(err, mqtt.ErrMQTTNotConnected):
-			log.Printf("[TestModeHandler] Start rejected (MQTT unavailable): actor=%s err=%v", actor, err)
-			writeTestModeError(w, r, http.StatusServiceUnavailable, "MQTT_UNAVAILABLE", "MQTT broker is not connected")
+			log.Printf("[TestModeHandler] Start rejected (MQTT unavailable): request_id=%s actor=%s already_published_gateways=%v err=%v", requestID, actor, publishedGateways, err)
+			writeTestModeErrorWithRequestID(w, http.StatusServiceUnavailable, "MQTT_UNAVAILABLE", "MQTT broker is not connected", requestID)
 		default:
-			log.Printf("[TestModeHandler] Start failed publishing downlink: actor=%s err=%v", actor, err)
-			writeTestModeError(w, r, http.StatusBadGateway, "MQTT_PUBLISH_FAILED", "failed to publish test-mode downlink to gateway")
+			log.Printf("[TestModeHandler] Start failed publishing downlink: request_id=%s actor=%s already_published_gateways=%v err=%v", requestID, actor, publishedGateways, err)
+			writeTestModeErrorWithRequestID(w, http.StatusBadGateway, "MQTT_PUBLISH_FAILED", "failed to publish test-mode downlink to gateway", requestID)
 		}
 		return
 	}
@@ -236,8 +242,8 @@ func (h *TestModeHandler) handleStart(w http.ResponseWriter, r *http.Request) {
 	if snapshot.SessionID != nil {
 		sessionID = *snapshot.SessionID
 	}
-	log.Printf("[TestModeHandler] Started test-mode session: actor=%s session_id=%s nodes=%d gateways=%d duration_s=%d",
-		actor, sessionID, len(snapshot.Nodes), len(publishedGateways), snapshot.DurationSeconds)
+	log.Printf("[TestModeHandler] Started test-mode session: request_id=%s actor=%s session_id=%s nodes=%d gateways=%d duration_s=%d",
+		requestID, actor, sessionID, len(snapshot.Nodes), len(publishedGateways), snapshot.DurationSeconds)
 
 	writeJSON(w, http.StatusOK, snapshot)
 }

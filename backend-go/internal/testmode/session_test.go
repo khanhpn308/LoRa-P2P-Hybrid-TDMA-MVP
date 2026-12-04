@@ -391,3 +391,63 @@ func TestSessionTracker_StrictTimeWindowAndAggregationAndRestart(t *testing.T) {
 		t.Errorf("unexpected restarted session snapshot: %+v", newSnap)
 	}
 }
+
+func TestSessionTracker_RecordPacketWithKey_DeduplicationAndSessionReset(t *testing.T) {
+	t0 := time.Date(2026, 12, 4, 16, 0, 0, 0, time.UTC)
+	clk := newFakeClock(t0)
+	tracker := testmode.NewSessionTracker(testmode.WithClock(clk.Now))
+
+	if _, err := tracker.StartWithPublish(context.Background(), []testmode.NodeTarget{
+		{GatewayID: "gw-1", NodeID: 10},
+	}, func(context.Context, []string) error { return nil }); err != nil {
+		t.Fatalf("StartWithPublish failed: %v", err)
+	}
+
+	// First delivery of event key -> counted
+	if !tracker.RecordPacketWithKey("gw-1", 10, "gw-1:ep1:1", floatPtr(-80), floatPtr(9.0), t0.Add(time.Second)) {
+		t.Fatal("first delivery of event key must be counted")
+	}
+	// Duplicate delivery of identical event key -> rejected without skewing RF averages
+	if tracker.RecordPacketWithKey("gw-1", 10, "gw-1:ep1:1", floatPtr(-40), floatPtr(15.0), t0.Add(2*time.Second)) {
+		t.Fatal("duplicate event key within same session must be rejected")
+	}
+	// Distinct event key -> counted
+	if !tracker.RecordPacketWithKey("gw-1", 10, "gw-1:ep1:2", floatPtr(-90), floatPtr(7.0), t0.Add(3*time.Second)) {
+		t.Fatal("distinct event key must be counted")
+	}
+
+	snap1 := tracker.Snapshot()
+	if snap1.Nodes[0].ReceivedPackets != 2 {
+		t.Errorf("expected 2 unique packets, got %d", snap1.Nodes[0].ReceivedPackets)
+	}
+	if snap1.Nodes[0].AvgRSSIDbm == nil || *snap1.Nodes[0].AvgRSSIDbm != -85.0 {
+		t.Errorf("expected avg_rssi=-85.0, got %v", snap1.Nodes[0].AvgRSSIDbm)
+	}
+	if snap1.Nodes[0].AvgSNRDb == nil || *snap1.Nodes[0].AvgSNRDb != 8.0 {
+		t.Errorf("expected avg_snr=8.0, got %v", snap1.Nodes[0].AvgSNRDb)
+	}
+
+	// Advance past session end (1 node => 5s) and start a new session
+	clk.Advance(5 * time.Second)
+	t1 := clk.Now()
+	if _, err := tracker.StartWithPublish(context.Background(), []testmode.NodeTarget{
+		{GatewayID: "gw-1", NodeID: 10},
+	}, func(context.Context, []string) error { return nil }); err != nil {
+		t.Fatalf("second StartWithPublish failed: %v", err)
+	}
+
+	// Same event key must be accepted again in the new session
+	if !tracker.RecordPacketWithKey("gw-1", 10, "gw-1:ep1:1", floatPtr(-75), floatPtr(10.0), t1.Add(time.Second)) {
+		t.Fatal("same event key must be accepted after a new session starts")
+	}
+	snap2 := tracker.Snapshot()
+	if snap2.Nodes[0].ReceivedPackets != 1 {
+		t.Errorf("expected 1 packet in new session, got %d", snap2.Nodes[0].ReceivedPackets)
+	}
+	if snap2.Nodes[0].AvgRSSIDbm == nil || *snap2.Nodes[0].AvgRSSIDbm != -75.0 {
+		t.Errorf("expected avg_rssi=-75.0 in new session, got %v", snap2.Nodes[0].AvgRSSIDbm)
+	}
+	if snap2.Nodes[0].AvgSNRDb == nil || *snap2.Nodes[0].AvgSNRDb != 10.0 {
+		t.Errorf("expected avg_snr=10.0 in new session, got %v", snap2.Nodes[0].AvgSNRDb)
+	}
+}
