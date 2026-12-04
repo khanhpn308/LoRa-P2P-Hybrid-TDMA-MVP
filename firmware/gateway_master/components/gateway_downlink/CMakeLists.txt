@@ -7,6 +7,7 @@ idf_component_register(
         gateway_transport
         sx1276_driver
         lora_mac
+        airtime_policy
         esp_timer
         freertos
 )
