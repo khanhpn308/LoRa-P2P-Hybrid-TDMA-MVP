@@ -75,20 +75,22 @@ type approveMockCall struct {
 }
 
 type approveMockState struct {
-	mu                 sync.Mutex
-	calls              []approveMockCall
-	reqExists          bool
-	reqID              int64
-	reqMAC             string
-	reqGatewayID       string
-	reqStatus          string
-	existingAssignedID interface{} // nil or int64
-	occupiedSlots      map[int64]bool
-	nextFreeSlot       int64
-	reqUpdatedAt       time.Time
-	healthUpdatedAt    time.Time
-	healthStatusRows   map[string]string // "gw:node" -> status
-	healthStatusErr    error
+	mu                   sync.Mutex
+	calls                []approveMockCall
+	reqExists            bool
+	reqID                int64
+	reqMAC               string
+	reqGatewayID         string
+	reqStatus            string
+	existingAssignedID   interface{} // nil or int64
+	occupiedSlots        map[int64]bool
+	nextFreeSlot         int64
+	healthUpdatedAt      time.Time
+	healthInsertConflict bool
+	healthStatusRows     map[string]string // "gw:node" -> status
+	healthStatusErr      error
+	committed            bool
+	rolledBack           bool
 }
 
 var (
@@ -117,12 +119,25 @@ func (c *approveMockConn) Prepare(query string) (driver.Stmt, error) {
 	return &approveMockStmt{query: query, state: c.state}, nil
 }
 func (c *approveMockConn) Close() error              { return nil }
-func (c *approveMockConn) Begin() (driver.Tx, error) { return &approveMockTx{}, nil }
+func (c *approveMockConn) Begin() (driver.Tx, error) { return &approveMockTx{state: c.state}, nil }
 
-type approveMockTx struct{}
+type approveMockTx struct {
+	state *approveMockState
+}
 
-func (t *approveMockTx) Commit() error   { return nil }
-func (t *approveMockTx) Rollback() error { return nil }
+func (t *approveMockTx) Commit() error {
+	t.state.mu.Lock()
+	t.state.committed = true
+	t.state.mu.Unlock()
+	return nil
+}
+
+func (t *approveMockTx) Rollback() error {
+	t.state.mu.Lock()
+	t.state.rolledBack = true
+	t.state.mu.Unlock()
+	return nil
+}
 
 type approveMockRows struct {
 	cols []string
@@ -209,14 +224,10 @@ func (s *approveMockStmt) Query(args []driver.Value) (driver.Rows, error) {
 		}, nil
 	}
 
-	if strings.Contains(lq, "update device_join_requests") && strings.Contains(lq, "returning updated_at") {
-		return &approveMockRows{
-			cols: []string{"updated_at"},
-			data: [][]driver.Value{{s.state.reqUpdatedAt}},
-		}, nil
-	}
-
 	if strings.Contains(lq, "insert into node_health") && strings.Contains(lq, "returning updated_at") {
+		if s.state.healthInsertConflict && strings.Contains(lq, "do nothing") {
+			return &approveMockRows{cols: []string{"updated_at"}}, nil
+		}
 		return &approveMockRows{
 			cols: []string{"updated_at"},
 			data: [][]driver.Value{{s.state.healthUpdatedAt}},
@@ -267,7 +278,6 @@ func openApproveMockDB(t *testing.T, state *approveMockState) *sql.DB {
 }
 
 func TestPostgresJoinRequestStorage_ApproveRequest_PurgesOrphanEvents(t *testing.T) {
-	reqTS := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
 	healthTS := time.Date(2026, 12, 4, 12, 0, 0, 500000, time.UTC)
 	state := &approveMockState{
 		reqExists:          true,
@@ -277,7 +287,6 @@ func TestPostgresJoinRequestStorage_ApproveRequest_PurgesOrphanEvents(t *testing
 		reqStatus:          "PENDING",
 		existingAssignedID: nil,
 		nextFreeSlot:       1,
-		reqUpdatedAt:       reqTS,
 		healthUpdatedAt:    healthTS,
 	}
 	store := storage.NewPostgresJoinRequestStorage(openApproveMockDB(t, state))
@@ -297,11 +306,40 @@ func TestPostgresJoinRequestStorage_ApproveRequest_PurgesOrphanEvents(t *testing
 		t.Fatalf("expected returned UpdatedAt to match node_health RETURNING updated_at %v, got %v", healthTS, req.UpdatedAt)
 	}
 
-	var foundFindSlot, foundEventPurge, foundWaitingHealth bool
-	for _, c := range state.calls {
+	selReqIdx, lockIdx, findSlotIdx := -1, -1, -1
+	var foundUpdateReqExec, foundEventPurge, foundWaitingHealth bool
+	for i, c := range state.calls {
 		lq := strings.ToLower(c.query)
+		if strings.Contains(lq, "from device_join_requests") && strings.Contains(lq, "for update") {
+			selReqIdx = i
+		}
+		if strings.Contains(lq, "pg_advisory_xact_lock(hashtext($1))") {
+			if c.kind != "exec" {
+				t.Fatalf("expected pg_advisory_xact_lock to use exec, got %s", c.kind)
+			}
+			if len(c.args) != 1 || c.args[0] != "gw01" {
+				t.Fatalf("expected pg_advisory_xact_lock arg [gw01], got %#v", c.args)
+			}
+			lockIdx = i
+		}
 		if strings.Contains(lq, "generate_series") {
-			foundFindSlot = true
+			if !strings.Contains(lq, "select node_id from node_health where gateway_id = $1") ||
+				!strings.Contains(lq, "union") ||
+				!strings.Contains(lq, "select assigned_node_id from device_join_requests") ||
+				!strings.Contains(lq, "status = 'approved'") ||
+				!strings.Contains(lq, "assigned_node_id is not null") {
+				t.Fatalf("expected findSlot to exclude node_health and APPROVED device_join_requests NULL-safely, got query: %s", c.query)
+			}
+			findSlotIdx = i
+		}
+		if strings.Contains(lq, "update device_join_requests") {
+			if c.kind != "exec" {
+				t.Fatalf("expected updateReq to use Exec (not QueryRow), got %s", c.kind)
+			}
+			if strings.Contains(lq, "returning") {
+				t.Fatalf("expected updateReq to omit dead RETURNING clause, got query: %s", c.query)
+			}
+			foundUpdateReqExec = true
 		}
 		if strings.Contains(lq, "delete from events where gateway_id = $1 and node_id = $2") {
 			foundEventPurge = true
@@ -313,25 +351,34 @@ func TestPostgresJoinRequestStorage_ApproveRequest_PurgesOrphanEvents(t *testing
 			if strings.Contains(c.query, "'ONLINE'") {
 				t.Fatalf("ApproveRequest must not set initial health_status = 'ONLINE', got query: %s", c.query)
 			}
-			if !strings.Contains(lq, "returning updated_at") || !strings.Contains(lq, "clock_timestamp()") {
-				t.Fatalf("expected monotonic RETURNING updated_at in node_health upsert, got query: %s", c.query)
+			if !strings.Contains(lq, "on conflict (gateway_id, node_id) do nothing") ||
+				strings.Contains(lq, "do update") ||
+				!strings.Contains(lq, "returning updated_at") ||
+				!strings.Contains(lq, "clock_timestamp()") {
+				t.Fatalf("expected first-time insert into node_health to use ON CONFLICT DO NOTHING RETURNING updated_at, got query: %s", c.query)
 			}
 			foundWaitingHealth = true
 		}
 	}
-	if !foundFindSlot {
-		t.Fatalf("expected findSlot (generate_series) on first-time approve")
+	if selReqIdx < 0 || lockIdx < 0 || findSlotIdx < 0 {
+		t.Fatalf("expected selReq, pg_advisory_xact_lock, and findSlot calls; got indices selReq=%d lock=%d findSlot=%d", selReqIdx, lockIdx, findSlotIdx)
+	}
+	if !(selReqIdx < lockIdx && lockIdx < findSlotIdx) {
+		t.Fatalf("expected call order selReq (%d) < pg_advisory_xact_lock (%d) < findSlot (%d)", selReqIdx, lockIdx, findSlotIdx)
+	}
+	if !foundUpdateReqExec {
+		t.Fatalf("expected updateReq Exec query to be executed, calls: %+v", state.calls)
 	}
 	if !foundEventPurge {
 		t.Fatalf("expected orphan event purge query to be executed, calls: %+v", state.calls)
 	}
 	if !foundWaitingHealth {
-		t.Fatalf("expected node_health upsert query to be executed, calls: %+v", state.calls)
+		t.Fatalf("expected node_health insert query to be executed, calls: %+v", state.calls)
 	}
 }
 
 func TestPostgresJoinRequestStorage_ApproveRequest_ReapproveAndConflictSafety(t *testing.T) {
-	t.Run("re-approve with nil requestedNodeID reuses existing slot 7 without calling findSlot", func(t *testing.T) {
+	t.Run("re-approve with nil requestedNodeID reuses existing slot 7 with monotonic DO UPDATE upsert", func(t *testing.T) {
 		healthTS := time.Date(2026, 12, 4, 13, 0, 0, 123000, time.UTC)
 		state := &approveMockState{
 			reqExists:          true,
@@ -341,7 +388,6 @@ func TestPostgresJoinRequestStorage_ApproveRequest_ReapproveAndConflictSafety(t 
 			reqStatus:          "APPROVED",
 			existingAssignedID: int64(7),
 			nextFreeSlot:       1,
-			reqUpdatedAt:       healthTS.Add(-time.Second),
 			healthUpdatedAt:    healthTS,
 		}
 		store := storage.NewPostgresJoinRequestStorage(openApproveMockDB(t, state))
@@ -356,10 +402,29 @@ func TestPostgresJoinRequestStorage_ApproveRequest_ReapproveAndConflictSafety(t 
 		if !req.UpdatedAt.Equal(healthTS) {
 			t.Fatalf("expected UpdatedAt=%v, got %v", healthTS, req.UpdatedAt)
 		}
+		var foundUpsertHealth, foundUpdateReqExec bool
 		for _, c := range state.calls {
-			if strings.Contains(strings.ToLower(c.query), "generate_series") {
+			lq := strings.ToLower(c.query)
+			if strings.Contains(lq, "generate_series") {
 				t.Fatalf("re-approve with existing slot must NOT call findSlot (generate_series)")
 			}
+			if strings.Contains(lq, "update device_join_requests") {
+				if c.kind != "exec" || strings.Contains(lq, "returning") {
+					t.Fatalf("expected updateReq Exec without RETURNING, got kind=%s query=%s", c.kind, c.query)
+				}
+				foundUpdateReqExec = true
+			}
+			if strings.Contains(lq, "insert into node_health") {
+				if !strings.Contains(lq, "on conflict (gateway_id, node_id) do update") ||
+					!strings.Contains(lq, "greatest(clock_timestamp(), node_health.updated_at + interval '1 microsecond')") ||
+					!strings.Contains(lq, "returning updated_at") {
+					t.Fatalf("expected re-approve node_health to use monotonic DO UPDATE RETURNING updated_at, got query: %s", c.query)
+				}
+				foundUpsertHealth = true
+			}
+		}
+		if !foundUpsertHealth || !foundUpdateReqExec {
+			t.Fatalf("expected re-approve upsertHealth=%v and updateReqExec=%v", foundUpsertHealth, foundUpdateReqExec)
 		}
 	})
 
@@ -372,7 +437,6 @@ func TestPostgresJoinRequestStorage_ApproveRequest_ReapproveAndConflictSafety(t 
 			reqGatewayID:       "gw01",
 			reqStatus:          "APPROVED",
 			existingAssignedID: int64(7),
-			reqUpdatedAt:       healthTS,
 			healthUpdatedAt:    healthTS,
 		}
 		store := storage.NewPostgresJoinRequestStorage(openApproveMockDB(t, state))
@@ -411,7 +475,7 @@ func TestPostgresJoinRequestStorage_ApproveRequest_ReapproveAndConflictSafety(t 
 		}
 	})
 
-	t.Run("first-time approve with occupied requestedNodeID=5 returns ErrNodeIDConflict with zero writes", func(t *testing.T) {
+	t.Run("first-time approve with occupied requestedNodeID=5 locks gateway first and returns ErrNodeIDConflict with zero writes", func(t *testing.T) {
 		state := &approveMockState{
 			reqExists:          true,
 			reqID:              23,
@@ -428,15 +492,28 @@ func TestPostgresJoinRequestStorage_ApproveRequest_ReapproveAndConflictSafety(t 
 		if !errors.Is(err, storage.ErrNodeIDConflict) {
 			t.Fatalf("expected ErrNodeIDConflict, got req=%+v err=%v", req, err)
 		}
-		for _, c := range state.calls {
+		lockIdx, checkIdx := -1, -1
+		for i, c := range state.calls {
 			lq := strings.ToLower(c.query)
+			if strings.Contains(lq, "pg_advisory_xact_lock(hashtext($1))") {
+				if len(c.args) != 1 || c.args[0] != "gw01" {
+					t.Fatalf("expected advisory lock arg gw01, got %#v", c.args)
+				}
+				lockIdx = i
+			}
+			if strings.Contains(lq, "union all") && strings.Contains(lq, "from node_health") {
+				checkIdx = i
+			}
 			if strings.Contains(lq, "update ") || strings.Contains(lq, "insert ") || strings.Contains(lq, "delete ") {
 				t.Fatalf("expected no write queries on occupied slot conflict, got: %s", c.query)
 			}
 		}
+		if lockIdx < 0 || checkIdx < 0 || lockIdx >= checkIdx {
+			t.Fatalf("expected pg_advisory_xact_lock (%d) before checkSlotOccupied (%d)", lockIdx, checkIdx)
+		}
 	})
 
-	t.Run("first-time approve with free requestedNodeID=5 succeeds", func(t *testing.T) {
+	t.Run("first-time approve with free requestedNodeID=5 succeeds with DO NOTHING insert", func(t *testing.T) {
 		healthTS := time.Date(2026, 12, 4, 13, 2, 0, 0, time.UTC)
 		state := &approveMockState{
 			reqExists:          true,
@@ -446,7 +523,6 @@ func TestPostgresJoinRequestStorage_ApproveRequest_ReapproveAndConflictSafety(t 
 			reqStatus:          "PENDING",
 			existingAssignedID: nil,
 			occupiedSlots:      map[int64]bool{},
-			reqUpdatedAt:       healthTS,
 			healthUpdatedAt:    healthTS,
 		}
 		store := storage.NewPostgresJoinRequestStorage(openApproveMockDB(t, state))
@@ -458,6 +534,59 @@ func TestPostgresJoinRequestStorage_ApproveRequest_ReapproveAndConflictSafety(t 
 		}
 		if req.AssignedNodeID == nil || *req.AssignedNodeID != 5 {
 			t.Fatalf("expected assigned_node_id=5, got %v", req.AssignedNodeID)
+		}
+		lockIdx, checkIdx := -1, -1
+		var foundDoNothing bool
+		for i, c := range state.calls {
+			lq := strings.ToLower(c.query)
+			if strings.Contains(lq, "pg_advisory_xact_lock(hashtext($1))") {
+				lockIdx = i
+			}
+			if strings.Contains(lq, "union all") && strings.Contains(lq, "from node_health") {
+				checkIdx = i
+			}
+			if strings.Contains(lq, "insert into node_health") {
+				if !strings.Contains(lq, "on conflict (gateway_id, node_id) do nothing") || strings.Contains(lq, "do update") {
+					t.Fatalf("expected first-time node_health insert to use ON CONFLICT DO NOTHING, got: %s", c.query)
+				}
+				foundDoNothing = true
+			}
+		}
+		if lockIdx < 0 || checkIdx < 0 || lockIdx >= checkIdx {
+			t.Fatalf("expected pg_advisory_xact_lock (%d) before checkSlotOccupied (%d)", lockIdx, checkIdx)
+		}
+		if !foundDoNothing {
+			t.Fatalf("expected DO NOTHING node_health insert query")
+		}
+	})
+
+	t.Run("first-time approve fails closed with ErrNodeIDConflict when node_health DO NOTHING returns 0 rows", func(t *testing.T) {
+		state := &approveMockState{
+			reqExists:            true,
+			reqID:                26,
+			reqMAC:               "001122334455",
+			reqGatewayID:         "gw01",
+			reqStatus:            "PENDING",
+			existingAssignedID:   nil,
+			nextFreeSlot:         5,
+			healthInsertConflict: true,
+		}
+		store := storage.NewPostgresJoinRequestStorage(openApproveMockDB(t, state))
+
+		req, err := store.ApproveRequest(context.Background(), 26, nil)
+		if !errors.Is(err, storage.ErrNodeIDConflict) {
+			t.Fatalf("expected ErrNodeIDConflict when node_health DO NOTHING returns 0 rows, got req=%+v err=%v", req, err)
+		}
+		if state.committed {
+			t.Fatalf("expected transaction NOT to commit on node_health conflict")
+		}
+		if !state.rolledBack {
+			t.Fatalf("expected transaction to roll back on node_health conflict")
+		}
+		for _, c := range state.calls {
+			if strings.Contains(strings.ToLower(c.query), "delete from events") {
+				t.Fatalf("expected no orphan event deletion after node_health conflict, got: %s", c.query)
+			}
 		}
 	})
 

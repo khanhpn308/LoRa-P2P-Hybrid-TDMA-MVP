@@ -470,3 +470,146 @@ func TestTracker_CancelAllHandshakes(t *testing.T) {
 		t.Fatalf("expected gw-02 node 1 handshake entry removed")
 	}
 }
+
+func TestTracker_StartHandshake_RejectsStaleOutOfOrderAttempt(t *testing.T) {
+	t1 := time.Date(2026, 12, 4, 12, 0, 0, 1000, time.UTC)
+	t2 := time.Date(2026, 12, 4, 12, 0, 0, 2000, time.UTC)
+
+	t.Run("StartHandshake(T2) then stale StartHandshake(T1) ignores T1 and preserves T2", func(t *testing.T) {
+		sched := &fakeScheduler{}
+		tracker := NewTracker(WithAfterFunc(sched.afterFunc))
+
+		var t2TimeoutCalls, t1TimeoutCalls int
+		tracker.StartHandshake("gw-01", 4, 30*time.Second, t2, func(string, int, time.Time) { t2TimeoutCalls++ })
+		tracker.StartHandshake("gw-01", 4, 30*time.Second, t1, func(string, int, time.Time) { t1TimeoutCalls++ })
+
+		if sched.count() != 1 {
+			t.Fatalf("expected stale StartHandshake(T1) not to schedule a new timer; got count=%d", sched.count())
+		}
+		if sched.at(0).isStopped() {
+			t.Fatalf("expected T2 timer to remain active after stale StartHandshake(T1)")
+		}
+
+		res, gotTS := tracker.CompleteHandshake("gw-01", 4)
+		if res != HandshakeCompleted {
+			t.Fatalf("expected HandshakeCompleted, got %v", res)
+		}
+		if !gotTS.Equal(t2) {
+			t.Fatalf("expected CompleteHandshake to preserve T2=%v, got %v", t2, gotTS)
+		}
+		if t1TimeoutCalls != 0 || t2TimeoutCalls != 0 {
+			t.Fatalf("expected 0 timeout callbacks, got t1=%d t2=%d", t1TimeoutCalls, t2TimeoutCalls)
+		}
+	})
+
+	t.Run("StartHandshake(T2) -> CompleteHandshake -> stale StartHandshake(T1) preserves ONLINE", func(t *testing.T) {
+		sched := &fakeScheduler{}
+		tracker := NewTracker(WithAfterFunc(sched.afterFunc))
+
+		tracker.StartHandshake("gw-01", 5, 30*time.Second, t2, nil)
+		res, gotTS := tracker.CompleteHandshake("gw-01", 5)
+		if res != HandshakeCompleted || !gotTS.Equal(t2) {
+			t.Fatalf("expected (HandshakeCompleted, %v), got (%v, %v)", t2, res, gotTS)
+		}
+
+		// Late/stale StartHandshake(T1) must NOT regress ONLINE back to WAITING.
+		tracker.StartHandshake("gw-01", 5, 30*time.Second, t1, nil)
+
+		if sched.count() != 1 {
+			t.Fatalf("expected stale StartHandshake(T1) not to schedule a new timer; got count=%d", sched.count())
+		}
+		st, ok := tracker.GetNodeHandshakeStatus("gw-01", 5)
+		if !ok || st != domain.HealthStatusOnline {
+			t.Fatalf("expected status ONLINE after stale StartHandshake(T1), got (%q, %v)", st, ok)
+		}
+		if !tracker.IsNodeOnline("gw-01", 5) {
+			t.Fatalf("expected node 5 to remain online after stale StartHandshake(T1)")
+		}
+	})
+
+	t.Run("StartHandshake(T1) then newer StartHandshake(T2) supersedes T1 and cancels T1 timer", func(t *testing.T) {
+		sched := &fakeScheduler{}
+		tracker := NewTracker(WithAfterFunc(sched.afterFunc))
+
+		var t1TimeoutCalls int
+		tracker.StartHandshake("gw-01", 6, 30*time.Second, t1, func(string, int, time.Time) { t1TimeoutCalls++ })
+		tracker.StartHandshake("gw-01", 6, 30*time.Second, t2, nil)
+
+		if sched.count() != 2 {
+			t.Fatalf("expected 2 scheduled timers for T1 then T2, got %d", sched.count())
+		}
+		if !sched.at(0).isStopped() {
+			t.Fatalf("expected T1 timer to be stopped when superseded by T2")
+		}
+		if sched.at(1).isStopped() {
+			t.Fatalf("expected T2 timer to remain active")
+		}
+
+		// Raw stale T1 timer firing must be ignored.
+		sched.at(0).fireRaw()
+		if t1TimeoutCalls != 0 {
+			t.Fatalf("expected 0 T1 timeout callbacks after T2 superseded it, got %d", t1TimeoutCalls)
+		}
+
+		res, gotTS := tracker.CompleteHandshake("gw-01", 6)
+		if res != HandshakeCompleted || !gotTS.Equal(t2) {
+			t.Fatalf("expected (HandshakeCompleted, %v), got (%v, %v)", t2, res, gotTS)
+		}
+	})
+}
+
+func TestTracker_CancelAllHandshakes_DrainsInFlightTimeoutCallback(t *testing.T) {
+	sched := &fakeScheduler{}
+	tracker := NewTracker(WithAfterFunc(sched.afterFunc))
+	ts := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+
+	cbEntered := make(chan struct{})
+	releaseCB := make(chan struct{})
+	cbFinished := make(chan struct{})
+
+	tracker.StartHandshake("gw-01", 9, 30*time.Second, ts, func(gw string, nodeID int, attemptAt time.Time) {
+		close(cbEntered)
+		<-releaseCB
+		// Calling read methods on Tracker inside onTimeout while CancelAllHandshakes waits must not deadlock.
+		_, _ = tracker.GetNodeHandshakeStatus(gw, nodeID)
+		_ = tracker.IsNodeOnline(gw, nodeID)
+		close(cbFinished)
+	})
+
+	go sched.at(0).fire()
+
+	select {
+	case <-cbEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for onTimeout callback to start")
+	}
+
+	cancelDone := make(chan struct{})
+	go func() {
+		tracker.CancelAllHandshakes()
+		close(cancelDone)
+	}()
+
+	// CancelAllHandshakes MUST block until the in-flight onTimeout callback completes.
+	select {
+	case <-cancelDone:
+		t.Fatal("CancelAllHandshakes returned before in-flight onTimeout callback finished")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(releaseCB)
+
+	select {
+	case <-cbFinished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for onTimeout callback to finish")
+	}
+	select {
+	case <-cancelDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("CancelAllHandshakes did not return after onTimeout callback finished")
+	}
+
+	// Idempotent subsequent call must return immediately.
+	tracker.CancelAllHandshakes()
+}
