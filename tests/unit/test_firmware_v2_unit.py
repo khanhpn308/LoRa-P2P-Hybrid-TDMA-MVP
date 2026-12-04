@@ -43,6 +43,28 @@ class TestFirmwareV2Unit(unittest.TestCase):
         cls.airtime_policy_c = cls.repo_root / "firmware" / "components" / "airtime_policy" / "src" / "airtime_policy.c"
         cls.mock_nvs_c = cls.repo_root / "tests" / "unit" / "mock_nvs.c"
 
+        cls.sx1276_driver_inc = cls.repo_root / "firmware" / "components" / "sx1276_driver" / "include"
+        cls.gw_radio_bridge_dir = (
+            cls.repo_root / "firmware" / "gateway_master" / "components" / "gateway_radio_bridge"
+        )
+        cls.gw_radio_bridge_inc = cls.gw_radio_bridge_dir / "include"
+        cls.gw_radio_bridge_c = cls.gw_radio_bridge_dir / "src" / "gateway_radio_bridge.c"
+        cls.gw_radio_bridge_test_c = cls.gw_radio_bridge_dir / "test" / "test_gateway_radio_bridge.c"
+        cls.gw_radio_bridge_mock_inc = cls.gw_radio_bridge_dir / "test" / "mock"
+        cls.gw_radio_bridge_host_defs_h = (
+            cls.gw_radio_bridge_mock_inc / "gateway_radio_bridge_host_defs.h"
+        )
+        cls.gw_radio_bridge_esp_timer_h = cls.gw_radio_bridge_mock_inc / "esp_timer.h"
+        cls.gw_wal_inc = (
+            cls.repo_root / "firmware" / "gateway_master" / "components" / "gateway_wal" / "include"
+        )
+        cls.gw_session_mgr_inc = (
+            cls.repo_root / "firmware" / "gateway_master" / "components" / "gateway_session_mgr" / "include"
+        )
+        cls.gw_liveness_inc = (
+            cls.repo_root / "firmware" / "gateway_master" / "components" / "gateway_liveness" / "include"
+        )
+
         assert cls.lora_mac_c.is_file(), f"Source not found: {cls.lora_mac_c}"
         assert cls.lora_mac_join_crypto_c.is_file(), f"Source not found: {cls.lora_mac_join_crypto_c}"
         assert cls.node_event_fifo_c.is_file(), f"Source not found: {cls.node_event_fifo_c}"
@@ -53,6 +75,14 @@ class TestFirmwareV2Unit(unittest.TestCase):
         assert cls.node_v2_join_c.is_file(), f"Source not found: {cls.node_v2_join_c}"
         assert cls.gateway_v2_join_c.is_file(), f"Source not found: {cls.gateway_v2_join_c}"
         assert cls.mock_nvs_c.is_file(), f"Source not found: {cls.mock_nvs_c}"
+        assert cls.gw_radio_bridge_c.is_file(), f"Source not found: {cls.gw_radio_bridge_c}"
+        assert cls.gw_radio_bridge_test_c.is_file(), f"Test not found: {cls.gw_radio_bridge_test_c}"
+        assert cls.gw_radio_bridge_host_defs_h.is_file(), (
+            f"Mock header not found: {cls.gw_radio_bridge_host_defs_h}"
+        )
+        assert cls.gw_radio_bridge_esp_timer_h.is_file(), (
+            f"Mock header not found: {cls.gw_radio_bridge_esp_timer_h}"
+        )
 
     def test_compile_and_run_lora_mac_v2_unit_tests(self):
         """Compile test_lora_mac_v2.c with strict flags and execute all V2 framing/codec tests."""
@@ -181,6 +211,67 @@ class TestFirmwareV2Unit(unittest.TestCase):
             self.assertIn("Running test_cad_retry_exhaustion ... PASSED", res.stdout)
             self.assertIn("Running test_node_complete_handshake_end_to_end ... PASSED", res.stdout)
             self.assertIn("Running test_gateway_relay_engine_and_mqtt_schema ... PASSED", res.stdout)
+
+    def test_compile_and_run_gateway_radio_bridge_unit_tests(self):
+        """Compile real gateway_radio_bridge.c with host mocks under strict C11 flags and run process_radio_frame tests."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            shim_dir = Path(tmpdir) / "shims"
+            for rel_header in (
+                "sdkconfig.h",
+                "driver/gpio.h",
+                "driver/spi_master.h",
+                "freertos/FreeRTOS.h",
+                "freertos/task.h",
+            ):
+                header_path = shim_dir / rel_header
+                header_path.parent.mkdir(parents=True, exist_ok=True)
+                header_path.write_text('#include "gateway_radio_bridge_host_defs.h"\n', encoding="utf-8")
+
+            bin_path = Path(tmpdir) / "test_gateway_radio_bridge"
+            cmd_compile = [
+                "gcc",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-pedantic",
+                "-std=c11",
+                f"-I{self.gw_radio_bridge_inc}",
+                f"-I{shim_dir}",
+                f"-I{self.gw_radio_bridge_mock_inc}",
+                f"-I{self.mock_inc}",
+                f"-I{self.c_inc}",
+                f"-I{self.sx1276_driver_inc}",
+                f"-I{self.gateway_transport_inc}",
+                f"-I{self.gw_v2_join_inc}",
+                f"-I{self.session_key_store_inc}",
+                f"-I{self.gw_wal_inc}",
+                f"-I{self.gw_session_mgr_inc}",
+                f"-I{self.gw_liveness_inc}",
+                str(self.gw_radio_bridge_c),
+                str(self.gw_radio_bridge_test_c),
+                "-o",
+                str(bin_path),
+            ]
+            comp = subprocess.run(cmd_compile, capture_output=True, text=True)
+            self.assertEqual(
+                comp.returncode,
+                0,
+                f"Compilation failed:\nSTDOUT:\n{comp.stdout}\nSTDERR:\n{comp.stderr}",
+            )
+
+            res = subprocess.run([str(bin_path)], capture_output=True, text=True)
+            self.assertEqual(
+                res.returncode,
+                0,
+                f"Test execution failed with code {res.returncode}:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}",
+            )
+            self.assertIn("All Gateway Radio Bridge unit tests PASSED successfully!", res.stdout)
+            self.assertIn("Running test_up_join_key_conf_valid_publishes_handshake_done ... PASSED", res.stdout)
+            self.assertIn("Running test_up_join_key_conf_tx_failure_skips_handshake_done ... PASSED", res.stdout)
+            self.assertIn("Running test_up_join_key_conf_confirm_failure_skips_tx_and_heartbeat ... PASSED", res.stdout)
+            self.assertIn("Running test_up_join_key_conf_invalid_node_id_bounds_rejected ... PASSED", res.stdout)
+            self.assertIn("Running test_up_join_key_conf_heartbeat_queue_full_handled_gracefully ... PASSED", res.stdout)
+            self.assertIn("Running test_defensive_null_zero_and_wrong_length_checks ... PASSED", res.stdout)
 
 
 if __name__ == "__main__":

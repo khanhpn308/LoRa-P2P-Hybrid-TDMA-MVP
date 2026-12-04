@@ -967,9 +967,9 @@ func TestMonitoringHandler_DeleteNode_PurgesEventsAndFormats(t *testing.T) {
 			globalDeleteTracker.assignedGwID = tc.configuredGwID
 
 			tracker := presence.NewTracker()
-			tracker.SetNodeStatus(tc.expectedTargetNodeID, true)
-			if !tracker.IsNodeOnline(tc.expectedTargetNodeID) {
-				t.Fatalf("expected node %d to be online before delete", tc.expectedTargetNodeID)
+			tracker.SetNodeStatus(tc.expectedGatewayScope, tc.expectedTargetNodeID, true)
+			if !tracker.IsNodeOnline(tc.expectedGatewayScope, tc.expectedTargetNodeID) {
+				t.Fatalf("expected node %d on %s to be online before delete", tc.expectedTargetNodeID, tc.expectedGatewayScope)
 			}
 
 			store := newMockMonitoringStorage()
@@ -992,9 +992,9 @@ func TestMonitoringHandler_DeleteNode_PurgesEventsAndFormats(t *testing.T) {
 				t.Fatalf("expected status 200 OK, got %d: %s", rec.Code, rec.Body.String())
 			}
 
-			// Verify presenceTracker was cleared for targetNodeID
-			if tracker.IsNodeOnline(tc.expectedTargetNodeID) {
-				t.Fatalf("expected presenceTracker to mark node %d offline after delete", tc.expectedTargetNodeID)
+			// Verify presenceTracker was cleared for (expectedGatewayScope, targetNodeID)
+			if tracker.IsNodeOnline(tc.expectedGatewayScope, tc.expectedTargetNodeID) {
+				t.Fatalf("expected presenceTracker to mark node %d on %s offline after delete", tc.expectedTargetNodeID, tc.expectedGatewayScope)
 			}
 
 			// Verify revocation downlink was published
@@ -1405,10 +1405,11 @@ func TestMonitoringHandler_NodeHandshakeStatusesAndFilterAndDeleteCancel(t *test
 	}))
 
 	var timeoutCalls int
-	tracker.StartHandshake("gw01", 1, 30*time.Second, func(string, int) { timeoutCalls++ })
-	tracker.StartHandshake("gw01", 2, 30*time.Second, func(string, int) { timeoutCalls++ })
+	ts := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	tracker.StartHandshake("gw01", 1, 30*time.Second, ts, func(string, int, time.Time) { timeoutCalls++ })
+	tracker.StartHandshake("gw01", 2, 30*time.Second, ts, func(string, int, time.Time) { timeoutCalls++ })
 	timers[1].fn() // node 2 times out -> HANDSHAKE_FAIL
-	tracker.StartHandshake("gw01", 3, 30*time.Second, func(string, int) { timeoutCalls++ })
+	tracker.StartHandshake("gw01", 3, 30*time.Second, ts, func(string, int, time.Time) { timeoutCalls++ })
 	tracker.CompleteHandshake("gw01", 3) // node 3 -> ONLINE
 
 	handler := api.NewMonitoringHandler(store, 5*time.Minute, tracker, staticAuth)
@@ -1495,7 +1496,7 @@ func TestMonitoringHandler_NodeHandshakeStatusesAndFilterAndDeleteCancel(t *test
 	}
 
 	// 5. DELETE /api/v1/gateways/gw01 cancels remaining handshake timers on gw01
-	tracker.StartHandshake("gw01", 9, 30*time.Second, func(string, int) { timeoutCalls++ })
+	tracker.StartHandshake("gw01", 9, 30*time.Second, ts, func(string, int, time.Time) { timeoutCalls++ })
 	reqDelGw := httptest.NewRequest(http.MethodDelete, "/api/v1/gateways/gw01", nil)
 	reqDelGw.Header.Set("Authorization", "Bearer token-admin")
 	recDelGw := httptest.NewRecorder()
@@ -1509,5 +1510,92 @@ func TestMonitoringHandler_NodeHandshakeStatusesAndFilterAndDeleteCancel(t *test
 	timers[3].fireRaw()
 	if timeoutCalls != prevTimeoutCalls {
 		t.Fatalf("expected deleted gateway timer callback to be no-op")
+	}
+}
+
+func TestMonitoringHandler_MultiGatewayNodeIDIsolation(t *testing.T) {
+	authMap := map[string]api.Role{
+		"token-admin":  api.RoleAdmin,
+		"token-viewer": api.RoleViewer,
+	}
+	staticAuth := api.NewStaticAuthenticator(authMap)
+
+	store := newMockMonitoringStorage()
+	store.gateways["gw-01"] = &domain.GatewayStatusRecord{GatewayID: "gw-01", Mode: domain.GatewayModeActive}
+	store.gateways["gw-02"] = &domain.GatewayStatusRecord{GatewayID: "gw-02", Mode: domain.GatewayModeActive}
+	store.nodes = []domain.NodeSummary{
+		{NodeID: 1, GatewayID: "gw-01", Status: "OFFLINE"},
+		{NodeID: 1, GatewayID: "gw-02", Status: "OFFLINE"},
+	}
+
+	var mu sync.Mutex
+	var timers []*fakeMonitorTimer
+	tracker := presence.NewTracker(presence.WithAfterFunc(func(d time.Duration, f func()) presence.HandshakeTimer {
+		tm := &fakeMonitorTimer{fn: f}
+		mu.Lock()
+		timers = append(timers, tm)
+		mu.Unlock()
+		return tm
+	}))
+	ts := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+
+	// (gw-01, 1) is ONLINE via bitmap, while (gw-02, 1) is WAITING
+	tracker.SetNodeStatus("gw-01", 1, true)
+	tracker.StartHandshake("gw-02", 1, 30*time.Second, ts, nil)
+
+	handler := api.NewMonitoringHandler(store, 5*time.Minute, tracker, staticAuth)
+	mux := http.NewServeMux()
+	handler.RegisterRoutes(mux)
+
+	// 1. GET /api/v1/nodes must show (gw-01, 1) = ONLINE and (gw-02, 1) = WAITING independently
+	reqList := httptest.NewRequest(http.MethodGet, "/api/v1/nodes", nil)
+	reqList.Header.Set("Authorization", "Bearer token-viewer")
+	recList := httptest.NewRecorder()
+	mux.ServeHTTP(recList, reqList)
+	if recList.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d: %s", recList.Code, recList.Body.String())
+	}
+	var page domain.NodePage
+	if err := json.Unmarshal(recList.Body.Bytes(), &page); err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	statuses := make(map[string]string)
+	for _, it := range page.Items {
+		statuses[it.GatewayID] = it.Status
+	}
+	if statuses["gw-01"] != "ONLINE" || statuses["gw-02"] != "WAITING" {
+		t.Fatalf("expected gw-01=ONLINE and gw-02=WAITING, got %+v", statuses)
+	}
+
+	// 2. DELETE /api/v1/nodes/1?gateway_id=gw-02 clears only gw-02, leaving (gw-01, 1) ONLINE
+	reqDelNode := httptest.NewRequest(http.MethodDelete, "/api/v1/nodes/1?gateway_id=gw-02", nil)
+	reqDelNode.Header.Set("Authorization", "Bearer token-admin")
+	recDelNode := httptest.NewRecorder()
+	mux.ServeHTTP(recDelNode, reqDelNode)
+	if recDelNode.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK on node delete, got %d: %s", recDelNode.Code, recDelNode.Body.String())
+	}
+	if !tracker.IsNodeOnline("gw-01", 1) {
+		t.Fatalf("DELETE /api/v1/nodes/1?gateway_id=gw-02 clobbered (gw-01, 1) online state")
+	}
+	if !timers[0].isStopped() {
+		t.Fatalf("expected (gw-02, 1) handshake timer to be stopped")
+	}
+
+	// 3. Bring (gw-02, 1) and (gw-02, 2) online, then DELETE /api/v1/gateways/gw-02
+	tracker.SetNodeStatus("gw-02", 1, true)
+	tracker.SetNodeStatus("gw-02", 2, true)
+	reqDelGw := httptest.NewRequest(http.MethodDelete, "/api/v1/gateways/gw-02", nil)
+	reqDelGw.Header.Set("Authorization", "Bearer token-admin")
+	recDelGw := httptest.NewRecorder()
+	mux.ServeHTTP(recDelGw, reqDelGw)
+	if recDelGw.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK on gw-02 delete, got %d: %s", recDelGw.Code, recDelGw.Body.String())
+	}
+	if tracker.IsNodeOnline("gw-02", 1) || tracker.IsNodeOnline("gw-02", 2) {
+		t.Fatalf("expected all gw-02 nodes cleared after DELETE /api/v1/gateways/gw-02")
+	}
+	if !tracker.IsNodeOnline("gw-01", 1) {
+		t.Fatalf("DELETE /api/v1/gateways/gw-02 clobbered (gw-01, 1)")
 	}
 }

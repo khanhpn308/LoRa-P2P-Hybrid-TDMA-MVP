@@ -160,6 +160,14 @@ func (h *JoinRequestHandler) handleApprove(w http.ResponseWriter, r *http.Reques
 			writeError(w, http.StatusConflict, "CAPACITY_EXCEEDED", "no available node ID remaining (1-254)")
 			return
 		}
+		if errors.Is(err, storage.ErrNodeIDConflict) {
+			writeError(w, http.StatusConflict, "NODE_ID_CONFLICT", "requested node_id conflicts with an existing assignment")
+			return
+		}
+		if errors.Is(err, domain.ErrInvalidHealthNodeID) {
+			writeError(w, http.StatusBadRequest, "INVALID_NODE_ID", "node_id must be between 1 and 254")
+			return
+		}
 		log.Printf("[JoinRequestHandler] ApproveRequest error: %v", err)
 		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to approve request")
 		return
@@ -167,7 +175,7 @@ func (h *JoinRequestHandler) handleApprove(w http.ResponseWriter, r *http.Reques
 
 	// Start 30s handshake window before publishing join-grant downlink
 	if h.presenceTracker != nil && req.AssignedNodeID != nil && *req.AssignedNodeID >= 1 && *req.AssignedNodeID <= 254 {
-		h.presenceTracker.StartHandshake(req.GatewayID, *req.AssignedNodeID, presence.DefaultHandshakeTimeout, func(timedOutGw string, timedOutNode int) {
+		h.presenceTracker.StartHandshake(req.GatewayID, *req.AssignedNodeID, presence.DefaultHandshakeTimeout, req.UpdatedAt, func(timedOutGw string, timedOutNode int, attemptUpdatedAt time.Time) {
 			if updater, ok := h.store.(storage.NodeHandshakeStatusUpdater); ok {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
@@ -177,6 +185,7 @@ func (h *JoinRequestHandler) handleApprove(w http.ResponseWriter, r *http.Reques
 					timedOutNode,
 					domain.HealthStatusWaiting,
 					domain.HealthStatusHandshakeFail,
+					attemptUpdatedAt,
 				)
 				if err != nil {
 					log.Printf("[JoinRequestHandler] Failed to persist HANDSHAKE_FAIL for gw=%s node_id=%d: %v", timedOutGw, timedOutNode, err)

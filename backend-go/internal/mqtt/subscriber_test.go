@@ -45,10 +45,15 @@ type mockJoinReqStorage struct {
 	customReq *domain.DeviceJoinRequest
 	isNew     bool
 
-	mu          sync.Mutex
-	transitions []string
-	casUpdated  bool
-	casErr      error
+	mu                sync.Mutex
+	transitions       []string
+	transitionFences  []time.Time
+	casUpdated        bool
+	casErr            error
+	nodeHealth        map[string]domain.HealthStatus
+	nodeHealthTS      map[string]time.Time
+	healthReadErr     error
+	onTransitionEnter func(gatewayID string, nodeID int, expectedUpdatedAt time.Time)
 }
 
 func (m *mockJoinReqStorage) IsDeviceRegistered(ctx context.Context, mac string) (bool, error) {
@@ -96,14 +101,50 @@ func (m *mockJoinReqStorage) RejectRequest(ctx context.Context, id int64) error 
 	return nil
 }
 
-func (m *mockJoinReqStorage) TransitionNodeHealthStatus(ctx context.Context, gatewayID string, nodeID int, fromStatus, toStatus domain.HealthStatus) (bool, error) {
+func (m *mockJoinReqStorage) TransitionNodeHealthStatus(ctx context.Context, gatewayID string, nodeID int, fromStatus, toStatus domain.HealthStatus, expectedUpdatedAt time.Time) (bool, error) {
+	m.mu.Lock()
+	hook := m.onTransitionEnter
+	m.mu.Unlock()
+	if hook != nil {
+		hook(gatewayID, nodeID, expectedUpdatedAt)
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.transitions = append(m.transitions, fmt.Sprintf("%s:%d:%s->%s", gatewayID, nodeID, fromStatus, toStatus))
+	m.transitionFences = append(m.transitionFences, expectedUpdatedAt)
 	if m.casErr != nil {
 		return false, m.casErr
 	}
+	if m.nodeHealth != nil && m.nodeHealthTS != nil {
+		key := fmt.Sprintf("%s:%d", gatewayID, nodeID)
+		curSt, okSt := m.nodeHealth[key]
+		curTS, okTS := m.nodeHealthTS[key]
+		if !okSt || !okTS || curSt != fromStatus || expectedUpdatedAt.IsZero() || !curTS.Equal(expectedUpdatedAt.UTC()) {
+			return false, nil
+		}
+		m.nodeHealth[key] = toStatus
+		m.nodeHealthTS[key] = curTS.Add(time.Microsecond)
+		return true, nil
+	}
 	return m.casUpdated, nil
+}
+
+func (m *mockJoinReqStorage) GetNodeHealthStatus(ctx context.Context, gatewayID string, nodeID int) (domain.HealthStatus, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.healthReadErr != nil {
+		return "", false, m.healthReadErr
+	}
+	if m.nodeHealth == nil {
+		return "", false, nil
+	}
+	key := fmt.Sprintf("%s:%d", gatewayID, nodeID)
+	st, ok := m.nodeHealth[key]
+	if !ok {
+		return "", false, nil
+	}
+	return st, true, nil
 }
 
 func TestHandleJoinMessage_UnregisteredDevice_Dropped(t *testing.T) {
@@ -870,8 +911,10 @@ func TestHandleRFMetricsMessage_BatchedSamples(t *testing.T) {
 }
 
 type mockEventStore struct {
-	mu       sync.Mutex
-	recorded *domain.Event
+	mu            sync.Mutex
+	recorded      *domain.Event
+	nodeHealth    *domain.NodeHealth
+	nodeHealthErr error
 }
 
 func (m *mockEventStore) RecordEvent(ctx context.Context, event *domain.Event) (*storage.EventRecordResult, error) {
@@ -894,7 +937,15 @@ func (m *mockEventStore) RecordHealthUpdate(ctx context.Context, h *domain.NodeH
 }
 
 func (m *mockEventStore) GetNodeHealth(ctx context.Context, gatewayID string, nodeID uint8) (*domain.NodeHealth, error) {
-	return nil, nil
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.nodeHealthErr != nil {
+		return nil, m.nodeHealthErr
+	}
+	if m.nodeHealth != nil {
+		return m.nodeHealth, nil
+	}
+	return nil, storage.ErrHealthNotFound
 }
 
 func TestHandleAlertMessage_WithValidRF(t *testing.T) {
@@ -1300,6 +1351,8 @@ func (m *mockSubTimer) fire() {
 }
 
 func TestHandleHeartbeatMessage_HandshakeDone_0x03(t *testing.T) {
+	baseTS := time.Date(2026, 12, 4, 12, 0, 0, 1000, time.UTC)
+
 	t.Run("valid 0x03 within 30s transitions WAITING -> ONLINE, cancels timer, persists DB, idempotent on QoS1 dup", func(t *testing.T) {
 		var mu sync.Mutex
 		var timers []*mockSubTimer
@@ -1315,7 +1368,7 @@ func TestHandleHeartbeatMessage_HandshakeDone_0x03(t *testing.T) {
 		sub := NewGatewayStatusSubscriber("tcp://localhost:1883", nil, nil, nil, mockStore, tracker)
 
 		var timeoutCalls int
-		tracker.StartHandshake("gw-01", 5, 30*time.Second, func(string, int) { timeoutCalls++ })
+		tracker.StartHandshake("gw-01", 5, 30*time.Second, baseTS, func(string, int, time.Time) { timeoutCalls++ })
 
 		sub.handleHeartbeatMessage(nil, &mockMessage{
 			topic:   "iot/v1/gw/gw-01/uplink/heartbeat",
@@ -1323,14 +1376,17 @@ func TestHandleHeartbeatMessage_HandshakeDone_0x03(t *testing.T) {
 		})
 
 		st, ok := tracker.GetNodeHandshakeStatus("gw-01", 5)
-		if !ok || st != domain.HealthStatusOnline || !tracker.IsNodeOnline(5) {
-			t.Fatalf("expected node 5 ONLINE, got status=%q ok=%v online=%v", st, ok, tracker.IsNodeOnline(5))
+		if !ok || st != domain.HealthStatusOnline || !tracker.IsNodeOnline("gw-01", 5) {
+			t.Fatalf("expected node 5 ONLINE, got status=%q ok=%v online=%v", st, ok, tracker.IsNodeOnline("gw-01", 5))
 		}
 		if !timers[0].isStopped() {
 			t.Fatalf("expected 30s handshake timer to be stopped")
 		}
 		if len(mockStore.transitions) != 1 || mockStore.transitions[0] != "gw-01:5:WAITING->ONLINE" {
 			t.Fatalf("expected single CAS WAITING->ONLINE transition, got %+v", mockStore.transitions)
+		}
+		if len(mockStore.transitionFences) != 1 || !mockStore.transitionFences[0].Equal(baseTS) {
+			t.Fatalf("expected fence timestamp %v, got %+v", baseTS, mockStore.transitionFences)
 		}
 
 		// Firing timer callback after completion must not regress
@@ -1359,7 +1415,7 @@ func TestHandleHeartbeatMessage_HandshakeDone_0x03(t *testing.T) {
 		mockStore := &mockJoinReqStorage{casUpdated: true}
 		sub := NewGatewayStatusSubscriber("tcp://localhost:1883", nil, nil, nil, mockStore, tracker)
 
-		tracker.StartHandshake("gw-01", 7, 30*time.Second, nil)
+		tracker.StartHandshake("gw-01", 7, 30*time.Second, baseTS, nil)
 		timers[0].fire() // expires -> HANDSHAKE_FAIL
 
 		sub.handleHeartbeatMessage(nil, &mockMessage{
@@ -1368,8 +1424,8 @@ func TestHandleHeartbeatMessage_HandshakeDone_0x03(t *testing.T) {
 		})
 
 		st, _ := tracker.GetNodeHandshakeStatus("gw-01", 7)
-		if st != domain.HealthStatusHandshakeFail || tracker.IsNodeOnline(7) {
-			t.Fatalf("late 0x03 must not flip HANDSHAKE_FAIL to ONLINE, got status=%q online=%v", st, tracker.IsNodeOnline(7))
+		if st != domain.HealthStatusHandshakeFail || tracker.IsNodeOnline("gw-01", 7) {
+			t.Fatalf("late 0x03 must not flip HANDSHAKE_FAIL to ONLINE, got status=%q online=%v", st, tracker.IsNodeOnline("gw-01", 7))
 		}
 		if len(mockStore.transitions) != 0 {
 			t.Fatalf("expected no DB transition on late 0x03, got %+v", mockStore.transitions)
@@ -1383,7 +1439,7 @@ func TestHandleHeartbeatMessage_HandshakeDone_0x03(t *testing.T) {
 		mockStore := &mockJoinReqStorage{casUpdated: true}
 		sub := NewGatewayStatusSubscriber("tcp://localhost:1883", nil, nil, nil, mockStore, tracker)
 
-		tracker.StartHandshake("gw-01", 9, 30*time.Second, nil)
+		tracker.StartHandshake("gw-01", 9, 30*time.Second, baseTS, nil)
 
 		cases := []struct {
 			name    string
@@ -1402,8 +1458,8 @@ func TestHandleHeartbeatMessage_HandshakeDone_0x03(t *testing.T) {
 		}
 
 		st, _ := tracker.GetNodeHandshakeStatus("gw-01", 9)
-		if st != domain.HealthStatusWaiting || tracker.IsNodeOnline(9) {
-			t.Fatalf("expected gw-01 node 9 to remain WAITING, got status=%q online=%v", st, tracker.IsNodeOnline(9))
+		if st != domain.HealthStatusWaiting || tracker.IsNodeOnline("gw-01", 9) {
+			t.Fatalf("expected gw-01 node 9 to remain WAITING, got status=%q online=%v", st, tracker.IsNodeOnline("gw-01", 9))
 		}
 		if len(mockStore.transitions) != 0 {
 			t.Fatalf("expected 0 DB transitions on invalid/wrong-gw packets, got %+v", mockStore.transitions)
@@ -1419,8 +1475,8 @@ func TestHandleHeartbeatMessage_HandshakeDone_0x03(t *testing.T) {
 		}))
 		sub := NewGatewayStatusSubscriber("tcp://localhost:1883", nil, nil, nil, nil, tracker)
 
-		tracker.StartHandshake("gw-01", 1, 30*time.Second, nil) // WAITING
-		tracker.StartHandshake("gw-01", 2, 30*time.Second, nil)
+		tracker.StartHandshake("gw-01", 1, 30*time.Second, baseTS, nil) // WAITING
+		tracker.StartHandshake("gw-01", 2, 30*time.Second, baseTS, nil)
 		timers[1].fire() // HANDSHAKE_FAIL
 
 		// Type 0x02 bitmap for 8 nodes, all bits 0 (offline)
@@ -1434,6 +1490,267 @@ func TestHandleHeartbeatMessage_HandshakeDone_0x03(t *testing.T) {
 		}
 		if st, _ := tracker.GetNodeHandshakeStatus("gw-01", 2); st != domain.HealthStatusHandshakeFail {
 			t.Fatalf("expected node 2 to remain HANDSHAKE_FAIL after 0x02 bitmap, got %q", st)
+		}
+	})
+
+	t.Run("ABA fencing: delayed gen-1 0x03 completion does not clobber gen-2 WAITING row", func(t *testing.T) {
+		t1 := time.Date(2026, 12, 4, 14, 0, 0, 1000, time.UTC)
+		t2 := time.Date(2026, 12, 4, 14, 0, 0, 2000, time.UTC)
+
+		tracker := presence.NewTracker(presence.WithAfterFunc(func(d time.Duration, f func()) presence.HandshakeTimer {
+			return &mockSubTimer{fn: f}
+		}))
+		enteredDB := make(chan time.Time, 1)
+		releaseDB := make(chan struct{})
+
+		mockStore := &mockJoinReqStorage{
+			nodeHealth: map[string]domain.HealthStatus{
+				"gw-01:5": domain.HealthStatusWaiting,
+			},
+			nodeHealthTS: map[string]time.Time{
+				"gw-01:5": t1,
+			},
+			onTransitionEnter: func(gatewayID string, nodeID int, expectedUpdatedAt time.Time) {
+				enteredDB <- expectedUpdatedAt
+				<-releaseDB
+			},
+		}
+		sub := NewGatewayStatusSubscriber("tcp://localhost:1883", nil, nil, nil, mockStore, tracker)
+
+		// Gen-1 starts WAITING with T1
+		tracker.StartHandshake("gw-01", 5, 30*time.Second, t1, nil)
+
+		doneComplete := make(chan struct{})
+		go func() {
+			sub.handleHeartbeatMessage(nil, &mockMessage{
+				topic:   "iot/v1/gw/gw-01/uplink/heartbeat",
+				payload: []byte{0x03, 5},
+			})
+			close(doneComplete)
+		}()
+
+		gotFence := <-enteredDB
+		if !gotFence.Equal(t1) {
+			t.Fatalf("expected gen-1 completion fence T1=%v, got %v", t1, gotFence)
+		}
+
+		// Gen-2 re-approves -> DB updated to (WAITING, T2), tracker reset to WAITING(T2)
+		mockStore.mu.Lock()
+		mockStore.nodeHealth["gw-01:5"] = domain.HealthStatusWaiting
+		mockStore.nodeHealthTS["gw-01:5"] = t2
+		mockStore.mu.Unlock()
+		tracker.StartHandshake("gw-01", 5, 30*time.Second, t2, nil)
+
+		// Unblock gen-1 delayed DB write -> carries T1, matches 0 rows against T2
+		close(releaseDB)
+		<-doneComplete
+
+		mockStore.mu.Lock()
+		finalStatus := mockStore.nodeHealth["gw-01:5"]
+		finalTS := mockStore.nodeHealthTS["gw-01:5"]
+		mockStore.mu.Unlock()
+
+		if finalStatus != domain.HealthStatusWaiting {
+			t.Fatalf("ABA race clobbered gen-2 DB status to %q", finalStatus)
+		}
+		if !finalTS.Equal(t2) {
+			t.Fatalf("ABA race mutated gen-2 DB timestamp: want %v, got %v", t2, finalTS)
+		}
+	})
+
+	t.Run("multi-gateway node_id=1 isolation across 0x03, 0x02 bitmap, and alert", func(t *testing.T) {
+		tracker := presence.NewTracker(presence.WithAfterFunc(func(d time.Duration, f func()) presence.HandshakeTimer {
+			return &mockSubTimer{fn: f}
+		}))
+		sub := NewGatewayStatusSubscriber("tcp://localhost:1883", nil, nil, &mockEventStore{}, nil, tracker)
+
+		// Alert from (gw-01, 1) marks only (gw-01, 1) online
+		alertPayload := `{"node_id":1,"event_seq":"1","gateway_epoch":"550e8400-e29b-41d4-a716-446655440000","data":{"event_code":1,"event_value":10}}`
+		sub.handleAlertMessage(nil, &mockMessage{
+			topic:   "iot/v1/gw/gw-01/uplink/alert",
+			payload: []byte(alertPayload),
+		})
+		if !tracker.IsNodeOnline("gw-01", 1) {
+			t.Fatalf("expected (gw-01, 1) online after alert")
+		}
+		if tracker.IsNodeOnline("gw-02", 1) {
+			t.Fatalf("alert on gw-01 leaked online status to (gw-02, 1)")
+		}
+
+		// Zero bitmap on gw-02 must NOT affect (gw-01, 1)
+		sub.handleHeartbeatMessage(nil, &mockMessage{
+			topic:   "iot/v1/gw/gw-02/uplink/heartbeat",
+			payload: []byte{0x02, 8, 0x00},
+		})
+		if !tracker.IsNodeOnline("gw-01", 1) {
+			t.Fatalf("gw-02 zero bitmap clobbered (gw-01, 1)")
+		}
+	})
+}
+
+type joinStoreWithoutHealthReader struct {
+	isRegistered bool
+	customReq    *domain.DeviceJoinRequest
+}
+
+func (m *joinStoreWithoutHealthReader) CreateOrUpdatePendingRequest(ctx context.Context, req *domain.DeviceJoinRequest) (*domain.DeviceJoinRequest, error) {
+	return m.customReq, nil
+}
+func (m *joinStoreWithoutHealthReader) CreateOrUpdateJoinRequest(ctx context.Context, req *domain.DeviceJoinRequest) (*domain.DeviceJoinRequest, bool, error) {
+	return m.customReq, false, nil
+}
+func (m *joinStoreWithoutHealthReader) ListPendingRequests(ctx context.Context) ([]*domain.DeviceJoinRequest, error) {
+	return nil, nil
+}
+func (m *joinStoreWithoutHealthReader) ApproveRequest(ctx context.Context, id int64, requestedNodeID *int) (*domain.DeviceJoinRequest, error) {
+	return nil, nil
+}
+func (m *joinStoreWithoutHealthReader) RejectRequest(ctx context.Context, id int64) error { return nil }
+func (m *joinStoreWithoutHealthReader) IsDeviceRegistered(ctx context.Context, mac string) (bool, error) {
+	return m.isRegistered, nil
+}
+
+func TestHandleJoinMessage_FailClosedOnHandshakeFail(t *testing.T) {
+	now := time.Now().UTC()
+	nodeID := 4
+	approvedReq := &domain.DeviceJoinRequest{
+		ID:             10,
+		DeviceMAC:      "aabbccddeeff",
+		GatewayID:      "gw-test-01",
+		Status:         "APPROVED",
+		AssignedNodeID: &nodeID,
+		CreatedAt:      now.Add(-time.Hour),
+		UpdatedAt:      now,
+	}
+	joinPayloadBytes, _ := json.Marshal(JoinRelayPayload{
+		GatewayID: "gw-test-01",
+		DeviceMAC: "aabbccddeeff",
+		RSSI:      -70,
+		SNR:       9.0,
+	})
+	joinMsg := &mockMessage{
+		topic:   "iot/v1/gw/gw-test-01/uplink/join-hello",
+		payload: joinPayloadBytes,
+	}
+
+	t.Run("APPROVED node with in-memory HANDSHAKE_FAIL refuses auto re-dispatch", func(t *testing.T) {
+		var buf bytes.Buffer
+		log.SetOutput(&buf)
+		defer log.SetOutput(os.Stderr)
+
+		var timers []*mockSubTimer
+		tracker := presence.NewTracker(presence.WithAfterFunc(func(d time.Duration, f func()) presence.HandshakeTimer {
+			tm := &mockSubTimer{fn: f}
+			timers = append(timers, tm)
+			return tm
+		}))
+		tracker.StartHandshake("gw-test-01", nodeID, 30*time.Second, now, nil)
+		timers[0].fire() // -> HANDSHAKE_FAIL
+
+		mockClient := &mockMqttClient{connected: true}
+		mockStore := &mockJoinReqStorage{
+			isRegistered: true,
+			customReq:    approvedReq,
+		}
+		sub := NewGatewayStatusSubscriber("tcp://localhost:1883", nil, nil, nil, mockStore, tracker)
+		sub.client = mockClient
+
+		sub.handleJoinMessage(nil, joinMsg)
+
+		if len(mockClient.published) != 0 {
+			t.Fatalf("expected NO PublishJoinGrant on in-memory HANDSHAKE_FAIL, got %+v", mockClient.published)
+		}
+		if !strings.Contains(buf.String(), "explicit admin re-approve required") {
+			t.Fatalf("expected log indicating explicit admin re-approve required, got: %s", buf.String())
+		}
+	})
+
+	t.Run("APPROVED node absent from memory with persisted DB HANDSHAKE_FAIL (via NodeHealthStatusReader) refuses auto re-dispatch", func(t *testing.T) {
+		tracker := presence.NewTracker() // fresh tracker after backend restart
+		mockClient := &mockMqttClient{connected: true}
+		mockStore := &mockJoinReqStorage{
+			isRegistered: true,
+			customReq:    approvedReq,
+			nodeHealth: map[string]domain.HealthStatus{
+				"gw-test-01:4": domain.HealthStatusHandshakeFail,
+			},
+		}
+		sub := NewGatewayStatusSubscriber("tcp://localhost:1883", nil, nil, nil, mockStore, tracker)
+		sub.client = mockClient
+
+		sub.handleJoinMessage(nil, joinMsg)
+
+		if len(mockClient.published) != 0 {
+			t.Fatalf("expected NO PublishJoinGrant when persisted DB status is HANDSHAKE_FAIL, got %+v", mockClient.published)
+		}
+	})
+
+	t.Run("APPROVED node absent from memory fails closed on DB read error", func(t *testing.T) {
+		tracker := presence.NewTracker()
+		mockClient := &mockMqttClient{connected: true}
+		mockStore := &mockJoinReqStorage{
+			isRegistered:  true,
+			customReq:     approvedReq,
+			healthReadErr: errors.New("db timeout"),
+		}
+		sub := NewGatewayStatusSubscriber("tcp://localhost:1883", nil, nil, nil, mockStore, tracker)
+		sub.client = mockClient
+
+		sub.handleJoinMessage(nil, joinMsg)
+
+		if len(mockClient.published) != 0 {
+			t.Fatalf("expected NO PublishJoinGrant on DB read error, got %+v", mockClient.published)
+		}
+	})
+
+	t.Run("APPROVED node absent from memory falls back to eventStore.GetNodeHealth and refuses HANDSHAKE_FAIL", func(t *testing.T) {
+		tracker := presence.NewTracker()
+		mockClient := &mockMqttClient{connected: true}
+		storeNoReader := &joinStoreWithoutHealthReader{
+			isRegistered: true,
+			customReq:    approvedReq,
+		}
+		evtStore := &mockEventStore{
+			nodeHealth: &domain.NodeHealth{
+				GatewayID:    "gw-test-01",
+				NodeID:       uint8(nodeID),
+				HealthStatus: domain.HealthStatusHandshakeFail,
+			},
+		}
+		sub := NewGatewayStatusSubscriber("tcp://localhost:1883", nil, nil, evtStore, storeNoReader, tracker)
+		sub.client = mockClient
+
+		sub.handleJoinMessage(nil, joinMsg)
+
+		if len(mockClient.published) != 0 {
+			t.Fatalf("expected NO PublishJoinGrant when eventStore reports HANDSHAKE_FAIL, got %+v", mockClient.published)
+		}
+	})
+
+	t.Run("APPROVED node in WAITING or ONLINE still auto re-dispatches PublishJoinGrant", func(t *testing.T) {
+		for _, mode := range []string{"WAITING", "ONLINE"} {
+			tracker := presence.NewTracker(presence.WithAfterFunc(func(d time.Duration, f func()) presence.HandshakeTimer {
+				return &mockSubTimer{fn: f}
+			}))
+			tracker.StartHandshake("gw-test-01", nodeID, 30*time.Second, now, nil)
+			if mode == "ONLINE" {
+				tracker.CompleteHandshake("gw-test-01", nodeID)
+			}
+
+			mockClient := &mockMqttClient{connected: true}
+			mockStore := &mockJoinReqStorage{
+				isRegistered: true,
+				customReq:    approvedReq,
+			}
+			sub := NewGatewayStatusSubscriber("tcp://localhost:1883", nil, nil, nil, mockStore, tracker)
+			sub.client = mockClient
+
+			sub.handleJoinMessage(nil, joinMsg)
+
+			grantTopic := "iot/v1/gw/gw-test-01/downlink/join-grant"
+			if _, ok := mockClient.published[grantTopic]; !ok {
+				t.Fatalf("mode=%s: expected auto re-dispatched join-grant on %s", mode, grantTopic)
+			}
 		}
 	})
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"regexp"
@@ -286,7 +287,7 @@ func (s *GatewayStatusSubscriber) handleHeartbeatMessage(client paho.Client, msg
 			log.Printf("[MQTT Subscriber] Ignoring handshake_done from %s for node_id=%d: presence tracker nil", gwID, nodeID)
 			return
 		}
-		res := s.presenceTracker.CompleteHandshake(gwID, nodeID)
+		res, attemptUpdatedAt := s.presenceTracker.CompleteHandshake(gwID, nodeID)
 		switch res {
 		case presence.HandshakeCompleted:
 			log.Printf("[MQTT Subscriber] Handshake completed: gw=%s node_id=%d -> ONLINE", gwID, nodeID)
@@ -299,6 +300,7 @@ func (s *GatewayStatusSubscriber) handleHeartbeatMessage(client paho.Client, msg
 					nodeID,
 					domain.HealthStatusWaiting,
 					domain.HealthStatusOnline,
+					attemptUpdatedAt,
 				)
 				if err != nil {
 					log.Printf("[MQTT Subscriber] Failed to persist ONLINE after handshake_done for gw=%s node_id=%d: %v", gwID, nodeID, err)
@@ -471,7 +473,7 @@ func (s *GatewayStatusSubscriber) handleAlertMessage(client paho.Client, msg pah
 
 	// Update ephemeral node presence in RAM (0 disk writes)
 	if s.presenceTracker != nil {
-		s.presenceTracker.SetNodeStatus(nodeID, true)
+		s.presenceTracker.SetNodeStatus(gwID, nodeID, true)
 	}
 
 	// Ingest optional RF metrics from alert envelope (Issue #392 / #393)
@@ -584,13 +586,49 @@ func (s *GatewayStatusSubscriber) handleJoinMessage(client paho.Client, msg paho
 			isNew = (saved != nil && saved.CreatedAt.Equal(saved.UpdatedAt))
 		}
 
-		// Already approved device: auto re-dispatch join-grant without sending join-wait or broadcasting UI request
+		// Already approved device: fail closed if node handshake failed (requires explicit admin re-approve);
+		// otherwise auto re-dispatch join-grant without sending join-wait or broadcasting UI request.
 		if saved != nil && saved.Status == "APPROVED" {
 			if saved.AssignedNodeID != nil && *saved.AssignedNodeID > 0 && *saved.AssignedNodeID <= 254 {
-				if err := s.PublishJoinGrant(ctx, gwID, mac, *saved.AssignedNodeID); err != nil {
+				nodeID := *saved.AssignedNodeID
+				hsTracked := false
+				if s.presenceTracker != nil {
+					if hsStatus, ok := s.presenceTracker.GetNodeHandshakeStatus(gwID, nodeID); ok {
+						hsTracked = true
+						if hsStatus == domain.HealthStatusHandshakeFail {
+							log.Printf("[MQTT Subscriber] Refusing auto re-dispatch join-grant for gw=%s mac=%s node_id=%d: status is HANDSHAKE_FAIL (explicit admin re-approve required)", gwID, mac, nodeID)
+							return
+						}
+					}
+				}
+				if !hsTracked {
+					if reader, ok := s.joinReqStore.(storage.NodeHealthStatusReader); ok {
+						dbStatus, found, err := reader.GetNodeHealthStatus(ctx, gwID, nodeID)
+						if err != nil {
+							log.Printf("[MQTT Subscriber] Refusing auto re-dispatch join-grant for gw=%s mac=%s node_id=%d: failed to check node_health status: %v", gwID, mac, nodeID, err)
+							return
+						}
+						if found && dbStatus == domain.HealthStatusHandshakeFail {
+							log.Printf("[MQTT Subscriber] Refusing auto re-dispatch join-grant for gw=%s mac=%s node_id=%d: persisted status is HANDSHAKE_FAIL (explicit admin re-approve required)", gwID, mac, nodeID)
+							return
+						}
+					} else if s.eventStore != nil {
+						health, err := s.eventStore.GetNodeHealth(ctx, gwID, uint8(nodeID))
+						if err != nil && !errors.Is(err, storage.ErrHealthNotFound) {
+							log.Printf("[MQTT Subscriber] Refusing auto re-dispatch join-grant for gw=%s mac=%s node_id=%d: failed to query node_health: %v", gwID, mac, nodeID, err)
+							return
+						}
+						if health != nil && health.HealthStatus == domain.HealthStatusHandshakeFail {
+							log.Printf("[MQTT Subscriber] Refusing auto re-dispatch join-grant for gw=%s mac=%s node_id=%d: persisted status is HANDSHAKE_FAIL (explicit admin re-approve required)", gwID, mac, nodeID)
+							return
+						}
+					}
+				}
+
+				if err := s.PublishJoinGrant(ctx, gwID, mac, nodeID); err != nil {
 					log.Printf("[MQTT Subscriber] Warning: failed to auto re-dispatch join-grant downlink: %v", err)
 				} else {
-					log.Printf("[MQTT Subscriber] Auto re-dispatched join grant downlink: gw=%s mac=%s node_id=%d", gwID, mac, *saved.AssignedNodeID)
+					log.Printf("[MQTT Subscriber] Auto re-dispatched join grant downlink: gw=%s mac=%s node_id=%d", gwID, mac, nodeID)
 				}
 			} else {
 				log.Printf("[MQTT Subscriber] Warning: approved join request missing valid assigned_node_id: gw=%s mac=%s", gwID, mac)

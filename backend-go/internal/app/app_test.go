@@ -23,6 +23,7 @@ import (
 
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/app"
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/config"
+	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/presence"
 )
 
 func TestApp_New_InMemoryDefaults(t *testing.T) {
@@ -523,5 +524,111 @@ func TestApp_New_ProductionFailFastSecretValidation(t *testing.T) {
 	}
 	if validApp == nil {
 		t.Fatal("expected non-nil application")
+	}
+}
+
+type fakeAppHandshakeTimer struct {
+	mu      sync.Mutex
+	stopped bool
+	fn      func()
+}
+
+func (f *fakeAppHandshakeTimer) Stop() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	was := !f.stopped
+	f.stopped = true
+	return was
+}
+
+func (f *fakeAppHandshakeTimer) isStopped() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.stopped
+}
+
+func (f *fakeAppHandshakeTimer) fireRaw() {
+	if f.fn != nil {
+		f.fn()
+	}
+}
+
+func TestApp_Run_CancelsHandshakeTimersOnShutdown(t *testing.T) {
+	cfg := config.LoadFromEnv(func(key string) string {
+		if key == "PORT" {
+			return "0"
+		}
+		return ""
+	})
+	cfg.ShutdownTimeout = 500 * time.Millisecond
+
+	var mu sync.Mutex
+	var timers []*fakeAppHandshakeTimer
+	tracker := presence.NewTracker(presence.WithAfterFunc(func(d time.Duration, f func()) presence.HandshakeTimer {
+		tm := &fakeAppHandshakeTimer{fn: f}
+		mu.Lock()
+		timers = append(timers, tm)
+		mu.Unlock()
+		return tm
+	}))
+
+	application, err := app.New(cfg, app.WithPresenceTracker(tracker))
+	if err != nil {
+		t.Fatalf("failed to initialize app: %v", err)
+	}
+	if application.PresenceTracker() != tracker {
+		t.Fatalf("expected application.PresenceTracker() to return injected tracker")
+	}
+
+	var timeoutCalls int
+	var cbMu sync.Mutex
+	ts := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	tracker.StartHandshake("gw-01", 1, 30*time.Second, ts, func(string, int, time.Time) {
+		cbMu.Lock()
+		timeoutCalls++
+		cbMu.Unlock()
+	})
+	tracker.StartHandshake("gw-02", 2, 30*time.Second, ts, func(string, int, time.Time) {
+		cbMu.Lock()
+		timeoutCalls++
+		cbMu.Unlock()
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- application.Run(ctx)
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("expected clean shutdown, got error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("application.Run did not terminate within timeout")
+	}
+
+	mu.Lock()
+	gotTimers := append([]*fakeAppHandshakeTimer(nil), timers...)
+	mu.Unlock()
+	if len(gotTimers) != 2 {
+		t.Fatalf("expected 2 scheduled timers, got %d", len(gotTimers))
+	}
+	for i, tm := range gotTimers {
+		if !tm.isStopped() {
+			t.Fatalf("expected timer %d to be stopped on graceful shutdown", i)
+		}
+		tm.fireRaw()
+	}
+
+	cbMu.Lock()
+	calls := timeoutCalls
+	cbMu.Unlock()
+	if calls != 0 {
+		t.Fatalf("expected 0 timeout callbacks firing after shutdown, got %d", calls)
 	}
 }
