@@ -212,30 +212,52 @@ static esp_err_t execute_tx(const uint8_t *payload, uint8_t length, TickType_t t
     }
 
     // 1. Switch to STANDBY
-    sx1276_hal_write_reg(SX1276_REG_OP_MODE, SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_STANDBY);
+    s_current_mode = SX1276_MODE_STANDBY;
+    esp_err_t err = sx1276_hal_write_reg(SX1276_REG_OP_MODE, SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_STANDBY);
+    if (err != ESP_OK) {
+        s_diag.spi_failures++;
+        return err;
+    }
 
     // 2. Set FIFO address pointer to TX base address (0x80)
-    sx1276_hal_write_reg(SX1276_REG_FIFO_ADDR_PTR, 0x80U);
+    err = sx1276_hal_write_reg(SX1276_REG_FIFO_ADDR_PTR, 0x80U);
+    if (err != ESP_OK) {
+        s_diag.spi_failures++;
+        return err;
+    }
 
     // 3. Burst write payload into RegFifo
-    esp_err_t err = sx1276_hal_burst_write(SX1276_REG_FIFO, payload, length);
+    err = sx1276_hal_burst_write(SX1276_REG_FIFO, payload, length);
     if (err != ESP_OK) {
         s_diag.spi_failures++;
         return err;
     }
 
     // 4. Set payload length
-    sx1276_hal_write_reg(SX1276_REG_PAYLOAD_LENGTH, length);
+    err = sx1276_hal_write_reg(SX1276_REG_PAYLOAD_LENGTH, length);
+    if (err != ESP_OK) {
+        s_diag.spi_failures++;
+        return err;
+    }
 
     // 5. Configure DIO0 for TxDone (01b in RegDioMapping1)
-    sx1276_hal_read_modify_write(SX1276_REG_DIO_MAPPING_1, SX1276_DIOMAPPING1_DIO0_MASK, SX1276_DIOMAPPING1_DIO0_TXDONE);
+    err = sx1276_hal_read_modify_write(SX1276_REG_DIO_MAPPING_1, SX1276_DIOMAPPING1_DIO0_MASK, SX1276_DIOMAPPING1_DIO0_TXDONE);
+    if (err != ESP_OK) {
+        s_diag.spi_failures++;
+        return err;
+    }
 
     // 6. Clear stale notifications
     ulTaskNotifyTake(pdTRUE, 0);
 
     // 7. Transition to TX mode (0x83)
     s_current_mode = SX1276_MODE_TX;
-    sx1276_hal_write_reg(SX1276_REG_OP_MODE, SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_TX);
+    err = sx1276_hal_write_reg(SX1276_REG_OP_MODE, SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_TX);
+    if (err != ESP_OK) {
+        s_current_mode = SX1276_MODE_STANDBY;
+        s_diag.spi_failures++;
+        return err;
+    }
 
     // 8. Await TxDone notification from DIO0 ISR
     uint32_t notified = ulTaskNotifyTake(pdTRUE, timeout_ticks);
@@ -244,13 +266,21 @@ static esp_err_t execute_tx(const uint8_t *payload, uint8_t length, TickType_t t
     if (notified == 0) {
         ESP_LOGE(TAG, "TX timeout waiting for TxDone");
         // Force Standby and clear TxDone
-        sx1276_hal_write_reg(SX1276_REG_OP_MODE, SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_STANDBY);
-        sx1276_hal_write_reg(SX1276_REG_IRQ_FLAGS, SX1276_IRQ_TXDONE);
+        if (sx1276_hal_write_reg(SX1276_REG_OP_MODE, SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_STANDBY) != ESP_OK) {
+            s_diag.spi_failures++;
+        }
+        if (sx1276_hal_write_reg(SX1276_REG_IRQ_FLAGS, SX1276_IRQ_TXDONE) != ESP_OK) {
+            s_diag.spi_failures++;
+        }
         return ESP_ERR_TIMEOUT;
     }
 
     // 9. Clear TxDone flag
-    sx1276_hal_write_reg(SX1276_REG_IRQ_FLAGS, SX1276_IRQ_TXDONE);
+    err = sx1276_hal_write_reg(SX1276_REG_IRQ_FLAGS, SX1276_IRQ_TXDONE);
+    if (err != ESP_OK) {
+        s_diag.spi_failures++;
+        return err;
+    }
     s_diag.tx_packets_sent++;
 
     return ESP_OK;
@@ -406,11 +436,23 @@ static void sx1276_owner_task(void *pvParameters)
                         res = ESP_OK;
                         break;
                     }
-                    sx1276_hal_write_reg(SX1276_REG_IRQ_FLAGS, 0xFFU);
-                    sx1276_hal_read_modify_write(SX1276_REG_DIO_MAPPING_1, SX1276_DIOMAPPING1_DIO0_MASK, SX1276_DIOMAPPING1_DIO0_RXDONE);
+                    res = sx1276_hal_write_reg(SX1276_REG_IRQ_FLAGS, 0xFFU);
+                    if (res != ESP_OK) {
+                        s_diag.spi_failures++;
+                        break;
+                    }
+                    res = sx1276_hal_read_modify_write(SX1276_REG_DIO_MAPPING_1, SX1276_DIOMAPPING1_DIO0_MASK, SX1276_DIOMAPPING1_DIO0_RXDONE);
+                    if (res != ESP_OK) {
+                        s_diag.spi_failures++;
+                        break;
+                    }
                     ulTaskNotifyTake(pdTRUE, 0);
                     res = sx1276_hal_write_reg(SX1276_REG_OP_MODE, SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_RXCONTINUOUS);
-                    if (res == ESP_OK) s_current_mode = SX1276_MODE_RXCONT;
+                    if (res != ESP_OK) {
+                        s_diag.spi_failures++;
+                        break;
+                    }
+                    s_current_mode = SX1276_MODE_RXCONT;
                     break;
                 case SX1276_CMD_STOP_RX:
                     res = sx1276_hal_write_reg(SX1276_REG_OP_MODE, SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_STANDBY);
