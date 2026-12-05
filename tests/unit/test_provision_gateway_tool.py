@@ -989,6 +989,57 @@ class TestGatewayDECSec01AndSCPFullFlash(unittest.TestCase):
                 )
             self.assertEqual(rc, EXIT_ERROR)
 
+    def test_scp_chmod_failure_after_promote_wipes_promoted_key(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir).resolve()
+            dest_dir = root / "certs"
+            expected_final_key = dest_dir / "gw-a.key"
+            ca_pem = make_synthetic_pem("CERTIFICATE", 250)
+            cert_pem = make_synthetic_pem("CERTIFICATE", 250)
+            key_pem = make_synthetic_pem("PRIVATE " + "KEY", 250)
+            wiped_paths: list[Path] = []
+            real_wipe = __import__("tools.provisioning.provision_gateway", fromlist=["secure_wipe_file"]).secure_wipe_file
+            real_chmod = os.chmod
+
+            def spy_wipe(path: Path) -> None:
+                wiped_paths.append(Path(path).resolve())
+                real_wipe(path)
+
+            def fake_scp(cmd, **kwargs):
+                dest = Path(cmd[-1])
+                if dest.name == "ca.crt":
+                    dest.write_bytes(ca_pem)
+                elif dest.name == "gw-a.crt":
+                    dest.write_bytes(cert_pem)
+                elif dest.name == "gw-a.key":
+                    dest.write_bytes(key_pem)
+                return MagicMock(returncode=0, stdout="", stderr="")
+
+            def fail_on_promoted_key_chmod(path, mode, *args, **kwargs):
+                if Path(path).resolve() == expected_final_key:
+                    self.assertTrue(expected_final_key.is_file())
+                    raise OSError("simulated chmod failure after promote")
+                return real_chmod(path, mode, *args, **kwargs)
+
+            with (
+                patch("tools.provisioning.provision_gateway.shutil.which", return_value="/usr/bin/scp"),
+                patch("tools.provisioning.provision_gateway.subprocess.run", side_effect=fake_scp),
+                patch("tools.provisioning.provision_gateway.os.chmod", side_effect=fail_on_promoted_key_chmod),
+                patch("tools.provisioning.provision_gateway.secure_wipe_file", side_effect=spy_wipe),
+            ):
+                with self.assertRaises(OSError):
+                    fetch_gateway_certs_via_scp(
+                        gateway_id="gw-a",
+                        scp_host="192.0.2.50",
+                        remote_ca_dir="/srv/certs",
+                        remote_client_dir="/srv/certs",
+                        dest_dir=dest_dir,
+                    )
+
+            self.assertIn(expected_final_key, wiped_paths)
+            self.assertFalse(expected_final_key.exists())
+            self.assertEqual(list(dest_dir.glob("**/*.key")), [])
+
     def test_external_tool_gateway_nvs_and_secure_overwrite_enforce_0600_and_reject_symlinks(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)

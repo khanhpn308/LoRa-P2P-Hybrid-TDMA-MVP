@@ -346,9 +346,9 @@ def fetch_gateway_certs_via_scp(
             if final_dest.is_symlink():
                 raise ProvisioningError(f"Refusing to replace symlink certificate path: {final_dest}")
             os.replace(staged_dest, final_dest)
-            os.chmod(final_dest, 0o600 if is_key else 0o644)
             if is_key:
                 promoted_key = True
+            os.chmod(final_dest, 0o600 if is_key else 0o644)
     except BaseException:
         if staged_key.exists() and not staged_key.is_symlink():
             secure_wipe_file(staged_key)
