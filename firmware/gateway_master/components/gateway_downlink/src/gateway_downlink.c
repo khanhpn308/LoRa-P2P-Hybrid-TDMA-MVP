@@ -4,15 +4,35 @@
 #include <stdlib.h>
 #include <string.h>
 #include "esp_log.h"
+#ifdef ESP_PLATFORM
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "lora_mac.h"
 #include "sx1276_driver.h"
+#else
+typedef uint32_t TickType_t;
+#ifndef pdMS_TO_TICKS
+#define pdMS_TO_TICKS(ms) ((TickType_t)(ms))
+#endif
+int64_t esp_timer_get_time(void);
+void vTaskDelay(TickType_t ticks_to_delay);
+esp_err_t sx1276_tx(const uint8_t *payload, uint8_t length, TickType_t timeout_ticks);
+esp_err_t sx1276_start_rx_continuous(void);
+#endif
+#include "airtime_policy.h"
+#include "lora_mac.h"
 #include "gateway_transport.h"
 #include "gateway_session_mgr.h"
 
+/* Conservative VN920 fallback ToA for 1-byte DOWN_TEST_MODE:
+ * covers up to SF8/BW125/CR4-5 explicit header + CRC + 8-symbol preamble (~51.712 ms),
+ * and is conservative for SF7 (~25.856 ms). */
+#define GATEWAY_DOWNLINK_TEST_MODE_FALLBACK_TOA_MS (52U)
+
 static const char *TAG = "gateway_master";
+
+#define GATEWAY_DOWNLINK_RX_RESTORE_MAX_ATTEMPTS   (3U)
+#define GATEWAY_DOWNLINK_RX_RESTORE_RETRY_DELAY_MS (20U)
 
 static gateway_v2_join_engine_t *s_join_engine_ptr = NULL;
 
@@ -25,12 +45,14 @@ esp_err_t gateway_downlink_init(gateway_v2_join_engine_t *join_engine)
 void on_downlink_session_key(const uint8_t *data, size_t len)
 {
     (void)data;
+    (void)len;
     ESP_LOGI(TAG, "Downlink session-key-install received (%zu bytes)", len);
 }
 
 void on_downlink_schedule(const uint8_t *data, size_t len)
 {
     (void)data;
+    (void)len;
     ESP_LOGI(TAG, "Downlink schedule received (%zu bytes)", len);
 }
 
@@ -299,6 +321,87 @@ void on_downlink_node_revoke(const uint8_t *data, size_t len)
     gateway_session_mgr_revoke_node(node_id);
 }
 
+static uint32_t gateway_downlink_test_mode_toa_ms(void)
+{
+#ifdef ESP_PLATFORM
+    sx1276_phy_config_t phy_cfg;
+    uint32_t toa_us = 0U;
+    if (sx1276_get_default_phy_config(&phy_cfg) == ESP_OK &&
+        sx1276_calculate_toa_us(&phy_cfg, (uint8_t)LORA_MAC_V2_LEN_DOWN_TEST_MODE, &toa_us) == ESP_OK &&
+        toa_us > 0U) {
+        uint32_t toa_ms = (toa_us / 1000U) + (((toa_us % 1000U) != 0U) ? 1U : 0U);
+        return (toa_ms >= 1U) ? toa_ms : 1U;
+    }
+#endif
+    return GATEWAY_DOWNLINK_TEST_MODE_FALLBACK_TOA_MS;
+}
+
+void gateway_downlink_test_mode_callback(const uint8_t *data, size_t len)
+{
+    if (data == NULL || len != LORA_MAC_V2_LEN_DOWN_TEST_MODE ||
+        data[0] != (uint8_t)LORA_MAC_V2_TYPE_DOWN_TEST_MODE) {
+        ESP_LOGW(TAG, "[DOWNLINK TEST_MODE] Rejecting invalid payload (data=%p, len=%zu)",
+                 (const void *)data, len);
+        return;
+    }
+
+    uint32_t toa_ms = gateway_downlink_test_mode_toa_ms();
+    esp_err_t airtime_err = airtime_policy_check(toa_ms);
+    if (airtime_err != ESP_OK) {
+        ESP_LOGW(TAG,
+                 "[TEST_MODE TX] Denied by local airtime policy (toa_ms=%lu, err=%s); skipping RF TX",
+                 (unsigned long)toa_ms, esp_err_to_name(airtime_err));
+        return;
+    }
+
+    /* Static-lifetime canonical frame avoids passing borrowed MQTT pointer to SPI TX (MEM-005). */
+    static const uint8_t k_down_test_mode_frame[LORA_MAC_V2_LEN_DOWN_TEST_MODE] = {
+        (uint8_t)LORA_MAC_V2_TYPE_DOWN_TEST_MODE,
+    };
+
+    ESP_LOGI(TAG, "[TEST_MODE TX] Broadcasting lab-only DOWN_TEST_MODE (0x%02X, %u byte, toa=%lu ms)...",
+             (unsigned int)k_down_test_mode_frame[0],
+             (unsigned int)LORA_MAC_V2_LEN_DOWN_TEST_MODE,
+             (unsigned long)toa_ms);
+    esp_err_t tx_err = sx1276_tx(k_down_test_mode_frame,
+                                 (uint8_t)LORA_MAC_V2_LEN_DOWN_TEST_MODE,
+                                 pdMS_TO_TICKS(300));
+    if (tx_err == ESP_OK) {
+        esp_err_t record_err = airtime_policy_record_tx(toa_ms);
+        if (record_err != ESP_OK) {
+            ESP_LOGW(TAG, "[TEST_MODE TX] Failed to record TX airtime (%lu ms): %s",
+                     (unsigned long)toa_ms, esp_err_to_name(record_err));
+        }
+        ESP_LOGI(TAG, "[TEST_MODE TX] DOWN_TEST_MODE broadcast transmitted successfully");
+    } else {
+        ESP_LOGE(TAG, "[TEST_MODE TX] Failed to transmit DOWN_TEST_MODE: %s",
+                 esp_err_to_name(tx_err));
+    }
+
+    /* Unconditionally restore 24/7 Continuous RX per ADR-0004 with bounded recovery budget (ERR-002). */
+    esp_err_t rx_err = ESP_FAIL;
+    for (uint32_t attempt = 0U; attempt < GATEWAY_DOWNLINK_RX_RESTORE_MAX_ATTEMPTS; attempt++) {
+        rx_err = sx1276_start_rx_continuous();
+        if (rx_err == ESP_OK) {
+            break;
+        }
+        ESP_LOGE(TAG,
+                 "[TEST_MODE TX] Failed to restore Continuous RX (attempt %u/%u): %s",
+                 (unsigned int)(attempt + 1U),
+                 (unsigned int)GATEWAY_DOWNLINK_RX_RESTORE_MAX_ATTEMPTS,
+                 esp_err_to_name(rx_err));
+        if (attempt + 1U < GATEWAY_DOWNLINK_RX_RESTORE_MAX_ATTEMPTS) {
+            vTaskDelay(pdMS_TO_TICKS(GATEWAY_DOWNLINK_RX_RESTORE_RETRY_DELAY_MS));
+        }
+    }
+    if (rx_err != ESP_OK) {
+        ESP_LOGE(TAG,
+                 "[TEST_MODE TX] Exhausted Continuous RX restore budget after %u attempts (last_err=%s)",
+                 (unsigned int)GATEWAY_DOWNLINK_RX_RESTORE_MAX_ATTEMPTS,
+                 esp_err_to_name(rx_err));
+    }
+}
+
 void gateway_downlink_register_callbacks(void)
 {
     gateway_transport_register_session_key_callback(&on_downlink_session_key);
@@ -307,4 +410,10 @@ void gateway_downlink_register_callbacks(void)
     gateway_transport_register_join_wait_callback(&on_downlink_join_wait);
     gateway_transport_register_join_reject_callback(&on_downlink_join_reject);
     gateway_transport_register_node_revoke_callback(&on_downlink_node_revoke);
+
+    esp_err_t test_mode_reg_err = gateway_transport_register_test_mode_callback(&gateway_downlink_test_mode_callback);
+    if (test_mode_reg_err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to register test-mode downlink callback: %s",
+                 esp_err_to_name(test_mode_reg_err));
+    }
 }
