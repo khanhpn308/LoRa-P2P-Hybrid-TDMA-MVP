@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -557,7 +558,7 @@ def find_esp_idf_nvs_gen_tool() -> Optional[str]:
 
 
 def _write_secure_file(path: Path, data: bytes, mode: int = 0o600) -> None:
-    """Create or overwrite a regular non-symlink file with restrictive permissions from open()."""
+    """Create or overwrite a regular non-symlink file with restrictive permissions prior to writing."""
     if path.is_symlink():
         raise ValueError(f"Refusing to write secret material to symlink path: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -566,15 +567,15 @@ def _write_secure_file(path: Path, data: bytes, mode: int = 0o600) -> None:
         flags |= os.O_NOFOLLOW
     fd = os.open(str(path), flags, mode)
     try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing to write secret material to non-regular file: {path}")
+        os.fchmod(fd, mode)
     except BaseException:
-        try:
-            os.chmod(path, mode)
-        except OSError:
-            pass
+        os.close(fd)
         raise
-    os.chmod(path, mode)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
 
 
 def synthesize_nvs_partition(
@@ -624,7 +625,7 @@ def synthesize_nvs_partition(
                 else:
                     cmd = [sys.executable, tool_cmd, "generate", str(tmp_csv), str(tmp_bin), hex(partition_size)]
 
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False, umask=0o077)
                 if proc.returncode == 0 and tmp_bin.is_file():
                     bin_data = tmp_bin.read_bytes()
                     tool_used = True
@@ -698,6 +699,7 @@ def synthesize_gateway_tls_partition(
             import tempfile
 
             with tempfile.TemporaryDirectory() as tmpdir:
+                os.chmod(tmpdir, 0o700)
                 tmp_dir = Path(tmpdir)
                 tmp_csv = tmp_dir / "nvs_tls.csv"
                 tmp_bin = tmp_dir / "nvs_tls.bin"
@@ -705,11 +707,10 @@ def synthesize_gateway_tls_partition(
                 cert_p = tmp_dir / "cert.bin"
                 key_p = tmp_dir / "key.bin"
                 gw_p = tmp_dir / "gw.bin"
-                gw_p.write_bytes(clean_gw_id.encode("utf-8") + b"\x00")
-                ca_p.write_bytes(ca_bytes + b"\x00")
-                cert_p.write_bytes(cert_bytes + b"\x00")
-                key_p.write_bytes(key_bytes + b"\x00")
-                os.chmod(key_p, 0o600)
+                _write_secure_file(gw_p, clean_gw_id.encode("utf-8") + b"\x00", mode=0o600)
+                _write_secure_file(ca_p, ca_bytes + b"\x00", mode=0o600)
+                _write_secure_file(cert_p, cert_bytes + b"\x00", mode=0o600)
+                _write_secure_file(key_p, key_bytes + b"\x00", mode=0o600)
 
                 csv_lines = [
                     "key,type,encoding,value",
@@ -720,7 +721,7 @@ def synthesize_gateway_tls_partition(
                     f"client_key,file,binary,{key_p}",
                     "",
                 ]
-                tmp_csv.write_text("\n".join(csv_lines), encoding="utf-8")
+                _write_secure_file(tmp_csv, "\n".join(csv_lines).encode("utf-8"), mode=0o600)
 
                 if " -m " in tool_cmd:
                     python_exe, mod_part = tool_cmd.split(" -m ", 1)
@@ -728,13 +729,11 @@ def synthesize_gateway_tls_partition(
                 else:
                     cmd = [sys.executable, tool_cmd, "generate", str(tmp_csv), str(tmp_bin), hex(partition_size)]
 
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False, umask=0o077)
                 if proc.returncode == 0 and tmp_bin.is_file():
                     bin_data = tmp_bin.read_bytes()
                     if output_bin:
-                        output_bin.parent.mkdir(parents=True, exist_ok=True)
-                        output_bin.write_bytes(bin_data)
-                        os.chmod(output_bin, 0o600)
+                        _write_secure_file(output_bin, bin_data, mode=0o600)
                     return bin_data
 
     writer = NVSV2PartitionWriter(partition_size=partition_size)

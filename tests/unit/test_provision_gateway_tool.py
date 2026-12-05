@@ -989,6 +989,60 @@ class TestGatewayDECSec01AndSCPFullFlash(unittest.TestCase):
                 )
             self.assertEqual(rc, EXIT_ERROR)
 
+    def test_external_tool_gateway_nvs_and_secure_overwrite_enforce_0600_and_reject_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            ca_pem = make_synthetic_pem("CERTIFICATE", 300)
+            cert_pem = make_synthetic_pem("CERTIFICATE", 300)
+            key_pem = make_synthetic_pem("PRIVATE " + "KEY", 300)
+
+            # Case A: Pre-existing 0644 output_bin must be tightened to 0600 on overwrite
+            out_bin = root / "existing_nvs_tls.bin"
+            out_bin.write_bytes(b"OLD")
+            os.chmod(out_bin, 0o644)
+            observed_umask: list[int | None] = []
+
+            def fake_ext_nvs_gen(cmd, **kwargs):
+                observed_umask.append(kwargs.get("umask"))
+                tmp_bin = Path(cmd[-2])
+                tmp_bin.write_bytes(b"\xaa" * DEFAULT_PARTITION_SIZE)
+                return MagicMock(returncode=0, stdout="OK", stderr="")
+
+            with patch("tools.provisioning.nvs_generator.subprocess.run", side_effect=fake_ext_nvs_gen):
+                data = synthesize_gateway_tls_partition(
+                    gateway_id="gw-a",
+                    ca_cert_pem=ca_pem,
+                    client_cert_pem=cert_pem,
+                    client_key_pem=key_pem,
+                    output_bin=out_bin,
+                    use_external_tool=True,
+                    nvs_tool_path="/usr/bin/fake_nvs_gen.py",
+                )
+
+            self.assertEqual(len(data), DEFAULT_PARTITION_SIZE)
+            self.assertEqual(observed_umask, [0o077])
+            self.assertEqual(stat.S_IMODE(out_bin.stat().st_mode), 0o600)
+
+            # Case B: Symlink output_bin must be rejected without touching victim file
+            victim = root / "victim.txt"
+            victim.write_text("KEEP_ME", encoding="utf-8")
+            sym_out = root / "sym_nvs_tls.bin"
+            sym_out.symlink_to(victim)
+
+            with patch("tools.provisioning.nvs_generator.subprocess.run", side_effect=fake_ext_nvs_gen):
+                with self.assertRaises(ValueError):
+                    synthesize_gateway_tls_partition(
+                        gateway_id="gw-a",
+                        ca_cert_pem=ca_pem,
+                        client_cert_pem=cert_pem,
+                        client_key_pem=key_pem,
+                        output_bin=sym_out,
+                        use_external_tool=True,
+                        nvs_tool_path="/usr/bin/fake_nvs_gen.py",
+                    )
+
+            self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP_ME")
+
 
 if __name__ == "__main__":
     unittest.main()

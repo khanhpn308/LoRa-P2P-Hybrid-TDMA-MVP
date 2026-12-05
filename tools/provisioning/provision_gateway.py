@@ -476,11 +476,14 @@ def flash_gateway_nvs_esptool(
         raise ProvisioningError(f"Disallowed before mode '{before}' for esptool write_flash.")
     if after is not None and after not in ALLOWED_AFTER_MODES:
         raise ProvisioningError(f"Disallowed after mode '{after}' for esptool write_flash.")
-    resolved_nvs = validate_safe_binary_path(nvs_bin_path, "NVS")
+    resolved_nvs = validate_safe_binary_path(nvs_bin_path, "NVS", reject_symlink=True)
 
     validated_wf_args = _validate_write_flash_args(write_flash_args) if write_flash_args else []
 
-    segments: list[tuple[int, Path]] = list(flash_segments) if flash_segments else []
+    segments: list[tuple[int, Path]] = []
+    if flash_segments:
+        for seg_off, seg_path in flash_segments:
+            segments.append((seg_off, validate_safe_binary_path(seg_path, "flash segment")))
     segments.append((nvs_offset, resolved_nvs))
 
     if firmware_bin_path is not None:

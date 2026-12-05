@@ -140,7 +140,7 @@ def validate_serial_port(port: Optional[str]) -> str:
     """Validate serial port identifier against option injection and control characters."""
     if port is None or not isinstance(port, str):
         raise ProvisioningError("Serial --port is required for hardware flashing/inspection.")
-    if "\x00" in port or "\n" in port or "\r" in port:
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in port):
         raise ProvisioningError("Invalid serial --port: control characters are not allowed.")
     clean_port = port.strip()
     if not clean_port:
@@ -150,15 +150,22 @@ def validate_serial_port(port: Optional[str]) -> str:
     return clean_port
 
 
-def validate_safe_binary_path(path: Path, label: str, base_dir: Optional[Path] = None) -> Path:
-    """Validate a prebuilt firmware binary path fail-closed against traversal/injection."""
+def validate_safe_binary_path(
+    path: Path,
+    label: str,
+    base_dir: Optional[Path] = None,
+    reject_symlink: bool = False,
+) -> Path:
+    """Validate a prebuilt firmware/NVS binary path fail-closed against traversal/injection."""
     raw = str(path)
-    if not raw or "\x00" in raw or "\n" in raw or "\r" in raw:
+    if not raw or not raw.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
         raise ProvisioningError(f"Invalid {label} path: empty or contains forbidden control characters.")
     if raw.startswith("-"):
         raise ProvisioningError(f"Invalid {label} path '{raw}': leading '-' is not allowed.")
     if ".." in path.parts:
         raise ProvisioningError(f"Invalid {label} path '{raw}': parent traversal '..' is not allowed.")
+    if reject_symlink and path.is_symlink():
+        raise ProvisioningError(f"Invalid {label} path '{raw}': symlinks are not allowed.")
 
     if base_dir is not None:
         if path.is_absolute():
@@ -174,6 +181,8 @@ def validate_safe_binary_path(path: Path, label: str, base_dir: Optional[Path] =
     else:
         candidate = path.resolve()
 
+    if reject_symlink and candidate.is_symlink():
+        raise ProvisioningError(f"Invalid {label} path '{candidate}': symlinks are not allowed.")
     if not candidate.is_file():
         raise ProvisioningError(
             f"Prebuilt {label} binary not found at '{candidate}'. "
@@ -284,7 +293,7 @@ def _parse_flash_offset(raw_offset: Any, label: str) -> int:
 def parse_flasher_args(build_dir: Path) -> FlashImageSpec:
     """Parse and strictly validate ESP-IDF prebuilt `build/flasher_args.json`."""
     raw_dir = str(build_dir)
-    if not raw_dir or "\x00" in raw_dir or "\n" in raw_dir or "\r" in raw_dir:
+    if not raw_dir or not raw_dir.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_dir):
         raise ProvisioningError("Invalid --build-dir: empty or contains forbidden control characters.")
     if raw_dir.startswith("-"):
         raise ProvisioningError(f"Invalid --build-dir '{raw_dir}': leading '-' is not allowed.")
@@ -428,18 +437,22 @@ def resolve_full_flash_images(
 
     if build_dir is not None:
         base_spec = parse_flasher_args(build_dir)
-        segments: list[tuple[int, Path]] = list(base_spec.segments)
         override_specs = [
             ("bootloader", bootloader_bin, bootloader_offset),
             ("partition-table", partition_table_bin, partition_table_offset),
             ("app", firmware_bin, firmware_offset),
         ]
+        removed_base_offsets = {
+            base_spec.core_offsets[section_name]
+            for section_name, override_path, _override_offset in override_specs
+            if override_path is not None and section_name in base_spec.core_offsets
+        }
+        segments: list[tuple[int, Path]] = [
+            (off, p) for off, p in base_spec.segments if off not in removed_base_offsets
+        ]
         for section_name, override_path, override_offset in override_specs:
             if override_path is None:
                 continue
-            prior_offset = base_spec.core_offsets.get(section_name)
-            if prior_offset is not None:
-                segments = [(off, p) for off, p in segments if off != prior_offset]
             label = "firmware" if section_name == "app" else section_name
             segments.append((override_offset, validate_safe_binary_path(override_path, label)))
         write_flash_args = list(base_spec.write_flash_args)
@@ -741,7 +754,10 @@ def read_chip_mac(port: str, baud: int, esptool_path: Optional[str] = None) -> s
         "read_mac",
     ]
     logger.info("Reading ESP32 eFuse MAC from port %s via esptool...", clean_port)
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
+    except subprocess.SubprocessError as exc:
+        raise ProvisioningError(f"esptool read_mac execution error: {exc}") from exc
     if proc.returncode != 0:
         raise ProvisioningError(
             f"esptool read_mac failed (exit code {proc.returncode}):\n{proc.stderr}\n{proc.stdout}"
@@ -869,11 +885,14 @@ def flash_device(
 
     validated_wf_args = _validate_write_flash_args(write_flash_args) if write_flash_args else []
 
-    segments: list[tuple[int, Path]] = list(flash_segments) if flash_segments else []
+    segments: list[tuple[int, Path]] = []
+    if flash_segments:
+        for seg_off, seg_path in flash_segments:
+            segments.append((seg_off, validate_safe_binary_path(seg_path, "flash segment")))
     if nvs_bin is not None:
         if nvs_offset is None:
             raise ProvisioningError("nvs_offset is required when nvs_bin is provided.")
-        resolved_nvs = validate_safe_binary_path(nvs_bin, "NVS")
+        resolved_nvs = validate_safe_binary_path(nvs_bin, "NVS", reject_symlink=True)
         segments.append((nvs_offset, resolved_nvs))
 
     if firmware_bin is not None:

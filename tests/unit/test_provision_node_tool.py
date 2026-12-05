@@ -1311,6 +1311,63 @@ class TestNodeHardwareLifecycleAndDECSec06(unittest.TestCase):
             self.assertEqual(offsets, [0x1000, 0x8000, 0x20000])
             self.assertEqual(spec.segments[-1][1], alt_app.resolve())
 
+            # Multi-override collision: bootloader@0x8000 + partition-table@0x8000 must fail closed
+            alt_bl = root / "alt_bl.bin"
+            alt_bl.write_bytes(b"\xe9" * 128)
+            with self.assertRaises(ProvisioningError):
+                resolve_full_flash_images(
+                    build_dir=build_dir,
+                    bootloader_bin=alt_bl,
+                    bootloader_offset=0x8000,
+                    partition_table_bin=alt_pt,
+                    partition_table_offset=0x8000,
+                )
+
+            # Multi-override relocation: bootloader@0x8000 + partition-table@0x20000 preserves both overrides
+            spec_multi = resolve_full_flash_images(
+                build_dir=build_dir,
+                bootloader_bin=alt_bl,
+                bootloader_offset=0x8000,
+                partition_table_bin=alt_pt,
+                partition_table_offset=0x20000,
+            )
+            self.assertEqual([off for off, _ in spec_multi.segments], [0x8000, 0x10000, 0x20000])
+            self.assertEqual(spec_multi.segments[0][1], alt_bl.resolve())
+            self.assertEqual(spec_multi.segments[2][1], alt_pt.resolve())
+
+    def test_flash_device_rejects_symlink_nvs_control_chars_and_read_mac_wraps_timeout(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            real_nvs = root / "real_nvs.bin"
+            real_nvs.write_bytes(b"\xff" * 64)
+            sym_nvs = root / "sym_nvs.bin"
+            sym_nvs.symlink_to(real_nvs)
+
+            with self.assertRaises(ProvisioningError):
+                flash_device(port="/dev/ttyUSB0", baud=460800, nvs_offset=0x9000, nvs_bin=sym_nvs)
+
+            with self.assertRaises(ProvisioningError):
+                flash_device(
+                    port="/dev/ttyUSB0",
+                    baud=460800,
+                    flash_segments=[(0x10000, Path("/tmp/bad\tpath.bin"))],
+                )
+
+            with self.assertRaises(ProvisioningError):
+                validate_safe_binary_path(Path("/tmp/bad\x1bpath.bin"), "firmware")
+
+        with (
+            patch("tools.provisioning.provision_node.find_esptool_path", return_value="/usr/bin/esptool.py"),
+            patch(
+                "tools.provisioning.provision_node.subprocess.run",
+                side_effect=__import__("subprocess").TimeoutExpired(cmd=["esptool"], timeout=15),
+            ),
+        ):
+            with self.assertRaises(ProvisioningError):
+                __import__("tools.provisioning.provision_node", fromlist=["read_chip_mac"]).read_chip_mac(
+                    "/dev/ttyUSB0", 460800
+                )
+
     def test_invalid_nvs_bounds_and_leading_dash_outdir_fail_before_backend(self):
         with patch("tools.provisioning.provision_node.register_device_with_backend") as mock_backend:
             rc_neg = run_provisioning(
