@@ -168,3 +168,19 @@ Các bất biến nghiệp vụ bắt buộc:
 7. **RF-07 (Alert Integration & Replay):** Khối `rf` tùy chọn trong payload `uplink/alert` dùng chung định danh đo lường với luồng `rf-metrics`. Bản ghi sự kiện trong WAL lưu giữ đầy đủ siêu dữ liệu RF để bảo toàn tính toàn vẹn khi replay.
 8. **RF-08 (Transport Safety & Truncation):** Kiểm tra nghiêm ngặt kết quả `snprintf` ($\ge \text{buffer\_size}$ bị từ chối, không bao giờ publish JSON bị cắt cụt). Enqueue thất bại được ghi nhận tường minh qua log mức WARN. Không phát lại dữ liệu cache cũ như là mẫu mới.
 
+## 10. Handshake Done (`0x03`) & Node Handshake State Machine (#487)
+
+Interface: `iot/v1/gw/{gateway_id}/uplink/heartbeat`, QoS 1, `Retain=false`, gói nhị phân `0x03` (`handshake_done`, cố định 2 byte).
+
+Các bất biến nghiệp vụ bắt buộc:
+1. **Wire Format & Fail-Closed Validation:** Payload `0x03` bắt buộc có độ dài chính xác 2 byte (`len == 2`), byte 0 bằng `0x03`, byte 1 (`node_id`) nằm trong `[1, 254]`. Mọi gói tin sai độ dài (`len != 2`), `node_id` bằng `0` hoặc `255` đều bị từ chối fail-closed (ghi log và bỏ qua, không thay đổi trạng thái).
+2. **State Machine (`WAITING` $\to$ `ONLINE` / `HANDSHAKE_FAIL`):**
+   - Khi quản trị viên duyệt yêu cầu gia nhập (`POST /api/v1/devices/requests/{id}/approve`), Backend ghi nhận trạng thái `node_health.health_status = 'WAITING'` và khởi tạo bộ đếm thời gian chờ bắt tay **30 giây** theo khóa `(gateway_id, node_id)` trước khi gửi downlink `join-grant`.
+   - Khi nhận `0x03` hợp lệ trong cửa sổ `< 30s` khớp `(gateway_id, node_id)` đang ở trạng thái `WAITING`: Backend hủy bộ đếm 30s, chuyển trạng thái bộ nhớ sang `ONLINE` và cập nhật nguyên tử (CAS `WHERE ... AND health_status = 'WAITING'`) `node_health.health_status = 'ONLINE'`.
+   - Khi hết hạn 30s (`>= 30s`) mà node vẫn ở trạng thái `WAITING`: Backend chuyển trạng thái bộ nhớ sang `HANDSHAKE_FAIL` và cập nhật nguyên tử (CAS `WHERE ... AND health_status = 'WAITING'`) `node_health.health_status = 'HANDSHAKE_FAIL'`.
+3. **Idempotency & Late/Mismatched Packets:**
+   - Gói `0x03` trùng lặp (QoS 1 retry) khi node đã ở trạng thái `ONLINE` được xử lý lũy thừa (idempotent no-op).
+   - Gói `0x03` đến trễ sau khi đã timeout (`HANDSHAKE_FAIL`), sai `gateway_id`, hoặc cho node không ở trạng thái `WAITING` bị từ chối fail-closed (ghi log và bỏ qua; không lật `HANDSHAKE_FAIL` thành `ONLINE`).
+   - Hủy/đổi thế hệ timer khi hoàn tất, phê duyệt lại (re-approve), hoặc xóa node/gateway để callback hết hạn cũ không ghi đè trạng thái mới hơn.
+4. **Bitmap Non-Clobber Invariant (`0x02`):** Xử lý `HEARTBEAT_TYPE_NODES_BITMAP` (`0x02`) qua `ApplyNodeBitmap` **tuyệt đối không** ghi đè node đang ở trạng thái `WAITING` hoặc `HANDSHAKE_FAIL` thành `OFFLINE`.
+

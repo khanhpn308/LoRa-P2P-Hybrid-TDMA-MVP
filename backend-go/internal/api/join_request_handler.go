@@ -8,9 +8,11 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/auth"
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/domain"
+	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/presence"
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/storage"
 )
 
@@ -29,9 +31,10 @@ type RequestDetailRejecter interface {
 
 // JoinRequestHandler provides endpoints for inspecting and approving/rejecting node join requests.
 type JoinRequestHandler struct {
-	store         storage.JoinRequestStorage
-	publisher     DownlinkPublisher
-	authenticator Authenticator
+	store           storage.JoinRequestStorage
+	publisher       DownlinkPublisher
+	authenticator   Authenticator
+	presenceTracker *presence.Tracker
 }
 
 // NewJoinRequestHandler constructs a new JoinRequestHandler with optional Authenticator.
@@ -44,6 +47,11 @@ func NewJoinRequestHandler(store storage.JoinRequestStorage, publisher DownlinkP
 		h.authenticator = auth[0]
 	}
 	return h
+}
+
+// SetPresenceTracker attaches a presence.Tracker to manage 30s join handshake windows.
+func (h *JoinRequestHandler) SetPresenceTracker(tracker *presence.Tracker) {
+	h.presenceTracker = tracker
 }
 
 // RegisterRoutes registers the join request routes on a ServeMux.
@@ -152,9 +160,42 @@ func (h *JoinRequestHandler) handleApprove(w http.ResponseWriter, r *http.Reques
 			writeError(w, http.StatusConflict, "CAPACITY_EXCEEDED", "no available node ID remaining (1-254)")
 			return
 		}
+		if errors.Is(err, storage.ErrNodeIDConflict) {
+			writeError(w, http.StatusConflict, "NODE_ID_CONFLICT", "requested node_id conflicts with an existing assignment")
+			return
+		}
+		if errors.Is(err, domain.ErrInvalidHealthNodeID) {
+			writeError(w, http.StatusBadRequest, "INVALID_NODE_ID", "node_id must be between 1 and 254")
+			return
+		}
 		log.Printf("[JoinRequestHandler] ApproveRequest error: %v", err)
 		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to approve request")
 		return
+	}
+
+	// Start 30s handshake window before publishing join-grant downlink
+	if h.presenceTracker != nil && req.AssignedNodeID != nil && *req.AssignedNodeID >= 1 && *req.AssignedNodeID <= 254 {
+		h.presenceTracker.StartHandshake(req.GatewayID, *req.AssignedNodeID, presence.DefaultHandshakeTimeout, req.UpdatedAt, func(timedOutGw string, timedOutNode int, attemptUpdatedAt time.Time) {
+			if updater, ok := h.store.(storage.NodeHandshakeStatusUpdater); ok {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				updated, err := updater.TransitionNodeHealthStatus(
+					ctx,
+					timedOutGw,
+					timedOutNode,
+					domain.HealthStatusWaiting,
+					domain.HealthStatusHandshakeFail,
+					attemptUpdatedAt,
+				)
+				if err != nil {
+					log.Printf("[JoinRequestHandler] Failed to persist HANDSHAKE_FAIL for gw=%s node_id=%d: %v", timedOutGw, timedOutNode, err)
+					return
+				}
+				if updated {
+					log.Printf("[JoinRequestHandler] Node handshake timed out (30s): gw=%s node_id=%d -> HANDSHAKE_FAIL", timedOutGw, timedOutNode)
+				}
+			}
+		})
 	}
 
 	// Dispatch downlink to Gateway if publisher configured

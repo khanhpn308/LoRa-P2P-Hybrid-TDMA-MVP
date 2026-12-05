@@ -28,6 +28,15 @@ func WithSubscriber(sub Subscriber) Option {
 	}
 }
 
+// WithPresenceTracker overrides the presence.Tracker instance (e.g. for deterministic testing).
+func WithPresenceTracker(tracker *presence.Tracker) Option {
+	return func(a *App) {
+		if tracker != nil {
+			a.presenceTracker = tracker
+		}
+	}
+}
+
 // New initializes the Composition Root and wires dependencies per application configuration.
 func New(cfg *config.Config, opts ...Option) (*App, error) {
 	if cfg == nil {
@@ -35,6 +44,15 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid configuration: %w", err)
+	}
+
+	application := &App{
+		cfg: cfg,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(application)
+		}
 	}
 
 	var db *sql.DB
@@ -81,7 +99,10 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 	hub := realtime.NewHub()
 
 	// Initialize MQTT Status Subscriber for live gateway tracking
-	presenceTracker := presence.NewTracker()
+	presenceTracker := application.presenceTracker
+	if presenceTracker == nil {
+		presenceTracker = presence.NewTracker()
+	}
 	testModeTracker := testmode.NewSessionTracker()
 
 	var statusSub *mqtt.GatewayStatusSubscriber
@@ -141,6 +162,7 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 	}
 	if joinReqStore != nil {
 		joinReqHandler = api.NewJoinRequestHandler(joinReqStore, statusSub, jwtAuth)
+		joinReqHandler.SetPresenceTracker(presenceTracker)
 	}
 
 	var provisionHandler *api.ProvisionHandler
@@ -179,25 +201,15 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 		IdleTimeout:  cfg.IdleTimeout,
 	}
 
-	var subscriber Subscriber
-	if statusSub != nil {
-		subscriber = statusSub
+	if application.subscriber == nil && statusSub != nil {
+		application.subscriber = statusSub
 	}
 
-	application := &App{
-		cfg:        cfg,
-		server:     srv,
-		db:         db,
-		hub:        hub,
-		statusSub:  statusSub,
-		subscriber: subscriber,
-	}
-
-	for _, opt := range opts {
-		if opt != nil {
-			opt(application)
-		}
-	}
+	application.server = srv
+	application.db = db
+	application.hub = hub
+	application.presenceTracker = presenceTracker
+	application.statusSub = statusSub
 
 	return application, nil
 }

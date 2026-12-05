@@ -69,6 +69,10 @@ static bool s_mock_session_key_installed = false;
 static uint8_t s_mock_session_node_id = 0;
 static size_t s_mock_mqtt_publish_count = 0;
 static char s_mock_mqtt_last_payload[GATEWAY_TRANSPORT_MAX_PAYLOAD_LEN];
+static size_t s_mock_hb_publish_count = 0;
+static uint8_t s_mock_hb_last_payload[16];
+static size_t s_mock_hb_last_len = 0;
+static esp_err_t s_mock_hb_next_err = ESP_OK;
 
 esp_err_t session_key_store_install(const sk_install_aad_params_t *params,
                                    const uint8_t k_gw_wrap[SK_KEY_WRAP_SIZE],
@@ -96,6 +100,20 @@ esp_err_t gateway_transport_publish_join_relay(const uint8_t *payload, size_t le
     memcpy(s_mock_mqtt_last_payload, payload, len);
     s_mock_mqtt_last_payload[len] = '\0';
     s_mock_mqtt_publish_count++;
+    return ESP_OK;
+}
+
+esp_err_t gateway_transport_publish_heartbeat(const uint8_t *payload, size_t len)
+{
+    if (payload == NULL || len == 0 || len > sizeof(s_mock_hb_last_payload)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (s_mock_hb_next_err != ESP_OK) {
+        return s_mock_hb_next_err;
+    }
+    memcpy(s_mock_hb_last_payload, payload, len);
+    s_mock_hb_last_len = len;
+    s_mock_hb_publish_count++;
     return ESP_OK;
 }
 
@@ -1099,6 +1117,39 @@ static int test_gateway_v2_join_build_wait_and_reject(void)
     return 0;
 }
 
+static int test_handshake_done_heartbeat_layout_and_enqueue(void)
+{
+    ASSERT_EQUAL_INT(0x03, HEARTBEAT_TYPE_HANDSHAKE_DONE);
+    ASSERT_EQUAL_U32(2U, (uint32_t)sizeof(gateway_handshake_done_pkt_t));
+
+    s_mock_hb_publish_count = 0;
+    s_mock_hb_last_len = 0;
+    s_mock_hb_next_err = ESP_OK;
+    memset(s_mock_hb_last_payload, 0, sizeof(s_mock_hb_last_payload));
+
+    const gateway_handshake_done_pkt_t pkt = {
+        .type = HEARTBEAT_TYPE_HANDSHAKE_DONE,
+        .node_id = 7U,
+    };
+    const uint8_t *raw = (const uint8_t *)&pkt;
+    ASSERT_EQUAL_INT(0x03, raw[0]);
+    ASSERT_EQUAL_INT(7, raw[1]);
+
+    ASSERT_EQUAL_INT(ESP_OK, gateway_transport_publish_heartbeat(raw, sizeof(pkt)));
+    ASSERT_EQUAL_U32(1U, (uint32_t)s_mock_hb_publish_count);
+    ASSERT_EQUAL_U32(2U, (uint32_t)s_mock_hb_last_len);
+    ASSERT_EQUAL_INT(0x03, s_mock_hb_last_payload[0]);
+    ASSERT_EQUAL_INT(7, s_mock_hb_last_payload[1]);
+
+    /* Queue-full non-blocking return ESP_ERR_NO_MEM */
+    s_mock_hb_next_err = ESP_ERR_NO_MEM;
+    ASSERT_EQUAL_INT(ESP_ERR_NO_MEM, gateway_transport_publish_heartbeat(raw, sizeof(pkt)));
+    ASSERT_EQUAL_U32(1U, (uint32_t)s_mock_hb_publish_count);
+    s_mock_hb_next_err = ESP_OK;
+
+    return 0;
+}
+
 /* =========================================================================
  * Main Runner
  * ========================================================================= */
@@ -1117,6 +1168,7 @@ int main(void)
     TEST_RUN(test_node_wait_rx_continuous_indefinite_until_grant);
     TEST_RUN(test_gateway_relay_engine_and_mqtt_schema);
     TEST_RUN(test_gateway_v2_join_build_wait_and_reject);
+    TEST_RUN(test_handshake_done_heartbeat_layout_and_enqueue);
 
     printf("\n=== Test Results: %s (Failures: %d) ===\n\n",
            (failures == 0) ? "ALL TESTS PASSED" : "TESTS FAILED", failures);

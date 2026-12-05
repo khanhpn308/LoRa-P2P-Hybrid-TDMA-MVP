@@ -6,21 +6,29 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/api"
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/domain"
+	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/presence"
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/storage"
 )
 
 type mockJoinRequestStorage struct {
-	requests map[int64]*domain.DeviceJoinRequest
+	mu                  sync.Mutex
+	requests            map[int64]*domain.DeviceJoinRequest
+	nodeHealth          map[string]domain.HealthStatus
+	nodeHealthUpdatedAt map[string]time.Time
+	transitions         []string
+	nextHealthTS        time.Time
+	onTransitionEnter   func(gatewayID string, nodeID int, expectedUpdatedAt time.Time)
 }
 
 func newMockJoinRequestStorage() *mockJoinRequestStorage {
 	nodeID := 10
-	now := time.Now().UTC()
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
 	return &mockJoinRequestStorage{
 		requests: map[int64]*domain.DeviceJoinRequest{
 			1: {
@@ -33,6 +41,9 @@ func newMockJoinRequestStorage() *mockJoinRequestStorage {
 				UpdatedAt:      now,
 			},
 		},
+		nodeHealth:          make(map[string]domain.HealthStatus),
+		nodeHealthUpdatedAt: make(map[string]time.Time),
+		nextHealthTS:        now,
 	}
 }
 
@@ -51,6 +62,8 @@ func (m *mockJoinRequestStorage) ListPendingRequests(ctx context.Context) ([]*do
 }
 
 func (m *mockJoinRequestStorage) ApproveRequest(ctx context.Context, id int64, requestedNodeID *int) (*domain.DeviceJoinRequest, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	req, ok := m.requests[id]
 	if !ok {
 		return nil, storage.ErrRequestNotFound
@@ -58,11 +71,59 @@ func (m *mockJoinRequestStorage) ApproveRequest(ctx context.Context, id int64, r
 	if id == 99 {
 		return nil, storage.ErrNoAvailableNodeID
 	}
-	req.Status = "APPROVED"
-	if requestedNodeID != nil {
-		req.AssignedNodeID = requestedNodeID
+	if id == 98 {
+		return nil, storage.ErrNodeIDConflict
 	}
-	return req, nil
+	if requestedNodeID != nil {
+		if *requestedNodeID < 1 || *requestedNodeID > 254 {
+			return nil, domain.ErrInvalidHealthNodeID
+		}
+		if req.AssignedNodeID != nil && *req.AssignedNodeID != *requestedNodeID {
+			return nil, storage.ErrNodeIDConflict
+		}
+		val := *requestedNodeID
+		req.AssignedNodeID = &val
+	}
+	req.Status = "APPROVED"
+	m.nextHealthTS = m.nextHealthTS.Add(time.Millisecond)
+	req.UpdatedAt = m.nextHealthTS
+	if req.AssignedNodeID != nil {
+		key := req.GatewayID + ":" + strconv.Itoa(*req.AssignedNodeID)
+		m.nodeHealth[key] = domain.HealthStatusWaiting
+		m.nodeHealthUpdatedAt[key] = m.nextHealthTS
+	}
+	cpy := *req
+	if req.AssignedNodeID != nil {
+		nid := *req.AssignedNodeID
+		cpy.AssignedNodeID = &nid
+	}
+	return &cpy, nil
+}
+
+func (m *mockJoinRequestStorage) TransitionNodeHealthStatus(ctx context.Context, gatewayID string, nodeID int, fromStatus, toStatus domain.HealthStatus, expectedUpdatedAt time.Time) (bool, error) {
+	m.mu.Lock()
+	hook := m.onTransitionEnter
+	m.mu.Unlock()
+	if hook != nil {
+		hook(gatewayID, nodeID, expectedUpdatedAt)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := gatewayID + ":" + strconv.Itoa(nodeID)
+	m.transitions = append(m.transitions, key+":"+string(fromStatus)+"->"+string(toStatus))
+	cur, ok := m.nodeHealth[key]
+	if !ok || cur != fromStatus {
+		return false, nil
+	}
+	curTS, okTS := m.nodeHealthUpdatedAt[key]
+	if expectedUpdatedAt.IsZero() || !okTS || !curTS.Equal(expectedUpdatedAt.UTC()) {
+		return false, nil
+	}
+	m.nextHealthTS = m.nextHealthTS.Add(time.Millisecond)
+	m.nodeHealth[key] = toStatus
+	m.nodeHealthUpdatedAt[key] = m.nextHealthTS
+	return true, nil
 }
 
 func (m *mockJoinRequestStorage) RejectRequestWithDetails(ctx context.Context, id int64) (*domain.DeviceJoinRequest, error) {
@@ -325,6 +386,33 @@ func TestJoinRequestHandler_RBAC_Table(t *testing.T) {
 		}
 	})
 
+	t.Run("functional: approve node_id conflict returns 409 NODE_ID_CONFLICT", func(t *testing.T) {
+		store.requests[98] = &domain.DeviceJoinRequest{ID: 98, Status: "PENDING"}
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/devices/requests/98/approve", strings.NewReader(`{"node_id":5}`))
+		req.Header.Set("Authorization", "Bearer admin-tok")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("expected 409, got %d (body: %s)", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "NODE_ID_CONFLICT") {
+			t.Fatalf("expected NODE_ID_CONFLICT code, got %s", rec.Body.String())
+		}
+	})
+
+	t.Run("functional: approve invalid node_id returns 400 INVALID_NODE_ID", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/devices/requests/1/approve", strings.NewReader(`{"node_id":255}`))
+		req.Header.Set("Authorization", "Bearer admin-tok")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400, got %d (body: %s)", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "INVALID_NODE_ID") {
+			t.Fatalf("expected INVALID_NODE_ID code, got %s", rec.Body.String())
+		}
+	})
+
 	t.Run("functional: reject not found returns 404", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/devices/requests/999/reject", nil)
 		req.Header.Set("Authorization", "Bearer admin-tok")
@@ -390,4 +478,232 @@ func TestJoinRequestHandler_RBAC_Table(t *testing.T) {
 			t.Fatalf("expected status REJECTED, got %s", store.requests[2].Status)
 		}
 	})
+}
+
+type testHandshakeTimer struct {
+	mu      sync.Mutex
+	stopped bool
+	delay   time.Duration
+	fn      func()
+}
+
+func (t *testHandshakeTimer) Stop() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	wasActive := !t.stopped
+	t.stopped = true
+	return wasActive
+}
+
+func (t *testHandshakeTimer) isStopped() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.stopped
+}
+
+func (t *testHandshakeTimer) fire() {
+	t.mu.Lock()
+	stopped := t.stopped
+	fn := t.fn
+	t.mu.Unlock()
+	if !stopped && fn != nil {
+		fn()
+	}
+}
+
+func TestJoinRequestHandler_ApproveStartsWaitingAnd30sTimeout(t *testing.T) {
+	store := newMockJoinRequestStorage()
+	pub := &mockDownlinkPublisher{}
+	auth := api.NewStaticAuthenticator(map[string]api.Role{
+		"admin-tok": api.RoleAdmin,
+	})
+
+	var mu sync.Mutex
+	var timers []*testHandshakeTimer
+	tracker := presence.NewTracker(presence.WithAfterFunc(func(d time.Duration, f func()) presence.HandshakeTimer {
+		tm := &testHandshakeTimer{delay: d, fn: f}
+		mu.Lock()
+		timers = append(timers, tm)
+		mu.Unlock()
+		return tm
+	}))
+
+	handler := api.NewJoinRequestHandler(store, pub, auth)
+	handler.SetPresenceTracker(tracker)
+	mux := http.NewServeMux()
+	handler.RegisterRoutes(mux)
+
+	// 1. Approve sets WAITING in DB and tracker, starts 30s timer, publishes join-grant
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/devices/requests/1/approve", nil)
+	req.Header.Set("Authorization", "Bearer admin-tok")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	st, ok := tracker.GetNodeHandshakeStatus("gw01", 10)
+	if !ok || st != domain.HealthStatusWaiting {
+		t.Fatalf("expected tracker status (WAITING, true), got (%q, %v)", st, ok)
+	}
+	if tracker.IsNodeOnline("gw01", 10) {
+		t.Fatalf("expected node 10 not to be online while WAITING")
+	}
+	if store.nodeHealth["gw01:10"] != domain.HealthStatusWaiting {
+		t.Fatalf("expected DB node_health WAITING, got %q", store.nodeHealth["gw01:10"])
+	}
+	if len(pub.published) != 1 || pub.published[0] != "gw01:001122334455" {
+		t.Fatalf("expected join-grant downlink published, got %+v", pub.published)
+	}
+
+	mu.Lock()
+	if len(timers) != 1 || timers[0].delay != 30*time.Second {
+		mu.Unlock()
+		t.Fatalf("expected 1 timer with 30s timeout, got %d", len(timers))
+	}
+	firstTimer := timers[0]
+	mu.Unlock()
+
+	// 2. Fire 30s timeout -> transitions tracker and DB to HANDSHAKE_FAIL
+	firstTimer.fire()
+
+	st, ok = tracker.GetNodeHandshakeStatus("gw01", 10)
+	if !ok || st != domain.HealthStatusHandshakeFail {
+		t.Fatalf("expected tracker status (HANDSHAKE_FAIL, true), got (%q, %v)", st, ok)
+	}
+	if store.nodeHealth["gw01:10"] != domain.HealthStatusHandshakeFail {
+		t.Fatalf("expected DB node_health HANDSHAKE_FAIL after timeout, got %q", store.nodeHealth["gw01:10"])
+	}
+
+	// 3. Re-approve resets to WAITING, reuses same node_id 10, schedules new 30s timer; completing handshake stops it
+	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/devices/requests/1/approve", nil)
+	req2.Header.Set("Authorization", "Bearer admin-tok")
+	rec2 := httptest.NewRecorder()
+	mux.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK on re-approve, got %d", rec2.Code)
+	}
+
+	// Re-approve again while secondTimer is still active -> stops secondTimer and schedules thirdTimer
+	req3 := httptest.NewRequest(http.MethodPost, "/api/v1/devices/requests/1/approve", nil)
+	req3.Header.Set("Authorization", "Bearer admin-tok")
+	rec3 := httptest.NewRecorder()
+	mux.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK on second re-approve, got %d", rec3.Code)
+	}
+
+	mu.Lock()
+	if len(timers) != 3 {
+		mu.Unlock()
+		t.Fatalf("expected 3 timers after re-approves, got %d", len(timers))
+	}
+	secondTimer := timers[1]
+	thirdTimer := timers[2]
+	mu.Unlock()
+
+	if !secondTimer.isStopped() {
+		t.Fatalf("expected prior active timer to be stopped on re-approve")
+	}
+
+	if res, _ := tracker.CompleteHandshake("gw01", 10); res != presence.HandshakeCompleted {
+		t.Fatalf("expected HandshakeCompleted, got %v", res)
+	}
+	if !thirdTimer.isStopped() {
+		t.Fatalf("expected third timer stopped after CompleteHandshake")
+	}
+	thirdTimer.fire()
+	if st, _ := tracker.GetNodeHandshakeStatus("gw01", 10); st != domain.HealthStatusOnline {
+		t.Fatalf("expected node 10 to stay ONLINE after stopped timer, got %q", st)
+	}
+}
+
+func TestJoinRequestHandler_ABAFencingPreventsStaleTimeoutClobberingReapprove(t *testing.T) {
+	store := newMockJoinRequestStorage()
+	pub := &mockDownlinkPublisher{}
+	auth := api.NewStaticAuthenticator(map[string]api.Role{
+		"admin-tok": api.RoleAdmin,
+	})
+
+	var mu sync.Mutex
+	var timers []*testHandshakeTimer
+	tracker := presence.NewTracker(presence.WithAfterFunc(func(d time.Duration, f func()) presence.HandshakeTimer {
+		tm := &testHandshakeTimer{delay: d, fn: f}
+		mu.Lock()
+		timers = append(timers, tm)
+		mu.Unlock()
+		return tm
+	}))
+
+	handler := api.NewJoinRequestHandler(store, pub, auth)
+	handler.SetPresenceTracker(tracker)
+	mux := http.NewServeMux()
+	handler.RegisterRoutes(mux)
+
+	// Generation 1 approve -> DB (WAITING, T1)
+	req1 := httptest.NewRequest(http.MethodPost, "/api/v1/devices/requests/1/approve", nil)
+	req1.Header.Set("Authorization", "Bearer admin-tok")
+	rec1 := httptest.NewRecorder()
+	mux.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("gen1 approve failed: %d %s", rec1.Code, rec1.Body.String())
+	}
+
+	store.mu.Lock()
+	t1 := store.nodeHealthUpdatedAt["gw01:10"]
+	store.mu.Unlock()
+
+	// Pause gen-1 timeout right after Tracker.mu is released, before DB update runs
+	enteredDB := make(chan time.Time, 1)
+	releaseDB := make(chan struct{})
+	store.mu.Lock()
+	store.onTransitionEnter = func(gatewayID string, nodeID int, expectedUpdatedAt time.Time) {
+		enteredDB <- expectedUpdatedAt
+		<-releaseDB
+	}
+	store.mu.Unlock()
+
+	doneTimeout := make(chan struct{})
+	go func() {
+		timers[0].fire()
+		close(doneTimeout)
+	}()
+
+	// Wait until gen-1 timeout callback is paused inside TransitionNodeHealthStatus
+	gotFenceTS := <-enteredDB
+	if !gotFenceTS.Equal(t1) {
+		t.Fatalf("expected gen-1 timeout to carry fence T1=%v, got %v", t1, gotFenceTS)
+	}
+
+	// Generation 2 re-approves while gen-1 DB write is still in flight -> DB becomes (WAITING, T2)
+	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/devices/requests/1/approve", nil)
+	req2.Header.Set("Authorization", "Bearer admin-tok")
+	rec2 := httptest.NewRecorder()
+	mux.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("gen2 re-approve failed: %d %s", rec2.Code, rec2.Body.String())
+	}
+
+	store.mu.Lock()
+	t2 := store.nodeHealthUpdatedAt["gw01:10"]
+	store.mu.Unlock()
+	if !t2.After(t1) {
+		t.Fatalf("expected monotonic T2 (%v) > T1 (%v)", t2, t1)
+	}
+
+	// Unblock gen-1's delayed DB write: it carries T1 and must match 0 rows against T2!
+	close(releaseDB)
+	<-doneTimeout
+
+	store.mu.Lock()
+	finalStatus := store.nodeHealth["gw01:10"]
+	finalTS := store.nodeHealthUpdatedAt["gw01:10"]
+	store.mu.Unlock()
+
+	if finalStatus != domain.HealthStatusWaiting {
+		t.Fatalf("ABA race clobbered gen-2 WAITING row to %q", finalStatus)
+	}
+	if !finalTS.Equal(t2) {
+		t.Fatalf("ABA race modified gen-2 updated_at: want %v, got %v", t2, finalTS)
+	}
 }

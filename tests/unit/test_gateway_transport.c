@@ -606,6 +606,49 @@ static void test_nvs_tls_cert_loading(void)
     printf("  [PASS] test_nvs_tls_cert_loading\n");
 }
 
+static void test_handshake_done_packet_and_heartbeat_publish(void)
+{
+    printf("  Testing handshake_done (0x03) binary packet layout and heartbeat publish...\n");
+
+    assert(HEARTBEAT_TYPE_HANDSHAKE_DONE == 0x03);
+    assert(sizeof(gateway_handshake_done_pkt_t) == 2U);
+
+    const gateway_handshake_done_pkt_t pkt = {
+        .type = HEARTBEAT_TYPE_HANDSHAKE_DONE,
+        .node_id = 42U,
+    };
+    const uint8_t *raw = (const uint8_t *)&pkt;
+    assert(raw[0] == 0x03U);
+    assert(raw[1] == 42U);
+
+    /* Calling while deinitialized must fail with ESP_ERR_INVALID_STATE */
+    assert(gateway_transport_deinit() == ESP_OK);
+    assert(gateway_transport_publish_heartbeat(raw, sizeof(pkt)) == ESP_ERR_INVALID_STATE);
+
+    gateway_transport_config_t cfg = {
+        .gateway_id = "gw-a",
+        .wifi_ssid = "test-ssid",
+        .wifi_password = "test-password",
+        .wifi_max_retry = 5,
+        .broker_uri = "mqtts://192.168.1.50:8883",
+        .broker_ca_cert = k_test_ca_pem,
+        .client_cert = k_test_client_cert_pem,
+        .client_key = k_test_client_key_pem,
+        .disable_auto_connect = true,
+    };
+    assert(gateway_transport_init(&cfg) == ESP_OK);
+
+    uint32_t before = gateway_transport_get_queued_count();
+    assert(gateway_transport_publish_heartbeat(NULL, sizeof(pkt)) == ESP_ERR_INVALID_ARG);
+    assert(gateway_transport_publish_heartbeat(raw, 0U) == ESP_ERR_INVALID_ARG);
+    assert(gateway_transport_publish_heartbeat(raw, GATEWAY_TRANSPORT_MAX_PAYLOAD_LEN + 1U) == ESP_ERR_INVALID_ARG);
+    assert(gateway_transport_publish_heartbeat(raw, sizeof(pkt)) == ESP_OK);
+    assert(gateway_transport_get_queued_count() == before + 1U);
+
+    assert(gateway_transport_deinit() == ESP_OK);
+    printf("  [PASS] test_handshake_done_packet_and_heartbeat_publish\n");
+}
+
 int main(void)
 {
     printf("Running Gateway Transport Unit Tests (ESP-IDF v6.1 / WiFi Station & MQTT 5.0 mTLS)...\n");
@@ -621,6 +664,7 @@ int main(void)
     test_broker_uri_resolution();
     test_mqtt_mtls_fail_closed();
     test_nvs_tls_cert_loading();
+    test_handshake_done_packet_and_heartbeat_publish();
 
     printf("ALL Gateway Transport Unit Tests PASSED successfully.\n");
     return 0;

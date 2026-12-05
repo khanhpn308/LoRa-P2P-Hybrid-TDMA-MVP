@@ -273,9 +273,9 @@ func (h *MonitoringHandler) handleListNodes(w http.ResponseWriter, r *http.Reque
 	statusFilter := query.Get("status")
 	if statusFilter != "" {
 		switch statusFilter {
-		case "ONLINE", "OFFLINE", "UNSYNCED", "UNKNOWN":
+		case "ONLINE", "OFFLINE", "UNSYNCED", "UNKNOWN", "WAITING", "HANDSHAKE_FAIL":
 		default:
-			writeError(w, http.StatusUnprocessableEntity, "INVALID_STATUS", "status must be ONLINE, OFFLINE, UNSYNCED, or UNKNOWN")
+			writeError(w, http.StatusUnprocessableEntity, "INVALID_STATUS", "status must be ONLINE, OFFLINE, UNSYNCED, UNKNOWN, WAITING, or HANDSHAKE_FAIL")
 			return
 		}
 	}
@@ -310,12 +310,15 @@ func (h *MonitoringHandler) handleListNodes(w http.ResponseWriter, r *http.Reque
 	}
 
 	if h.presenceTracker != nil {
-		var filtered []domain.NodeSummary
+		filtered := make([]domain.NodeSummary, 0, len(page.Items))
 		for i := range page.Items {
 			page.Items[i].LastSeenAt = nil
-			if h.presenceTracker.IsNodeOnline(page.Items[i].NodeID) {
+			if hsStatus, ok := h.presenceTracker.GetNodeHandshakeStatus(page.Items[i].GatewayID, page.Items[i].NodeID); ok {
+				page.Items[i].Status = string(hsStatus)
+			} else if h.presenceTracker.IsNodeOnline(page.Items[i].GatewayID, page.Items[i].NodeID) {
 				page.Items[i].Status = "ONLINE"
-			} else {
+			} else if page.Items[i].Status != string(domain.HealthStatusWaiting) &&
+				page.Items[i].Status != string(domain.HealthStatusHandshakeFail) {
 				page.Items[i].Status = "OFFLINE"
 			}
 
@@ -415,6 +418,8 @@ func (h *MonitoringHandler) deleteGateway(ctx context.Context, gwID string) erro
 		}
 		if h.presenceTracker != nil {
 			h.presenceTracker.SetGatewayStatus(gwID, false)
+			h.presenceTracker.ClearGatewayNodes(gwID)
+			h.presenceTracker.CancelGatewayHandshakes(gwID)
 		}
 		if h.rfTracker != nil {
 			h.rfTracker.RemoveGateway(gwID)
@@ -488,6 +493,8 @@ func (h *MonitoringHandler) deleteGateway(ctx context.Context, gwID string) erro
 
 	if h.presenceTracker != nil {
 		h.presenceTracker.SetGatewayStatus(gwID, false)
+		h.presenceTracker.ClearGatewayNodes(gwID)
+		h.presenceTracker.CancelGatewayHandshakes(gwID)
 	}
 	if h.rfTracker != nil {
 		h.rfTracker.RemoveGateway(gwID)
@@ -665,7 +672,15 @@ func (h *MonitoringHandler) deleteNodeWithGateway(ctx context.Context, nodeID st
 	}
 
 	if h.presenceTracker != nil && targetNodeID > 0 {
-		h.presenceTracker.SetNodeStatus(targetNodeID, false)
+		if len(gwMap) > 0 {
+			for gid := range gwMap {
+				h.presenceTracker.SetNodeStatus(gid, targetNodeID, false)
+				h.presenceTracker.CancelHandshake(gid, targetNodeID)
+			}
+		} else {
+			h.presenceTracker.ClearNodeStatus(targetNodeID)
+			h.presenceTracker.CancelNodeHandshakes(targetNodeID)
+		}
 	}
 	if h.rfTracker != nil && targetNodeID > 0 {
 		h.rfTracker.RemoveNode(targetNodeID)

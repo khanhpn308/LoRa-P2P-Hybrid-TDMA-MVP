@@ -15,6 +15,7 @@ import (
 var (
 	ErrRequestNotFound   = errors.New("join request not found")
 	ErrNoAvailableNodeID = errors.New("no available node ID in range 1-254")
+	ErrNodeIDConflict    = errors.New("requested node ID conflicts with an existing assignment")
 )
 
 // JoinRequestStorage manages device join requests and approval state.
@@ -24,6 +25,16 @@ type JoinRequestStorage interface {
 	ApproveRequest(ctx context.Context, id int64, requestedNodeID *int) (*domain.DeviceJoinRequest, error)
 	RejectRequest(ctx context.Context, id int64) error
 	IsDeviceRegistered(ctx context.Context, mac string) (bool, error)
+}
+
+// NodeHandshakeStatusUpdater is an optional interface for atomic CAS transitions on node_health.health_status.
+type NodeHandshakeStatusUpdater interface {
+	TransitionNodeHealthStatus(ctx context.Context, gatewayID string, nodeID int, fromStatus, toStatus domain.HealthStatus, expectedUpdatedAt time.Time) (bool, error)
+}
+
+// NodeHealthStatusReader is an optional interface for querying persisted node_health.health_status.
+type NodeHealthStatusReader interface {
+	GetNodeHealthStatus(ctx context.Context, gatewayID string, nodeID int) (domain.HealthStatus, bool, error)
 }
 
 // PostgresJoinRequestStorage implements JoinRequestStorage with PostgreSQL.
@@ -177,6 +188,7 @@ func (s *PostgresJoinRequestStorage) ListPendingRequests(ctx context.Context) ([
 }
 
 // ApproveRequest approves a join request, assigns an available node_id, and registers the node in node_health and devices.
+// The returned DeviceJoinRequest.UpdatedAt carries the strictly monotonic node_health.updated_at ABA fence token.
 func (s *PostgresJoinRequestStorage) ApproveRequest(ctx context.Context, id int64, requestedNodeID *int) (*domain.DeviceJoinRequest, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -187,36 +199,78 @@ func (s *PostgresJoinRequestStorage) ApproveRequest(ctx context.Context, id int6
 	}()
 
 	const selReq = `
-		SELECT id, device_mac, gateway_id, status
+		SELECT id, device_mac, gateway_id, status, assigned_node_id
 		FROM device_join_requests
 		WHERE id = $1
 		FOR UPDATE;
 	`
 	var r domain.DeviceJoinRequest
-	if err := tx.QueryRowContext(ctx, selReq, id).Scan(&r.ID, &r.DeviceMAC, &r.GatewayID, &r.Status); err != nil {
+	var existingAssigned sql.NullInt64
+	if err := tx.QueryRowContext(ctx, selReq, id).Scan(&r.ID, &r.DeviceMAC, &r.GatewayID, &r.Status, &existingAssigned); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrRequestNotFound
 		}
 		return nil, fmt.Errorf("query join request: %w", err)
 	}
 
-	// Determine node_id
+	// Serialize per-gateway slot occupancy checks and node_id assignment across concurrent approvals.
+	const lockGateway = `SELECT pg_advisory_xact_lock(hashtext($1));`
+	if _, err := tx.ExecContext(ctx, lockGateway, r.GatewayID); err != nil {
+		return nil, fmt.Errorf("acquire gateway approval lock: %w", err)
+	}
+
+	hasExistingSlot := r.Status == "APPROVED" && existingAssigned.Valid && existingAssigned.Int64 >= 1 && existingAssigned.Int64 <= 254
+	existingSlot := int(existingAssigned.Int64)
+
+	// Determine node_id safely: reuse existing slot on re-approve, and reject conflicting/occupied requests.
 	nodeID := 0
-	if requestedNodeID != nil && *requestedNodeID > 0 && *requestedNodeID <= 254 {
-		nodeID = *requestedNodeID
+	if requestedNodeID != nil {
+		if *requestedNodeID < 1 || *requestedNodeID > 254 {
+			return nil, fmt.Errorf("%w: %d", domain.ErrInvalidHealthNodeID, *requestedNodeID)
+		}
+		if hasExistingSlot {
+			if *requestedNodeID != existingSlot {
+				return nil, fmt.Errorf("%w: request %d already assigned node_id %d", ErrNodeIDConflict, id, existingSlot)
+			}
+			nodeID = existingSlot
+		} else {
+			const checkSlotOccupied = `
+				SELECT 1 FROM node_health WHERE gateway_id = $1 AND node_id = $2
+				UNION ALL
+				SELECT 1 FROM device_join_requests WHERE gateway_id = $1 AND assigned_node_id = $2 AND status = 'APPROVED' AND id <> $3
+				LIMIT 1;
+			`
+			var occupied int
+			err := tx.QueryRowContext(ctx, checkSlotOccupied, r.GatewayID, *requestedNodeID, id).Scan(&occupied)
+			if err == nil {
+				return nil, fmt.Errorf("%w: gateway %s node_id %d is already occupied", ErrNodeIDConflict, r.GatewayID, *requestedNodeID)
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return nil, fmt.Errorf("check requested node_id occupancy: %w", err)
+			}
+			nodeID = *requestedNodeID
+		}
+	} else if hasExistingSlot {
+		nodeID = existingSlot
 	} else {
-		// Find smallest available node_id not yet assigned in node_health for this gateway
+		// Find smallest available node_id not yet occupied in node_health or APPROVED device_join_requests for this gateway.
 		const findSlot = `
 			SELECT s.id
 			FROM generate_series(1, 254) AS s(id)
 			WHERE s.id NOT IN (
 				SELECT node_id FROM node_health WHERE gateway_id = $1
+				UNION
+				SELECT assigned_node_id FROM device_join_requests
+				WHERE gateway_id = $1 AND status = 'APPROVED' AND assigned_node_id IS NOT NULL
 			)
 			ORDER BY s.id ASC
 			LIMIT 1;
 		`
 		if err := tx.QueryRowContext(ctx, findSlot, r.GatewayID).Scan(&nodeID); err != nil {
-			return nil, ErrNoAvailableNodeID
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, ErrNoAvailableNodeID
+			}
+			return nil, fmt.Errorf("find available node_id: %w", err)
 		}
 	}
 
@@ -224,26 +278,43 @@ func (s *PostgresJoinRequestStorage) ApproveRequest(ctx context.Context, id int6
 	const updateReq = `
 		UPDATE device_join_requests
 		SET status = 'APPROVED', assigned_node_id = $1, updated_at = CURRENT_TIMESTAMP
-		WHERE id = $2
-		RETURNING updated_at;
+		WHERE id = $2;
 	`
-	var updatedAt time.Time
-	if err := tx.QueryRowContext(ctx, updateReq, nodeID, id).Scan(&updatedAt); err != nil {
+	if _, err := tx.ExecContext(ctx, updateReq, nodeID, id); err != nil {
 		return nil, fmt.Errorf("update request status: %w", err)
 	}
 
-	// Upsert into node_health
-	const upsertHealth = `
-		INSERT INTO node_health (
-			gateway_id, node_id, session_sel, frame_counter, maint_seq, status_flags,
-			pending_event_count, health_status, updated_at
-		) VALUES ($1, $2, 0, 0, 0, 0, 0, 'ONLINE', CURRENT_TIMESTAMP)
-		ON CONFLICT (gateway_id, node_id) DO UPDATE SET
-			health_status = 'ONLINE',
-			updated_at = CURRENT_TIMESTAMP;
-	`
-	if _, err := tx.ExecContext(ctx, upsertHealth, r.GatewayID, nodeID); err != nil {
-		return nil, fmt.Errorf("upsert node_health: %w", err)
+	// Write node_health in WAITING state and obtain the strictly monotonic updated_at ABA fence token.
+	var healthUpdatedAt time.Time
+	if hasExistingSlot {
+		const upsertHealth = `
+			INSERT INTO node_health (
+				gateway_id, node_id, session_sel, frame_counter, maint_seq, status_flags,
+				pending_event_count, health_status, updated_at
+			) VALUES ($1, $2, 0, 0, 0, 0, 0, 'WAITING', clock_timestamp())
+			ON CONFLICT (gateway_id, node_id) DO UPDATE SET
+				health_status = 'WAITING',
+				updated_at = GREATEST(clock_timestamp(), node_health.updated_at + INTERVAL '1 microsecond')
+			RETURNING updated_at;
+		`
+		if err := tx.QueryRowContext(ctx, upsertHealth, r.GatewayID, nodeID).Scan(&healthUpdatedAt); err != nil {
+			return nil, fmt.Errorf("upsert node_health: %w", err)
+		}
+	} else {
+		const insertHealth = `
+			INSERT INTO node_health (
+				gateway_id, node_id, session_sel, frame_counter, maint_seq, status_flags,
+				pending_event_count, health_status, updated_at
+			) VALUES ($1, $2, 0, 0, 0, 0, 0, 'WAITING', clock_timestamp())
+			ON CONFLICT (gateway_id, node_id) DO NOTHING
+			RETURNING updated_at;
+		`
+		if err := tx.QueryRowContext(ctx, insertHealth, r.GatewayID, nodeID).Scan(&healthUpdatedAt); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, fmt.Errorf("%w: gateway %s node_id %d already exists in node_health", ErrNodeIDConflict, r.GatewayID, nodeID)
+			}
+			return nil, fmt.Errorf("insert node_health: %w", err)
+		}
 	}
 
 	// Ensure device is active in devices table
@@ -272,7 +343,7 @@ func (s *PostgresJoinRequestStorage) ApproveRequest(ctx context.Context, id int6
 
 	r.Status = "APPROVED"
 	r.AssignedNodeID = &nodeID
-	r.UpdatedAt = updatedAt.UTC()
+	r.UpdatedAt = healthUpdatedAt.UTC()
 	return &r, nil
 }
 
@@ -340,4 +411,78 @@ func (s *PostgresJoinRequestStorage) IsDeviceRegistered(ctx context.Context, mac
 		return false, fmt.Errorf("failed to query device registration: %w", err)
 	}
 	return true, nil
+}
+
+func isValidHealthStatus(status domain.HealthStatus) bool {
+	switch status {
+	case domain.HealthStatusOnline, domain.HealthStatusOffline, domain.HealthStatusUnknown,
+		domain.HealthStatusWaiting, domain.HealthStatusHandshakeFail:
+		return true
+	default:
+		return false
+	}
+}
+
+// TransitionNodeHealthStatus atomically transitions node_health.health_status from fromStatus to toStatus via SQL CAS
+// fenced by the exact expectedUpdatedAt timestamp of the handshake attempt to prevent ABA races.
+func (s *PostgresJoinRequestStorage) TransitionNodeHealthStatus(ctx context.Context, gatewayID string, nodeID int, fromStatus, toStatus domain.HealthStatus, expectedUpdatedAt time.Time) (bool, error) {
+	if !domain.GatewayIDPattern.MatchString(gatewayID) {
+		return false, fmt.Errorf("%w: '%s'", domain.ErrInvalidGatewayID, gatewayID)
+	}
+	if nodeID < 1 || nodeID > 254 {
+		return false, fmt.Errorf("%w: %d", domain.ErrInvalidHealthNodeID, nodeID)
+	}
+	if !isValidHealthStatus(fromStatus) {
+		return false, fmt.Errorf("%w: '%s'", domain.ErrInvalidHealthStatus, fromStatus)
+	}
+	if !isValidHealthStatus(toStatus) {
+		return false, fmt.Errorf("%w: '%s'", domain.ErrInvalidHealthStatus, toStatus)
+	}
+	if expectedUpdatedAt.IsZero() {
+		return false, errors.New("expected updated_at fence timestamp is required")
+	}
+
+	const query = `
+		UPDATE node_health
+		SET health_status = $1,
+		    updated_at = GREATEST(clock_timestamp(), updated_at + INTERVAL '1 microsecond')
+		WHERE gateway_id = $2
+		  AND node_id = $3
+		  AND health_status = $4
+		  AND updated_at = $5;
+	`
+	res, err := s.db.ExecContext(ctx, query, string(toStatus), gatewayID, nodeID, string(fromStatus), expectedUpdatedAt.UTC())
+	if err != nil {
+		return false, fmt.Errorf("transition node health status: %w", err)
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("transition node health status rows affected: %w", err)
+	}
+	return rows > 0, nil
+}
+
+// GetNodeHealthStatus queries the persisted node_health.health_status for (gatewayID, nodeID).
+func (s *PostgresJoinRequestStorage) GetNodeHealthStatus(ctx context.Context, gatewayID string, nodeID int) (domain.HealthStatus, bool, error) {
+	if !domain.GatewayIDPattern.MatchString(gatewayID) {
+		return "", false, fmt.Errorf("%w: '%s'", domain.ErrInvalidGatewayID, gatewayID)
+	}
+	if nodeID < 1 || nodeID > 254 {
+		return "", false, fmt.Errorf("%w: %d", domain.ErrInvalidHealthNodeID, nodeID)
+	}
+
+	const query = `
+		SELECT health_status
+		FROM node_health
+		WHERE gateway_id = $1 AND node_id = $2;
+	`
+	var status string
+	err := s.db.QueryRowContext(ctx, query, gatewayID, nodeID).Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("query node health status: %w", err)
+	}
+	return domain.HealthStatus(status), true, nil
 }

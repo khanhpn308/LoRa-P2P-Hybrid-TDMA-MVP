@@ -256,12 +256,12 @@ func (s *GatewayStatusSubscriber) Start(ctx context.Context) error {
 	return nil
 }
 
-// handleHeartbeatMessage processes Type 1 (Gateway Heartbeat) and Type 2 (Node Liveness Bitmap).
+// handleHeartbeatMessage processes Type 1 (Gateway Heartbeat), Type 2 (Node Liveness Bitmap), and Type 3 (Handshake Done).
 func (s *GatewayStatusSubscriber) handleHeartbeatMessage(client paho.Client, msg paho.Message) {
 	topic := msg.Topic()
 	payload := msg.Payload()
 	matches := heartbeatTopicPattern.FindStringSubmatch(topic)
-	if len(matches) < 2 || len(payload) < 2 {
+	if len(matches) < 2 || len(payload) < 1 {
 		return
 	}
 	gwID := matches[1]
@@ -291,6 +291,9 @@ func (s *GatewayStatusSubscriber) handleHeartbeatMessage(client paho.Client, msg
 			}
 		}
 	case 0x02: // Type 2: Node Liveness Bitmap
+		if len(payload) < 2 {
+			return
+		}
 		nodeCount := int(payload[1])
 		bitmapLen := (nodeCount + 7) / 8
 		if len(payload) >= 2+bitmapLen {
@@ -299,6 +302,48 @@ func (s *GatewayStatusSubscriber) handleHeartbeatMessage(client paho.Client, msg
 				s.presenceTracker.ApplyNodeBitmap(gwID, nodeCount, bitmapBytes)
 			}
 			log.Printf("[MQTT Subscriber] Gateway %s applied Node Liveness Bitmap: N=%d, bytes=%x", gwID, nodeCount, bitmapBytes)
+		}
+	case 0x03: // Type 3: Handshake Done (exact 2 bytes: [0x03, node_id])
+		if len(payload) != 2 {
+			log.Printf("[MQTT Subscriber] Rejecting malformed handshake_done from %s: invalid length=%d (expected 2)", gwID, len(payload))
+			return
+		}
+		nodeID := int(payload[1])
+		if nodeID < 1 || nodeID > 254 {
+			log.Printf("[MQTT Subscriber] Rejecting handshake_done from %s: invalid node_id=%d", gwID, nodeID)
+			return
+		}
+		if s.presenceTracker == nil {
+			log.Printf("[MQTT Subscriber] Ignoring handshake_done from %s for node_id=%d: presence tracker nil", gwID, nodeID)
+			return
+		}
+		res, attemptUpdatedAt := s.presenceTracker.CompleteHandshake(gwID, nodeID)
+		switch res {
+		case presence.HandshakeCompleted:
+			log.Printf("[MQTT Subscriber] Handshake completed: gw=%s node_id=%d -> ONLINE", gwID, nodeID)
+			if updater, ok := s.joinReqStore.(storage.NodeHandshakeStatusUpdater); ok {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				updated, err := updater.TransitionNodeHealthStatus(
+					ctx,
+					gwID,
+					nodeID,
+					domain.HealthStatusWaiting,
+					domain.HealthStatusOnline,
+					attemptUpdatedAt,
+				)
+				if err != nil {
+					log.Printf("[MQTT Subscriber] Failed to persist ONLINE after handshake_done for gw=%s node_id=%d: %v", gwID, nodeID, err)
+				} else if !updated {
+					log.Printf("[MQTT Subscriber] CAS WAITING->ONLINE matched 0 rows for gw=%s node_id=%d", gwID, nodeID)
+				}
+			}
+		case presence.HandshakeAlreadyOnline:
+			log.Printf("[MQTT Subscriber] Duplicate handshake_done ignored (already ONLINE): gw=%s node_id=%d", gwID, nodeID)
+		case presence.HandshakeRejectedTimeout:
+			log.Printf("[MQTT Subscriber] Late handshake_done rejected (already HANDSHAKE_FAIL): gw=%s node_id=%d", gwID, nodeID)
+		default:
+			log.Printf("[MQTT Subscriber] Unmatched handshake_done rejected (not WAITING): gw=%s node_id=%d", gwID, nodeID)
 		}
 	default:
 		log.Printf("[MQTT Subscriber] Unknown heartbeat packet type 0x%02X from %s", msgType, gwID)
@@ -460,7 +505,7 @@ func (s *GatewayStatusSubscriber) handleAlertMessage(client paho.Client, msg pah
 
 	// Update ephemeral node presence in RAM (0 disk writes)
 	if s.presenceTracker != nil {
-		s.presenceTracker.SetNodeStatus(nodeID, true)
+		s.presenceTracker.SetNodeStatus(gwID, nodeID, true)
 	}
 
 	// Ingest optional RF metrics from alert envelope (Issue #392 / #393)
@@ -584,13 +629,49 @@ func (s *GatewayStatusSubscriber) handleJoinMessage(client paho.Client, msg paho
 			isNew = (saved != nil && saved.CreatedAt.Equal(saved.UpdatedAt))
 		}
 
-		// Already approved device: auto re-dispatch join-grant without sending join-wait or broadcasting UI request
+		// Already approved device: fail closed if node handshake failed (requires explicit admin re-approve);
+		// otherwise auto re-dispatch join-grant without sending join-wait or broadcasting UI request.
 		if saved != nil && saved.Status == "APPROVED" {
 			if saved.AssignedNodeID != nil && *saved.AssignedNodeID > 0 && *saved.AssignedNodeID <= 254 {
-				if err := s.PublishJoinGrant(ctx, gwID, mac, *saved.AssignedNodeID); err != nil {
+				nodeID := *saved.AssignedNodeID
+				hsTracked := false
+				if s.presenceTracker != nil {
+					if hsStatus, ok := s.presenceTracker.GetNodeHandshakeStatus(gwID, nodeID); ok {
+						hsTracked = true
+						if hsStatus == domain.HealthStatusHandshakeFail {
+							log.Printf("[MQTT Subscriber] Refusing auto re-dispatch join-grant for gw=%s mac=%s node_id=%d: status is HANDSHAKE_FAIL (explicit admin re-approve required)", gwID, mac, nodeID)
+							return
+						}
+					}
+				}
+				if !hsTracked {
+					if reader, ok := s.joinReqStore.(storage.NodeHealthStatusReader); ok {
+						dbStatus, found, err := reader.GetNodeHealthStatus(ctx, gwID, nodeID)
+						if err != nil {
+							log.Printf("[MQTT Subscriber] Refusing auto re-dispatch join-grant for gw=%s mac=%s node_id=%d: failed to check node_health status: %v", gwID, mac, nodeID, err)
+							return
+						}
+						if found && dbStatus == domain.HealthStatusHandshakeFail {
+							log.Printf("[MQTT Subscriber] Refusing auto re-dispatch join-grant for gw=%s mac=%s node_id=%d: persisted status is HANDSHAKE_FAIL (explicit admin re-approve required)", gwID, mac, nodeID)
+							return
+						}
+					} else if s.eventStore != nil {
+						health, err := s.eventStore.GetNodeHealth(ctx, gwID, uint8(nodeID))
+						if err != nil && !errors.Is(err, storage.ErrHealthNotFound) {
+							log.Printf("[MQTT Subscriber] Refusing auto re-dispatch join-grant for gw=%s mac=%s node_id=%d: failed to query node_health: %v", gwID, mac, nodeID, err)
+							return
+						}
+						if health != nil && health.HealthStatus == domain.HealthStatusHandshakeFail {
+							log.Printf("[MQTT Subscriber] Refusing auto re-dispatch join-grant for gw=%s mac=%s node_id=%d: persisted status is HANDSHAKE_FAIL (explicit admin re-approve required)", gwID, mac, nodeID)
+							return
+						}
+					}
+				}
+
+				if err := s.PublishJoinGrant(ctx, gwID, mac, nodeID); err != nil {
 					log.Printf("[MQTT Subscriber] Warning: failed to auto re-dispatch join-grant downlink: %v", err)
 				} else {
-					log.Printf("[MQTT Subscriber] Auto re-dispatched join grant downlink: gw=%s mac=%s node_id=%d", gwID, mac, *saved.AssignedNodeID)
+					log.Printf("[MQTT Subscriber] Auto re-dispatched join grant downlink: gw=%s mac=%s node_id=%d", gwID, mac, nodeID)
 				}
 			} else {
 				log.Printf("[MQTT Subscriber] Warning: approved join request missing valid assigned_node_id: gw=%s mac=%s", gwID, mac)
