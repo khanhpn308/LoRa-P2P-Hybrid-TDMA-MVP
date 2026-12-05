@@ -578,6 +578,44 @@ def _write_secure_file(path: Path, data: bytes, mode: int = 0o600) -> None:
         handle.write(data)
 
 
+def _secure_wipe_temp_file(path: Path) -> None:
+    """Zero-overwrite and unlink a temporary regular non-symlink file without following symlinks."""
+    try:
+        if path.is_symlink():
+            return
+        flags = os.O_WRONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            fd = os.open(str(path), flags)
+        except FileNotFoundError:
+            return
+        is_regular = False
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return
+            is_regular = True
+            remaining = st.st_size
+            zero_chunk = b"\x00" * 65536
+            while remaining > 0:
+                to_write = zero_chunk if remaining >= len(zero_chunk) else zero_chunk[:remaining]
+                written = os.write(fd, to_write)
+                if written <= 0:
+                    raise OSError(f"Short write while wiping {path}")
+                remaining -= written
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if is_regular and not path.is_symlink():
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+    except OSError:
+        pass
+
+
 def synthesize_nvs_partition(
     device_mac: str,
     k_join_hex: str,
@@ -617,21 +655,25 @@ def synthesize_nvs_partition(
                 os.chmod(tmpdir, 0o700)
                 tmp_csv = Path(tmpdir) / "credentials.csv"
                 tmp_bin = Path(tmpdir) / "credentials.bin"
-                _write_secure_file(tmp_csv, csv_content.encode("utf-8"), mode=0o600)
+                try:
+                    _write_secure_file(tmp_csv, csv_content.encode("utf-8"), mode=0o600)
 
-                if " -m " in tool_cmd:
-                    python_exe, mod_part = tool_cmd.split(" -m ", 1)
-                    cmd = [python_exe, "-m", mod_part, "generate", str(tmp_csv), str(tmp_bin), hex(partition_size)]
-                else:
-                    cmd = [sys.executable, tool_cmd, "generate", str(tmp_csv), str(tmp_bin), hex(partition_size)]
+                    if " -m " in tool_cmd:
+                        python_exe, mod_part = tool_cmd.split(" -m ", 1)
+                        cmd = [python_exe, "-m", mod_part, "generate", str(tmp_csv), str(tmp_bin), hex(partition_size)]
+                    else:
+                        cmd = [sys.executable, tool_cmd, "generate", str(tmp_csv), str(tmp_bin), hex(partition_size)]
 
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False, umask=0o077)
-                if proc.returncode == 0 and tmp_bin.is_file():
-                    bin_data = tmp_bin.read_bytes()
-                    tool_used = True
-                    if output_bin:
-                        _write_secure_file(output_bin, bin_data, mode=0o600)
-                    return bin_data
+                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False, umask=0o077)
+                    if proc.returncode == 0 and tmp_bin.is_file():
+                        bin_data = tmp_bin.read_bytes()
+                        tool_used = True
+                        if output_bin:
+                            _write_secure_file(output_bin, bin_data, mode=0o600)
+                        return bin_data
+                finally:
+                    _secure_wipe_temp_file(tmp_csv)
+                    _secure_wipe_temp_file(tmp_bin)
 
     # Fallback to pure-Python synthesizer (default and fully compatible)
     writer = NVSV2PartitionWriter(partition_size=partition_size)
@@ -707,34 +749,38 @@ def synthesize_gateway_tls_partition(
                 cert_p = tmp_dir / "cert.bin"
                 key_p = tmp_dir / "key.bin"
                 gw_p = tmp_dir / "gw.bin"
-                _write_secure_file(gw_p, clean_gw_id.encode("utf-8") + b"\x00", mode=0o600)
-                _write_secure_file(ca_p, ca_bytes + b"\x00", mode=0o600)
-                _write_secure_file(cert_p, cert_bytes + b"\x00", mode=0o600)
-                _write_secure_file(key_p, key_bytes + b"\x00", mode=0o600)
+                try:
+                    _write_secure_file(gw_p, clean_gw_id.encode("utf-8") + b"\x00", mode=0o600)
+                    _write_secure_file(ca_p, ca_bytes + b"\x00", mode=0o600)
+                    _write_secure_file(cert_p, cert_bytes + b"\x00", mode=0o600)
+                    _write_secure_file(key_p, key_bytes + b"\x00", mode=0o600)
 
-                csv_lines = [
-                    "key,type,encoding,value",
-                    "nvs_tls,namespace,,",
-                    f"gateway_id,file,binary,{gw_p}",
-                    f"ca_cert,file,binary,{ca_p}",
-                    f"client_cert,file,binary,{cert_p}",
-                    f"client_key,file,binary,{key_p}",
-                    "",
-                ]
-                _write_secure_file(tmp_csv, "\n".join(csv_lines).encode("utf-8"), mode=0o600)
+                    csv_lines = [
+                        "key,type,encoding,value",
+                        "nvs_tls,namespace,,",
+                        f"gateway_id,file,binary,{gw_p}",
+                        f"ca_cert,file,binary,{ca_p}",
+                        f"client_cert,file,binary,{cert_p}",
+                        f"client_key,file,binary,{key_p}",
+                        "",
+                    ]
+                    _write_secure_file(tmp_csv, "\n".join(csv_lines).encode("utf-8"), mode=0o600)
 
-                if " -m " in tool_cmd:
-                    python_exe, mod_part = tool_cmd.split(" -m ", 1)
-                    cmd = [python_exe, "-m", mod_part, "generate", str(tmp_csv), str(tmp_bin), hex(partition_size)]
-                else:
-                    cmd = [sys.executable, tool_cmd, "generate", str(tmp_csv), str(tmp_bin), hex(partition_size)]
+                    if " -m " in tool_cmd:
+                        python_exe, mod_part = tool_cmd.split(" -m ", 1)
+                        cmd = [python_exe, "-m", mod_part, "generate", str(tmp_csv), str(tmp_bin), hex(partition_size)]
+                    else:
+                        cmd = [sys.executable, tool_cmd, "generate", str(tmp_csv), str(tmp_bin), hex(partition_size)]
 
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False, umask=0o077)
-                if proc.returncode == 0 and tmp_bin.is_file():
-                    bin_data = tmp_bin.read_bytes()
-                    if output_bin:
-                        _write_secure_file(output_bin, bin_data, mode=0o600)
-                    return bin_data
+                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False, umask=0o077)
+                    if proc.returncode == 0 and tmp_bin.is_file():
+                        bin_data = tmp_bin.read_bytes()
+                        if output_bin:
+                            _write_secure_file(output_bin, bin_data, mode=0o600)
+                        return bin_data
+                finally:
+                    for temp_file in (key_p, tmp_bin, tmp_csv, gw_p, ca_p, cert_p):
+                        _secure_wipe_temp_file(temp_file)
 
     writer = NVSV2PartitionWriter(partition_size=partition_size)
     bin_data = writer.synthesize_gateway_tls_partition(
@@ -885,6 +931,14 @@ def inspect_nvs_sec_partition(image: bytes | bytearray | memoryview) -> NVSSecIn
 
                 entry_crc = zlib.crc32(entry[8:32], zlib.crc32(entry[0:4], 0xFFFFFFFF)) & 0xFFFFFFFF
                 if stored_entry_crc != entry_crc:
+                    has_corrupt_entry = True
+                    slot += 1
+                    continue
+
+                if any(
+                    ((bitmap[(slot + sub) // 4] >> (((slot + sub) % 4) * 2)) & 0x03) != ENTRY_STATE_WRITTEN
+                    for sub in range(1, span)
+                ):
                     has_corrupt_entry = True
                     slot += 1
                     continue

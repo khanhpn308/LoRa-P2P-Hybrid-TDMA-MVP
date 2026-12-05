@@ -474,6 +474,47 @@ class TestCLIWorkflowAndArtifacts(unittest.TestCase):
         secure_wipe_file(tmp_path)
         self.assertFalse(tmp_path.exists())
 
+    def test_secure_wipe_file_refuses_symlink_and_preserves_target(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            victim = root / "victim.txt"
+            victim.write_bytes(b"DO_NOT_WIPE_VICTIM")
+            link = root / "secret_link.bin"
+            link.symlink_to(victim)
+
+            with self.assertLogs("provision_node", level="WARNING") as logs:
+                secure_wipe_file(link)
+
+            self.assertTrue(link.is_symlink())
+            self.assertTrue(victim.is_file())
+            self.assertEqual(victim.read_bytes(), b"DO_NOT_WIPE_VICTIM")
+            self.assertTrue(any("symlink" in msg.lower() for msg in logs.output))
+
+    def test_run_provisioning_rejects_preexisting_symlink_artifact_without_touching_victim(self):
+        for artifact_name in ("nvs_credentials_001122334455.bin", "nvs_sec_001122334455.csv"):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                outdir = root / "out"
+                outdir.mkdir()
+                victim = root / "victim.dat"
+                victim.write_bytes(b"PRECIOUS_VICTIM_CONTENT")
+                sym_artifact = outdir / artifact_name
+                sym_artifact.symlink_to(victim)
+
+                config = ProvisioningConfig(
+                    port=None,
+                    dry_run=True,
+                    mock_backend=True,
+                    mac="001122334455",
+                    outdir=outdir,
+                    keep_artifacts=False,
+                )
+                code = run_provisioning(config)
+
+                self.assertEqual(code, EXIT_ERROR)
+                self.assertTrue(sym_artifact.is_symlink())
+                self.assertEqual(victim.read_bytes(), b"PRECIOUS_VICTIM_CONTENT")
+
     def test_artifacts_retained_with_flag(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             outdir = Path(tmpdir) / "artifacts"
@@ -876,6 +917,61 @@ class TestNVSSecPartitionInspector(unittest.TestCase):
         self.assertEqual(res.node_join_counter, 53)
         self.assertEqual(res.join_counter, 53)
 
+    def test_continuation_slot_bad_bitmap_state_fails_closed_even_with_valid_crc(self):
+        base_img = synthesize_nvs_partition(
+            device_mac=self.mac,
+            k_join_hex=self.k_join,
+            join_counter=7,
+            k_beacon_hex=self.k_beacon,
+        )
+        # Verify slot 4 is k_join BLOB_DATA header (span=2) and slot 5 is its continuation payload slot
+        slot4_off = HEADER_SIZE + BITMAP_SIZE + 4 * ENTRY_SIZE
+        self.assertEqual(base_img[slot4_off + 1], ITEM_TYPE_BLOB_DATA)
+        self.assertEqual(base_img[slot4_off + 2], 2)
+        self.assertTrue(base_img[slot4_off + 8 : slot4_off + 24].startswith(b"k_join\x00"))
+
+        cont_slot = 5
+        bm_idx = HEADER_SIZE + (cont_slot // 4)
+        bm_shift = (cont_slot % 4) * 2
+
+        for bad_state in (0b01, ENTRY_STATE_ERASED):
+            mutated = bytearray(base_img)
+            mutated[bm_idx] = (mutated[bm_idx] & ~(0x03 << bm_shift)) | (bad_state << bm_shift)
+            res = inspect_nvs_sec_partition(mutated)
+            self.assertTrue(res.corrupt_or_unrecognized, f"Expected corrupt_or_unrecognized for state {bad_state:#04b}")
+            self.assertFalse(res.is_provisioned, f"Expected is_provisioned=False for state {bad_state:#04b}")
+            self.assertFalse(res.has_valid_k_join, f"Expected has_valid_k_join=False for state {bad_state:#04b}")
+
+    def test_synthesize_nvs_partition_external_tool_wipes_temp_files(self):
+        wiped_names: list[str] = []
+        real_wipe = __import__("tools.provisioning.nvs_generator", fromlist=["_secure_wipe_temp_file"])._secure_wipe_temp_file
+
+        def spy_wipe(path: Path) -> None:
+            wiped_names.append(path.name)
+            real_wipe(path)
+
+        def fake_ext_nvs_gen(cmd, **kwargs):
+            tmp_bin = Path(cmd[-2])
+            tmp_bin.write_bytes(b"\xaa" * DEFAULT_PARTITION_SIZE)
+            return MagicMock(returncode=0, stdout="OK", stderr="")
+
+        with (
+            patch("tools.provisioning.nvs_generator.subprocess.run", side_effect=fake_ext_nvs_gen),
+            patch("tools.provisioning.nvs_generator._secure_wipe_temp_file", side_effect=spy_wipe),
+        ):
+            data = synthesize_nvs_partition(
+                device_mac=self.mac,
+                k_join_hex=self.k_join,
+                join_counter=1,
+                k_beacon_hex=self.k_beacon,
+                use_external_tool=True,
+                nvs_tool_path="/usr/bin/fake_nvs_gen.py",
+            )
+
+        self.assertEqual(len(data), DEFAULT_PARTITION_SIZE)
+        self.assertIn("credentials.csv", wiped_names)
+        self.assertIn("credentials.bin", wiped_names)
+
 
 class TestFullFlashImageResolver(unittest.TestCase):
     """Test prebuilt full-flash resolution, path safety, and overlap checks."""
@@ -907,6 +1003,37 @@ class TestFullFlashImageResolver(unittest.TestCase):
             fa_path.write_text(json.dumps(data), encoding="utf-8")
             with self.assertRaises(ProvisioningError):
                 parse_flasher_args(build_dir)
+
+    def test_aliased_core_section_offsets_rejected_in_explicit_and_fallback_branches(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+
+            # Case 1: Explicit core sections aliasing the same offset
+            build_dir_explicit = _create_prebuilt_build_dir(root / "explicit", include_core_sections=True)
+            fa_explicit = build_dir_explicit / "flasher_args.json"
+            data_explicit = json.loads(fa_explicit.read_text(encoding="utf-8"))
+            data_explicit["partition-table"] = {
+                "offset": "0x1000",
+                "file": "bootloader/bootloader.bin",
+            }
+            fa_explicit.write_text(json.dumps(data_explicit), encoding="utf-8")
+            with self.assertRaises(ProvisioningError) as ctx_explicit:
+                parse_flasher_args(build_dir_explicit)
+            self.assertIn("distinct flash offsets", str(ctx_explicit.exception))
+
+            # Case 2: Fallback heuristic branch where a single entry matches both bootloader & partition
+            build_dir_fallback = _create_prebuilt_build_dir(root / "fallback", include_core_sections=False)
+            (build_dir_fallback / "bootloader_partition.bin").write_bytes(b"\xe9" * 512)
+            fa_fallback = build_dir_fallback / "flasher_args.json"
+            data_fallback = json.loads(fa_fallback.read_text(encoding="utf-8"))
+            data_fallback["flash_files"] = {
+                "0x1000": "bootloader_partition.bin",
+                "0x10000": "sensor_node.bin",
+            }
+            fa_fallback.write_text(json.dumps(data_fallback), encoding="utf-8")
+            with self.assertRaises(ProvisioningError) as ctx_fallback:
+                parse_flasher_args(build_dir_fallback)
+            self.assertIn("distinct flash offsets", str(ctx_fallback.exception))
 
     def test_path_traversal_and_symlink_escape_rejected(self):
         with tempfile.TemporaryDirectory() as tmpdir:

@@ -1094,6 +1094,39 @@ class TestGatewayDECSec01AndSCPFullFlash(unittest.TestCase):
 
             self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP_ME")
 
+    def test_external_tool_gateway_nvs_wipes_temp_secret_files_before_return(self):
+        ca_pem = make_synthetic_pem("CERTIFICATE", 300)
+        cert_pem = make_synthetic_pem("CERTIFICATE", 300)
+        key_pem = make_synthetic_pem("PRIVATE " + "KEY", 300)
+        wiped_names: list[str] = []
+        real_wipe = __import__("tools.provisioning.nvs_generator", fromlist=["_secure_wipe_temp_file"])._secure_wipe_temp_file
+
+        def spy_wipe(path: Path) -> None:
+            wiped_names.append(path.name)
+            real_wipe(path)
+
+        def fake_ext_nvs_gen(cmd, **kwargs):
+            tmp_bin = Path(cmd[-2])
+            tmp_bin.write_bytes(b"\xaa" * DEFAULT_PARTITION_SIZE)
+            return MagicMock(returncode=0, stdout="OK", stderr="")
+
+        with (
+            patch("tools.provisioning.nvs_generator.subprocess.run", side_effect=fake_ext_nvs_gen),
+            patch("tools.provisioning.nvs_generator._secure_wipe_temp_file", side_effect=spy_wipe),
+        ):
+            data = synthesize_gateway_tls_partition(
+                gateway_id="gw-a",
+                ca_cert_pem=ca_pem,
+                client_cert_pem=cert_pem,
+                client_key_pem=key_pem,
+                use_external_tool=True,
+                nvs_tool_path="/usr/bin/fake_nvs_gen.py",
+            )
+
+        self.assertEqual(len(data), DEFAULT_PARTITION_SIZE)
+        for expected_name in ("key.bin", "nvs_tls.bin", "nvs_tls.csv", "gw.bin", "ca.bin", "cert.bin"):
+            self.assertIn(expected_name, wiped_names)
+
 
 if __name__ == "__main__":
     unittest.main()

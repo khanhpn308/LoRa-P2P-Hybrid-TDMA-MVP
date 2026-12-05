@@ -21,6 +21,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -410,6 +411,12 @@ def parse_flasher_args(build_dir: Path) -> FlashImageSpec:
         core_offsets["partition-table"] = part_offs[0]
         core_offsets["app"] = app_offs[0]
 
+    if len(set(core_offsets.values())) != len(core_sections):
+        raise ProvisioningError(
+            f"flasher_args.json core sections {list(core_sections)} must have distinct flash offsets; "
+            f"got {', '.join(f'{k}=0x{v:x}' for k, v in core_offsets.items())}."
+        )
+
     sorted_segments = validate_no_segment_overlaps(list(resolved_map.items()))
     return FlashImageSpec(
         segments=sorted_segments,
@@ -511,15 +518,44 @@ def zeroize_memory(buf: bytearray | memoryview) -> None:
 
 
 def secure_wipe_file(file_path: Path) -> None:
-    """Securely overwrite file data with zeroes before deletion."""
+    """Securely overwrite regular file data with zeroes before deletion without following symlinks."""
     try:
-        if file_path.is_file():
-            size = file_path.stat().st_size
-            with open(file_path, "wb") as f:
-                f.write(b"\x00" * size)
-                f.flush()
-                os.fsync(f.fileno())
-            file_path.unlink()
+        if file_path.is_symlink():
+            logger.warning("Refusing to securely wipe symlink path %s", file_path)
+            return
+
+        flags = os.O_WRONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            fd = os.open(str(file_path), flags)
+        except FileNotFoundError:
+            return
+
+        is_regular = False
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                logger.warning("Refusing to securely wipe non-regular file %s", file_path)
+                return
+            is_regular = True
+            remaining = st.st_size
+            zero_chunk = b"\x00" * 65536
+            while remaining > 0:
+                to_write = zero_chunk if remaining >= len(zero_chunk) else zero_chunk[:remaining]
+                written = os.write(fd, to_write)
+                if written <= 0:
+                    raise OSError(f"Short write while wiping {file_path}")
+                remaining -= written
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+        if is_regular and not file_path.is_symlink():
+            try:
+                file_path.unlink()
+            except FileNotFoundError:
+                pass
     except OSError as exc:
         logger.warning("Failed secure wipe of file %s: %s", file_path, exc)
 
@@ -1078,6 +1114,10 @@ def run_provisioning(config: ProvisioningConfig) -> int:
 
         nvs_csv_path = work_dir / f"nvs_sec_{target_mac}.csv"
         nvs_bin_path = work_dir / f"nvs_credentials_{target_mac}.bin"
+        if nvs_csv_path.is_symlink() or nvs_bin_path.is_symlink():
+            raise ProvisioningError(
+                f"Refusing to overwrite pre-existing symlink artifact path in '{work_dir}'."
+            )
         created_files.extend([nvs_csv_path, nvs_bin_path])
 
         # 6. Synthesize NVS Partition Binary (ESP-IDF v6.1 Format)
