@@ -58,6 +58,8 @@ static jmp_buf        s_owner_yield_env;
 static uint32_t       s_owner_notify_count = 0U;
 static uint32_t       s_caller_notify_count = 0U;
 static uint32_t       s_owner_blocking_notify_wait_count = 0U;
+static uint32_t       s_queue_create_calls = 0U;
+static uint32_t       s_task_create_calls = 0U;
 
 static void mock_rtos_reset(void)
 {
@@ -69,6 +71,8 @@ static void mock_rtos_reset(void)
     s_owner_notify_count = 0U;
     s_caller_notify_count = 0U;
     s_owner_blocking_notify_wait_count = 0U;
+    s_queue_create_calls = 0U;
+    s_task_create_calls = 0U;
 }
 
 static void drive_owner_task_once(void)
@@ -86,6 +90,7 @@ static void drive_owner_task_once(void)
 QueueHandle_t xQueueCreate(UBaseType_t uxQueueLength, UBaseType_t uxItemSize)
 {
     (void)uxQueueLength;
+    s_queue_create_calls++;
     if (uxItemSize == sizeof(sx1276_owner_cmd_t)) {
         memset(&s_mock_cmd_queue, 0, sizeof(s_mock_cmd_queue));
         s_mock_cmd_queue.is_cmd_queue = true;
@@ -165,6 +170,7 @@ BaseType_t xTaskCreatePinnedToCore(TaskFunction_t pvTaskCode,
     (void)usStackDepth;
     (void)uxPriority;
     (void)xCoreID;
+    s_task_create_calls++;
     if (pvTaskCode == NULL) {
         return pdFALSE;
     }
@@ -254,6 +260,8 @@ typedef struct {
     size_t        len;
     uint8_t       data[SPI_LOG_DATA_MAX];
     esp_err_t     result;
+    bool          in_owner_task;
+    uint32_t      seq;
 } spi_log_entry_t;
 
 typedef struct {
@@ -275,6 +283,33 @@ static bool            s_simulate_txdone_on_tx_start = false;
 static bool            s_latch_txdone_without_isr_on_tx_start = false;
 static bool            s_simulate_caddone_on_cad_start = false;
 static bool            s_simulate_cad_detected = false;
+
+static uint32_t        s_hal_event_seq = 0U;
+static uint32_t        s_hal_init_calls = 0U;
+static uint32_t        s_hal_deinit_calls = 0U;
+static uint32_t        s_hal_reset_calls = 0U;
+static uint32_t        s_hal_reset_order = 0U;
+static bool            s_hal_reset_in_owner_task = false;
+static esp_err_t       s_hal_reset_return_code = ESP_OK;
+static uint32_t        s_hal_verify_calls = 0U;
+static uint32_t        s_hal_verify_order = 0U;
+static bool            s_hal_verify_in_owner_task = false;
+static esp_err_t       s_hal_verify_return_code = ESP_OK;
+
+static void hal_lifecycle_reset(void)
+{
+    s_hal_event_seq = 0U;
+    s_hal_init_calls = 0U;
+    s_hal_deinit_calls = 0U;
+    s_hal_reset_calls = 0U;
+    s_hal_reset_order = 0U;
+    s_hal_reset_in_owner_task = false;
+    s_hal_reset_return_code = ESP_OK;
+    s_hal_verify_calls = 0U;
+    s_hal_verify_order = 0U;
+    s_hal_verify_in_owner_task = false;
+    s_hal_verify_return_code = ESP_OK;
+}
 
 static void spi_log_clear(void)
 {
@@ -344,6 +379,8 @@ static void spi_log_record(spi_op_kind_t kind,
     entry->mask = mask;
     entry->len = len;
     entry->result = result;
+    entry->in_owner_task = s_in_owner_task;
+    entry->seq = ++s_hal_event_seq;
     if (buf != NULL && len > 0U) {
         size_t copy_len = (len < SPI_LOG_DATA_MAX) ? len : SPI_LOG_DATA_MAX;
         memcpy(entry->data, buf, copy_len);
@@ -371,14 +408,59 @@ esp_err_t sx1276_channel_to_frequency(uint8_t channel_idx, uint32_t *out_freq_hz
     return ESP_OK;
 }
 
+esp_err_t sx1276_get_default_hw_config(sx1276_hw_config_t *out_hw)
+{
+    if (out_hw == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    memset(out_hw, 0, sizeof(*out_hw));
+    return ESP_OK;
+}
+
+esp_err_t sx1276_get_default_phy_config(sx1276_phy_config_t *out_phy)
+{
+    if (out_phy == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    memset(out_phy, 0, sizeof(*out_phy));
+    out_phy->frequency_hz = 920250000U;
+    out_phy->sf = SX1276_SF_7;
+    out_phy->bw = SX1276_BW_125K;
+    out_phy->cr = SX1276_CR_4_5;
+    out_phy->preamble_len = 8U;
+    out_phy->sync_word = 0x12U;
+    return ESP_OK;
+}
+
+esp_err_t sx1276_hal_init(const sx1276_hw_config_t *hw, sx1276_dio0_isr_cb_t isr_cb, void *isr_arg)
+{
+    (void)hw;
+    (void)isr_cb;
+    (void)isr_arg;
+    s_hal_init_calls++;
+    return ESP_OK;
+}
+
+esp_err_t sx1276_hal_deinit(void)
+{
+    s_hal_deinit_calls++;
+    return ESP_OK;
+}
+
 esp_err_t sx1276_hal_reset(void)
 {
-    return ESP_OK;
+    s_hal_reset_calls++;
+    s_hal_reset_order = ++s_hal_event_seq;
+    s_hal_reset_in_owner_task = s_in_owner_task;
+    return s_hal_reset_return_code;
 }
 
 esp_err_t sx1276_hal_verify_version(void)
 {
-    return ESP_OK;
+    s_hal_verify_calls++;
+    s_hal_verify_order = ++s_hal_event_seq;
+    s_hal_verify_in_owner_task = s_in_owner_task;
+    return s_hal_verify_return_code;
 }
 
 esp_err_t sx1276_hal_read_reg(uint8_t addr, uint8_t *out_val)
@@ -500,6 +582,7 @@ static void owner_setup(bool rf_tx_enabled, sx1276_pa_path_t pa_path)
 {
     (void)sx1276_owner_deinit();
     mock_rtos_reset();
+    hal_lifecycle_reset();
     spi_log_clear();
     spi_fault_clear();
     s_mock_irq_flags = 0U;
@@ -519,6 +602,14 @@ static esp_err_t send_start_rx_cont(void)
     sx1276_owner_cmd_t cmd;
     memset(&cmd, 0, sizeof(cmd));
     cmd.type = SX1276_CMD_START_RX_CONT;
+    return sx1276_owner_send_cmd(&cmd, pdMS_TO_TICKS(100));
+}
+
+static esp_err_t send_apply_plan(void)
+{
+    sx1276_owner_cmd_t cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.type = SX1276_CMD_APPLY_PLAN;
     return sx1276_owner_send_cmd(&cmd, pdMS_TO_TICKS(100));
 }
 
@@ -1254,6 +1345,400 @@ static void test_tx_preclear_recovers_from_sticky_txdone_after_irq_clear_spi_fai
     printf("PASSED\n");
 }
 
+/* =========================================================================
+ * Test Scenario 8: Serialized Radio Owner Reinit (RTOS-001, ERR-005, RAD-002)
+ * ========================================================================= */
+
+static void test_reinit_after_wake_serialized_in_owner_task(void)
+{
+    printf("Running %s ... ", __func__);
+    owner_setup(true, SX1276_PA_PATH_BOOST);
+    enter_rx_cont_and_verify();
+
+    uint32_t queues_before = s_queue_create_calls;
+    uint32_t tasks_before = s_task_create_calls;
+    hal_lifecycle_reset();
+    spi_log_clear();
+
+    /* Inject stale DIO0 notification to verify SX1276_CMD_REINIT clears it before reset. */
+    sx1276_owner_dio0_isr(NULL);
+    TEST_CHECK(s_owner_notify_count == 1U);
+
+    /* Public sx1276_reinit_after_wake() MUST delegate to serialized Radio Owner, not sx1276_init(). */
+    esp_err_t err = sx1276_reinit_after_wake();
+    TEST_CHECK(err == ESP_OK);
+
+    TEST_CHECK(s_hal_init_calls == 0U);
+    TEST_CHECK(s_hal_deinit_calls == 0U);
+    TEST_CHECK(s_queue_create_calls == queues_before);
+    TEST_CHECK(s_task_create_calls == tasks_before);
+    TEST_CHECK(s_owner_notify_count == 0U);
+
+    TEST_CHECK(s_hal_reset_calls == 1U);
+    TEST_CHECK(s_hal_reset_in_owner_task);
+    TEST_CHECK(s_hal_verify_calls == 1U);
+    TEST_CHECK(s_hal_verify_in_owner_task);
+    TEST_CHECK(s_hal_reset_order < s_hal_verify_order);
+
+    /* apply_register_plan() performs 21 SPI ops (PA_DAC skipped when 0) strictly in owner task:
+     * 3-step RegOpMode transition 0x00 (SLEEP) -> 0x80 (LoRa SLEEP) -> 0x81 (LoRa STDBY) per RAD-001. */
+    TEST_CHECK(s_spi_log_count == 21U);
+    TEST_CHECK(s_hal_verify_order < s_spi_log[0].seq);
+    for (size_t i = 0U; i < s_spi_log_count; i++) {
+        TEST_CHECK(s_spi_log[i].in_owner_task);
+        TEST_CHECK(s_spi_log[i].result == ESP_OK);
+    }
+    TEST_CHECK(s_spi_log[0].kind == SPI_OP_WRITE_REG);
+    TEST_CHECK(s_spi_log[0].addr == SX1276_REG_OP_MODE);
+    TEST_CHECK(s_spi_log[0].val == SX1276_OPMODE_SLEEP);
+    TEST_CHECK(s_spi_log[1].kind == SPI_OP_WRITE_REG);
+    TEST_CHECK(s_spi_log[1].addr == SX1276_REG_OP_MODE);
+    TEST_CHECK(s_spi_log[1].val == (SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_SLEEP));
+    TEST_CHECK(s_spi_log[2].kind == SPI_OP_WRITE_REG);
+    TEST_CHECK(s_spi_log[2].addr == SX1276_REG_OP_MODE);
+    TEST_CHECK(s_spi_log[2].val == (SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_STANDBY));
+    TEST_CHECK(s_spi_log[s_spi_log_count - 1U].kind == SPI_OP_WRITE_REG);
+    TEST_CHECK(s_spi_log[s_spi_log_count - 1U].addr == SX1276_REG_FIFO_RX_BASE_ADDR);
+    TEST_CHECK(s_spi_log[s_spi_log_count - 1U].val == 0x00U);
+
+    /* Mode MUST be STANDBY (not stale RXCONT) after reinit. */
+    int16_t rssi = 0;
+    sx1276_channel_sample_context_t ctx = SX1276_CHANNEL_SAMPLE_IDLE;
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_ERR_INVALID_STATE);
+
+    /* Subsequent START_RX_CONT MUST perform the full 3-op reprogram sequence. */
+    spi_log_clear();
+    err = sx1276_start_rx_continuous();
+    TEST_CHECK(err == ESP_OK);
+    assert_rx_cont_reprogram_spi_sequence();
+
+    /* Direct sx1276_owner_reinit_after_wake() from RXCONT also serializes through owner task. */
+    hal_lifecycle_reset();
+    spi_log_clear();
+    err = sx1276_owner_reinit_after_wake();
+    TEST_CHECK(err == ESP_OK);
+    TEST_CHECK(s_hal_reset_calls == 1U);
+    TEST_CHECK(s_hal_reset_in_owner_task);
+    TEST_CHECK(s_hal_verify_calls == 1U);
+    TEST_CHECK(s_hal_verify_in_owner_task);
+    TEST_CHECK(s_hal_reset_order < s_hal_verify_order);
+    TEST_CHECK(s_spi_log_count == 21U);
+    TEST_CHECK(s_hal_verify_order < s_spi_log[0].seq);
+    TEST_CHECK(s_spi_log[0].kind == SPI_OP_WRITE_REG);
+    TEST_CHECK(s_spi_log[0].addr == SX1276_REG_OP_MODE);
+    TEST_CHECK(s_spi_log[0].val == SX1276_OPMODE_SLEEP);
+    TEST_CHECK(s_spi_log[1].kind == SPI_OP_WRITE_REG);
+    TEST_CHECK(s_spi_log[1].addr == SX1276_REG_OP_MODE);
+    TEST_CHECK(s_spi_log[1].val == (SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_SLEEP));
+    TEST_CHECK(s_spi_log[2].kind == SPI_OP_WRITE_REG);
+    TEST_CHECK(s_spi_log[2].addr == SX1276_REG_OP_MODE);
+    TEST_CHECK(s_spi_log[2].val == (SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_STANDBY));
+
+    spi_log_clear();
+    err = send_start_rx_cont();
+    TEST_CHECK(err == ESP_OK);
+    assert_rx_cont_reprogram_spi_sequence();
+
+    printf("PASSED\n");
+}
+
+/* =========================================================================
+ * Test Scenario 9: Serialized Reinit Failure Paths Fail Closed (ERR-001, ERR-005)
+ * ========================================================================= */
+
+static void test_reinit_after_wake_failure_paths_fail_closed(void)
+{
+    printf("Running %s ... ", __func__);
+    sx1276_diagnostics_t diag;
+    int16_t rssi = 0;
+    sx1276_channel_sample_context_t ctx = SX1276_CHANNEL_SAMPLE_IDLE;
+    esp_err_t err = ESP_OK;
+
+    /* 9a. sx1276_hal_reset() fails from RXCONT -> skips verify/apply, mode stays STANDBY */
+    owner_setup(true, SX1276_PA_PATH_BOOST);
+    enter_rx_cont_and_verify();
+    hal_lifecycle_reset();
+    spi_log_clear();
+    s_hal_reset_return_code = ESP_FAIL;
+
+    err = sx1276_reinit_after_wake();
+    TEST_CHECK(err == ESP_FAIL);
+    TEST_CHECK(s_hal_reset_calls == 1U);
+    TEST_CHECK(s_hal_reset_in_owner_task);
+    TEST_CHECK(s_hal_verify_calls == 0U);
+    TEST_CHECK(s_spi_log_count == 0U);
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_ERR_INVALID_STATE);
+
+    /* Subsequent START_RX_CONT MUST NOT short-circuit. */
+    s_hal_reset_return_code = ESP_OK;
+    spi_log_clear();
+    err = send_start_rx_cont();
+    TEST_CHECK(err == ESP_OK);
+    assert_rx_cont_reprogram_spi_sequence();
+
+    /* 9b. sx1276_hal_verify_version() fails -> increments spi_failures, skips apply, mode STANDBY */
+    owner_setup(true, SX1276_PA_PATH_BOOST);
+    enter_rx_cont_and_verify();
+    hal_lifecycle_reset();
+    spi_log_clear();
+    s_hal_verify_return_code = ESP_ERR_INVALID_VERSION;
+
+    err = sx1276_reinit_after_wake();
+    TEST_CHECK(err == ESP_ERR_INVALID_VERSION);
+    TEST_CHECK(s_hal_reset_calls == 1U);
+    TEST_CHECK(s_hal_reset_in_owner_task);
+    TEST_CHECK(s_hal_verify_calls == 1U);
+    TEST_CHECK(s_hal_verify_in_owner_task);
+    TEST_CHECK(s_spi_log_count == 0U);
+    err = sx1276_owner_get_diagnostics(&diag);
+    TEST_CHECK(err == ESP_OK);
+    TEST_CHECK(diag.spi_failures == 1U);
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_ERR_INVALID_STATE);
+
+    s_hal_verify_return_code = ESP_OK;
+    spi_log_clear();
+    err = send_start_rx_cont();
+    TEST_CHECK(err == ESP_OK);
+    assert_rx_cont_reprogram_spi_sequence();
+
+    /* 9c1. apply_register_plan() first RegOpMode=SLEEP (0x00) write fails -> aborts immediately, increments spi_failures */
+    owner_setup(true, SX1276_PA_PATH_BOOST);
+    enter_rx_cont_and_verify();
+    hal_lifecycle_reset();
+    spi_log_clear();
+    spi_fault_inject(SPI_OP_WRITE_REG, SX1276_REG_OP_MODE, true, SX1276_OPMODE_SLEEP, 0U, ESP_FAIL);
+
+    err = sx1276_reinit_after_wake();
+    TEST_CHECK(err == ESP_FAIL);
+    TEST_CHECK(s_hal_reset_calls == 1U);
+    TEST_CHECK(s_hal_verify_calls == 1U);
+    TEST_CHECK(s_spi_log_count == 1U);
+    TEST_CHECK(s_spi_log[0].addr == SX1276_REG_OP_MODE);
+    TEST_CHECK(s_spi_log[0].val == SX1276_OPMODE_SLEEP);
+    TEST_CHECK(s_spi_log[0].result == ESP_FAIL);
+    err = sx1276_owner_get_diagnostics(&diag);
+    TEST_CHECK(err == ESP_OK);
+    TEST_CHECK(diag.spi_failures == 1U);
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_ERR_INVALID_STATE);
+
+    spi_fault_clear();
+    spi_log_clear();
+    err = send_start_rx_cont();
+    TEST_CHECK(err == ESP_OK);
+    assert_rx_cont_reprogram_spi_sequence();
+
+    /* 9c2. apply_register_plan() second RegOpMode=LoRa|SLEEP (0x80) write fails -> aborts immediately, increments spi_failures */
+    owner_setup(true, SX1276_PA_PATH_BOOST);
+    enter_rx_cont_and_verify();
+    hal_lifecycle_reset();
+    spi_log_clear();
+    spi_fault_inject(SPI_OP_WRITE_REG,
+                     SX1276_REG_OP_MODE,
+                     true,
+                     (uint8_t)(SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_SLEEP),
+                     0U,
+                     ESP_FAIL);
+
+    err = sx1276_reinit_after_wake();
+    TEST_CHECK(err == ESP_FAIL);
+    TEST_CHECK(s_hal_reset_calls == 1U);
+    TEST_CHECK(s_hal_verify_calls == 1U);
+    TEST_CHECK(s_spi_log_count == 2U);
+    TEST_CHECK(s_spi_log[0].addr == SX1276_REG_OP_MODE);
+    TEST_CHECK(s_spi_log[0].val == SX1276_OPMODE_SLEEP);
+    TEST_CHECK(s_spi_log[0].result == ESP_OK);
+    TEST_CHECK(s_spi_log[1].addr == SX1276_REG_OP_MODE);
+    TEST_CHECK(s_spi_log[1].val == (SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_SLEEP));
+    TEST_CHECK(s_spi_log[1].result == ESP_FAIL);
+    err = sx1276_owner_get_diagnostics(&diag);
+    TEST_CHECK(err == ESP_OK);
+    TEST_CHECK(diag.spi_failures == 1U);
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_ERR_INVALID_STATE);
+
+    spi_fault_clear();
+    spi_log_clear();
+    err = send_start_rx_cont();
+    TEST_CHECK(err == ESP_OK);
+    assert_rx_cont_reprogram_spi_sequence();
+
+    /* 9c3. apply_register_plan() SPI write fails mid-plan -> aborts immediately, increments spi_failures, mode STANDBY */
+    owner_setup(true, SX1276_PA_PATH_BOOST);
+    enter_rx_cont_and_verify();
+    hal_lifecycle_reset();
+    spi_log_clear();
+    spi_fault_inject(SPI_OP_WRITE_REG, SX1276_REG_SYNC_WORD, false, 0U, 0U, ESP_FAIL);
+
+    err = sx1276_reinit_after_wake();
+    TEST_CHECK(err == ESP_FAIL);
+    TEST_CHECK(s_hal_reset_calls == 1U);
+    TEST_CHECK(s_hal_verify_calls == 1U);
+    /* Stopped at SX1276_REG_SYNC_WORD (17th SPI op when reg_pa_dac == 0) before DETECT_OPTIMIZE/FIFO base writes. */
+    TEST_CHECK(s_spi_log_count == 17U);
+    TEST_CHECK(s_spi_log[0].addr == SX1276_REG_OP_MODE);
+    TEST_CHECK(s_spi_log[0].val == SX1276_OPMODE_SLEEP);
+    TEST_CHECK(s_spi_log[1].addr == SX1276_REG_OP_MODE);
+    TEST_CHECK(s_spi_log[1].val == (SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_SLEEP));
+    TEST_CHECK(s_spi_log[2].addr == SX1276_REG_OP_MODE);
+    TEST_CHECK(s_spi_log[2].val == (SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_STANDBY));
+    TEST_CHECK(s_spi_log[s_spi_log_count - 1U].addr == SX1276_REG_SYNC_WORD);
+    TEST_CHECK(s_spi_log[s_spi_log_count - 1U].result == ESP_FAIL);
+    err = sx1276_owner_get_diagnostics(&diag);
+    TEST_CHECK(err == ESP_OK);
+    TEST_CHECK(diag.spi_failures == 1U);
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_ERR_INVALID_STATE);
+
+    spi_fault_clear();
+    spi_log_clear();
+    err = send_start_rx_cont();
+    TEST_CHECK(err == ESP_OK);
+    assert_rx_cont_reprogram_spi_sequence();
+
+    /* 9d. Uninitialized owner -> returns ESP_ERR_INVALID_STATE without touching HAL */
+    TEST_CHECK(sx1276_owner_deinit() == ESP_OK);
+    hal_lifecycle_reset();
+    spi_log_clear();
+
+    err = sx1276_reinit_after_wake();
+    TEST_CHECK(err == ESP_ERR_INVALID_STATE);
+    TEST_CHECK(s_hal_init_calls == 0U);
+    TEST_CHECK(s_hal_reset_calls == 0U);
+    TEST_CHECK(s_hal_verify_calls == 0U);
+    TEST_CHECK(s_spi_log_count == 0U);
+
+    printf("PASSED\n");
+}
+
+/* =========================================================================
+ * Test Scenario 10: Fail-Closed Mode Sync in apply_register_plan() (ERR-005, RAD-002)
+ * ========================================================================= */
+
+static void test_apply_register_plan_spi_failure_from_rxcont_clears_mode_and_recovers_rx(void)
+{
+    printf("Running %s ... ", __func__);
+    int16_t rssi = 0;
+    sx1276_channel_sample_context_t ctx = SX1276_CHANNEL_SAMPLE_IDLE;
+    esp_err_t err = ESP_OK;
+
+    /* 10a. SX1276_CMD_APPLY_PLAN from RXCONT fails at Step 2 (RegOpMode=LoRa|SLEEP) */
+    owner_setup(true, SX1276_PA_PATH_BOOST);
+    enter_rx_cont_and_verify();
+    spi_fault_inject(SPI_OP_WRITE_REG,
+                     SX1276_REG_OP_MODE,
+                     true,
+                     (uint8_t)(SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_SLEEP),
+                     0U,
+                     ESP_FAIL);
+
+    err = send_apply_plan();
+    TEST_CHECK(err == ESP_FAIL);
+    TEST_CHECK(s_spi_log_count == 2U);
+    TEST_CHECK(s_spi_log[0].addr == SX1276_REG_OP_MODE);
+    TEST_CHECK(s_spi_log[0].val == SX1276_OPMODE_SLEEP);
+    TEST_CHECK(s_spi_log[0].result == ESP_OK);
+    TEST_CHECK(s_spi_log[1].addr == SX1276_REG_OP_MODE);
+    TEST_CHECK(s_spi_log[1].val == (SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_SLEEP));
+    TEST_CHECK(s_spi_log[1].result == ESP_FAIL);
+
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_ERR_INVALID_STATE);
+
+    spi_fault_clear();
+    spi_log_clear();
+    err = send_start_rx_cont();
+    TEST_CHECK(err == ESP_OK);
+    assert_rx_cont_reprogram_spi_sequence();
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_OK);
+
+    /* 10b. SX1276_CMD_APPLY_PLAN from RXCONT fails mid-plan at SX1276_REG_SYNC_WORD */
+    owner_setup(true, SX1276_PA_PATH_BOOST);
+    enter_rx_cont_and_verify();
+    spi_fault_inject(SPI_OP_WRITE_REG, SX1276_REG_SYNC_WORD, false, 0U, 0U, ESP_FAIL);
+
+    err = send_apply_plan();
+    TEST_CHECK(err == ESP_FAIL);
+    TEST_CHECK(s_spi_log_count == 17U);
+    TEST_CHECK(s_spi_log[s_spi_log_count - 1U].addr == SX1276_REG_SYNC_WORD);
+    TEST_CHECK(s_spi_log[s_spi_log_count - 1U].result == ESP_FAIL);
+
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_ERR_INVALID_STATE);
+
+    spi_fault_clear();
+    spi_log_clear();
+    err = send_start_rx_cont();
+    TEST_CHECK(err == ESP_OK);
+    assert_rx_cont_reprogram_spi_sequence();
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_OK);
+
+    /* 10c. sx1276_set_channel() (SX1276_CMD_SET_CHANNEL) from RXCONT fails at Step 2 (LoRa|SLEEP) */
+    owner_setup(true, SX1276_PA_PATH_BOOST);
+    enter_rx_cont_and_verify();
+    spi_fault_inject(SPI_OP_WRITE_REG,
+                     SX1276_REG_OP_MODE,
+                     true,
+                     (uint8_t)(SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_SLEEP),
+                     0U,
+                     ESP_FAIL);
+
+    err = sx1276_set_channel(1U);
+    TEST_CHECK(err == ESP_FAIL);
+    TEST_CHECK(s_spi_log_count == 2U);
+    TEST_CHECK(s_spi_log[1].addr == SX1276_REG_OP_MODE);
+    TEST_CHECK(s_spi_log[1].val == (SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_SLEEP));
+    TEST_CHECK(s_spi_log[1].result == ESP_FAIL);
+
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_ERR_INVALID_STATE);
+
+    spi_fault_clear();
+    spi_log_clear();
+    err = send_start_rx_cont();
+    TEST_CHECK(err == ESP_OK);
+    assert_rx_cont_reprogram_spi_sequence();
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_OK);
+
+    /* 10d. sx1276_set_channel() from RXCONT fails mid-plan at SX1276_REG_SYNC_WORD */
+    owner_setup(true, SX1276_PA_PATH_BOOST);
+    enter_rx_cont_and_verify();
+    spi_fault_inject(SPI_OP_WRITE_REG, SX1276_REG_SYNC_WORD, false, 0U, 0U, ESP_FAIL);
+
+    err = sx1276_set_channel(1U);
+    TEST_CHECK(err == ESP_FAIL);
+    TEST_CHECK(s_spi_log_count == 17U);
+    TEST_CHECK(s_spi_log[s_spi_log_count - 1U].addr == SX1276_REG_SYNC_WORD);
+    TEST_CHECK(s_spi_log[s_spi_log_count - 1U].result == ESP_FAIL);
+
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_ERR_INVALID_STATE);
+
+    spi_fault_clear();
+    spi_log_clear();
+    err = send_start_rx_cont();
+    TEST_CHECK(err == ESP_OK);
+    assert_rx_cont_reprogram_spi_sequence();
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_OK);
+
+    /* 10e. Out-of-range channel rejects before apply_register_plan() and preserves RXCONT */
+    spi_log_clear();
+    err = sx1276_set_channel((uint8_t)SX1276_VN920_CHANNEL_COUNT);
+    TEST_CHECK(err == ESP_ERR_INVALID_ARG);
+    TEST_CHECK(s_spi_log_count == 0U);
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_OK);
+
+    printf("PASSED\n");
+}
+
 int main(void)
 {
     printf("=== Starting SX1276 Radio Owner Unit Tests ===\n");
@@ -1264,6 +1749,9 @@ int main(void)
     test_tx_fail_closed_gates_preserve_rxcont();
     test_tx_happy_path_and_timeout_recovery();
     test_tx_preclear_recovers_from_sticky_txdone_after_irq_clear_spi_failure();
+    test_reinit_after_wake_serialized_in_owner_task();
+    test_reinit_after_wake_failure_paths_fail_closed();
+    test_apply_register_plan_spi_failure_from_rxcont_clears_mode_and_recovers_rx();
     (void)sx1276_owner_deinit();
     printf("=== ALL SX1276 Radio Owner Unit Tests PASSED ===\n");
     return 0;

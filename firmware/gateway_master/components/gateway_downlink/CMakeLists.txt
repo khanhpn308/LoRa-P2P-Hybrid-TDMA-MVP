@@ -3,6 +3,7 @@ idf_component_register(
     INCLUDE_DIRS "include"
     REQUIRES
         gateway_session_mgr
+        gateway_liveness
         gateway_v2_join
         gateway_transport
         sx1276_driver

@@ -89,9 +89,11 @@ class TestSx1276OwnerUnit(unittest.TestCase):
         cls.mock_esp_dir = cls.repo_root / "tests" / "unit" / "mock_esp"
 
         cls.owner_c = cls.src_dir / "sx1276_owner.c"
+        cls.driver_c = cls.src_dir / "sx1276_driver.c"
         cls.test_c = cls.component_dir / "test" / "test_sx1276_owner.c"
 
         assert cls.owner_c.is_file(), f"Source not found: {cls.owner_c}"
+        assert cls.driver_c.is_file(), f"Source not found: {cls.driver_c}"
         assert cls.test_c.is_file(), f"Test not found: {cls.test_c}"
         assert (cls.inc_dir / "sx1276_driver.h").is_file(), "sx1276_driver.h missing"
         assert (cls.src_dir / "sx1276_owner.h").is_file(), "sx1276_owner.h missing"
@@ -110,6 +112,7 @@ class TestSx1276OwnerUnit(unittest.TestCase):
             self._write_temp_mock_headers(mock_hdr_dir)
 
             owner_obj = tmp / "sx1276_owner.o"
+            driver_obj = tmp / "sx1276_driver.o"
             test_obj = tmp / "test_sx1276_owner.o"
             bin_path = tmp / "test_sx1276_owner"
 
@@ -142,6 +145,27 @@ class TestSx1276OwnerUnit(unittest.TestCase):
                 f"sx1276_owner.c compilation failed:\nSTDOUT:\n{comp_owner.stdout}\nSTDERR:\n{comp_owner.stderr}",
             )
 
+            cmd_compile_driver = [
+                "gcc",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-pedantic",
+                "-std=c11",
+                *extra_cflags,
+                *include_flags,
+                "-c",
+                str(self.driver_c),
+                "-o",
+                str(driver_obj),
+            ]
+            comp_driver = subprocess.run(cmd_compile_driver, capture_output=True, text=True)
+            self.assertEqual(
+                comp_driver.returncode,
+                0,
+                f"sx1276_driver.c compilation failed:\nSTDOUT:\n{comp_driver.stdout}\nSTDERR:\n{comp_driver.stderr}",
+            )
+
             cmd_compile_test = [
                 "gcc",
                 "-Wall",
@@ -166,6 +190,7 @@ class TestSx1276OwnerUnit(unittest.TestCase):
             cmd_link = [
                 "gcc",
                 str(owner_obj),
+                str(driver_obj),
                 str(test_obj),
                 "-o",
                 str(bin_path),
@@ -192,17 +217,20 @@ class TestSx1276OwnerUnit(unittest.TestCase):
                 "Running test_tx_fail_closed_gates_preserve_rxcont ... PASSED",
                 "Running test_tx_happy_path_and_timeout_recovery ... PASSED",
                 "Running test_tx_preclear_recovers_from_sticky_txdone_after_irq_clear_spi_failure ... PASSED",
+                "Running test_reinit_after_wake_serialized_in_owner_task ... PASSED",
+                "Running test_reinit_after_wake_failure_paths_fail_closed ... PASSED",
+                "Running test_apply_register_plan_spi_failure_from_rxcont_clears_mode_and_recovers_rx ... PASSED",
             )
             for line in expected_lines:
                 self.assertIn(line, res.stdout)
             return res.stdout
 
     def test_compile_and_run_sx1276_owner_unit_tests(self):
-        """Compile and run all 7 sx1276_owner C unit test scenarios under strict C11."""
+        """Compile and run all 10 sx1276_owner + sx1276_driver C unit test scenarios under strict C11."""
         self._compile_and_run_owner_tests()
 
     def test_compile_and_run_sx1276_owner_unit_tests_ndebug(self):
-        """Verify all 7 C unit test scenarios compile and pass with -DNDEBUG (C-010)."""
+        """Verify all 10 C unit test scenarios compile and pass with -DNDEBUG (C-010)."""
         self._compile_and_run_owner_tests(extra_cflags=("-DNDEBUG",))
 
 

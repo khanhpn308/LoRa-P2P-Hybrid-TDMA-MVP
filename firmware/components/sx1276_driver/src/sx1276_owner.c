@@ -34,52 +34,85 @@ void IRAM_ATTR sx1276_owner_dio0_isr(void *arg)
 
 static esp_err_t apply_register_plan(const sx1276_register_plan_t *plan)
 {
+    if (plan == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    /* Fail-closed mode tracking (ERR-005, RAD-002): leave RXCONT before Step 1
+     * writes RegOpMode=SLEEP so any SPI failure during plan application cannot
+     * leave stale RXCONT and cause START_RX_CONT to short-circuit. */
+    s_current_mode = SX1276_MODE_STANDBY;
+
     esp_err_t err;
 
-    // 1. Put transceiver into SLEEP to modify LongRangeMode
+    // 1. Enter SLEEP mode first (Semtech SX1276 Rev 7 §4.1.3 / SX1276_DRIVER_OPERATIONS.md §4 & §10:
+    //    hardware reset leaves RegOpMode in FSK STDBY 0x09, and LongRangeMode bit 7 is only writable in SLEEP)
+    err = sx1276_hal_write_reg(SX1276_REG_OP_MODE, SX1276_OPMODE_SLEEP);
+    if (err != ESP_OK) return err;
+
+    // 2. Select LoRa mode (LongRangeMode=1) while already in SLEEP (0x80)
     err = sx1276_hal_write_reg(SX1276_REG_OP_MODE, SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_SLEEP);
     if (err != ESP_OK) return err;
 
-    // 2. Transition to STANDBY
+    // 3. Transition to LoRa STANDBY (0x81)
     err = sx1276_hal_write_reg(SX1276_REG_OP_MODE, SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_STANDBY);
     if (err != ESP_OK) return err;
 
-    // 3. Carrier Frequency
-    sx1276_hal_write_reg(SX1276_REG_FR_MSB, plan->reg_fr_msb);
-    sx1276_hal_write_reg(SX1276_REG_FR_MID, plan->reg_fr_mid);
-    sx1276_hal_write_reg(SX1276_REG_FR_LSB, plan->reg_fr_lsb);
+    // 4. Carrier Frequency
+    err = sx1276_hal_write_reg(SX1276_REG_FR_MSB, plan->reg_fr_msb);
+    if (err != ESP_OK) return err;
+    err = sx1276_hal_write_reg(SX1276_REG_FR_MID, plan->reg_fr_mid);
+    if (err != ESP_OK) return err;
+    err = sx1276_hal_write_reg(SX1276_REG_FR_LSB, plan->reg_fr_lsb);
+    if (err != ESP_OK) return err;
 
-    // 4. PA, OCP & PA_DAC
-    sx1276_hal_write_reg(SX1276_REG_PA_CONFIG, plan->reg_pa_config);
-    sx1276_hal_write_reg(SX1276_REG_PA_RAMP, plan->reg_pa_ramp);
-    sx1276_hal_write_reg(SX1276_REG_OCP, plan->reg_ocp);
+    // 5. PA, OCP & PA_DAC
+    err = sx1276_hal_write_reg(SX1276_REG_PA_CONFIG, plan->reg_pa_config);
+    if (err != ESP_OK) return err;
+    err = sx1276_hal_write_reg(SX1276_REG_PA_RAMP, plan->reg_pa_ramp);
+    if (err != ESP_OK) return err;
+    err = sx1276_hal_write_reg(SX1276_REG_OCP, plan->reg_ocp);
+    if (err != ESP_OK) return err;
     if (plan->reg_pa_dac != 0x00U) {
-        sx1276_hal_write_reg(SX1276_REG_PA_DAC, plan->reg_pa_dac);
+        err = sx1276_hal_write_reg(SX1276_REG_PA_DAC, plan->reg_pa_dac);
+        if (err != ESP_OK) return err;
     }
 
-    // 5. LNA
-    sx1276_hal_write_reg(SX1276_REG_LNA, plan->reg_lna);
+    // 6. LNA
+    err = sx1276_hal_write_reg(SX1276_REG_LNA, plan->reg_lna);
+    if (err != ESP_OK) return err;
 
-    // 6. Modem Configuration 1, 2, 3
-    sx1276_hal_write_reg(SX1276_REG_MODEM_CONFIG_1, plan->reg_modem_config_1);
-    sx1276_hal_write_reg(SX1276_REG_MODEM_CONFIG_2, plan->reg_modem_config_2);
-    sx1276_hal_write_reg(SX1276_REG_MODEM_CONFIG_3, plan->reg_modem_config_3);
+    // 7. Modem Configuration 1, 2, 3
+    err = sx1276_hal_write_reg(SX1276_REG_MODEM_CONFIG_1, plan->reg_modem_config_1);
+    if (err != ESP_OK) return err;
+    err = sx1276_hal_write_reg(SX1276_REG_MODEM_CONFIG_2, plan->reg_modem_config_2);
+    if (err != ESP_OK) return err;
+    err = sx1276_hal_write_reg(SX1276_REG_MODEM_CONFIG_3, plan->reg_modem_config_3);
+    if (err != ESP_OK) return err;
 
-    // 7. Timeout & Preamble
-    sx1276_hal_write_reg(SX1276_REG_SYMB_TIMEOUT_LSB, plan->reg_symb_timeout_lsb);
-    sx1276_hal_write_reg(SX1276_REG_PREAMBLE_MSB, plan->reg_preamble_msb);
-    sx1276_hal_write_reg(SX1276_REG_PREAMBLE_LSB, plan->reg_preamble_lsb);
+    // 8. Timeout & Preamble
+    err = sx1276_hal_write_reg(SX1276_REG_SYMB_TIMEOUT_LSB, plan->reg_symb_timeout_lsb);
+    if (err != ESP_OK) return err;
+    err = sx1276_hal_write_reg(SX1276_REG_PREAMBLE_MSB, plan->reg_preamble_msb);
+    if (err != ESP_OK) return err;
+    err = sx1276_hal_write_reg(SX1276_REG_PREAMBLE_LSB, plan->reg_preamble_lsb);
+    if (err != ESP_OK) return err;
 
-    // 8. Sync Word
-    sx1276_hal_write_reg(SX1276_REG_SYNC_WORD, plan->reg_sync_word);
+    // 9. Sync Word
+    err = sx1276_hal_write_reg(SX1276_REG_SYNC_WORD, plan->reg_sync_word);
+    if (err != ESP_OK) return err;
 
-    // 9. Errata & Threshold
-    sx1276_hal_read_modify_write(SX1276_REG_DETECT_OPTIMIZE, 0x80U, 0x00U);
-    sx1276_hal_write_reg(SX1276_REG_DETECTION_THRESHOLD, plan->reg_detection_threshold);
+    // 10. Errata & Threshold
+    err = sx1276_hal_read_modify_write(SX1276_REG_DETECT_OPTIMIZE, 0x80U, 0x00U);
+    if (err != ESP_OK) return err;
+    err = sx1276_hal_write_reg(SX1276_REG_DETECTION_THRESHOLD, plan->reg_detection_threshold);
+    if (err != ESP_OK) return err;
 
-    // 10. FIFO Base Addresses
-    sx1276_hal_write_reg(SX1276_REG_FIFO_TX_BASE_ADDR, 0x80U);
-    sx1276_hal_write_reg(SX1276_REG_FIFO_RX_BASE_ADDR, 0x00U);
+    // 11. FIFO Base Addresses
+    err = sx1276_hal_write_reg(SX1276_REG_FIFO_TX_BASE_ADDR, 0x80U);
+    if (err != ESP_OK) return err;
+    err = sx1276_hal_write_reg(SX1276_REG_FIFO_RX_BASE_ADDR, 0x00U);
+    if (err != ESP_OK) return err;
 
     s_current_mode = SX1276_MODE_STANDBY;
     return ESP_OK;
@@ -507,6 +540,27 @@ static void sx1276_owner_task(void *pvParameters)
                     }
                     break;
                 }
+                case SX1276_CMD_REINIT:
+                    /* Reset tracked mode BEFORE hardware reset so subsequent START_RX_CONT
+                     * cannot short-circuit even if reset, verify, or apply fails (ERR-005). */
+                    s_current_mode = SX1276_MODE_STANDBY;
+                    /* Clear any stale DIO0 notification prior to hardware reset. */
+                    (void)ulTaskNotifyTake(pdTRUE, 0);
+                    res = sx1276_hal_reset();
+                    if (res != ESP_OK) {
+                        break;
+                    }
+                    res = sx1276_hal_verify_version();
+                    if (res != ESP_OK) {
+                        s_diag.spi_failures++;
+                        break;
+                    }
+                    res = apply_register_plan(&s_reg_plan);
+                    if (res != ESP_OK) {
+                        s_diag.spi_failures++;
+                        break;
+                    }
+                    break;
                 default:
                     res = ESP_ERR_INVALID_ARG;
                     break;
@@ -594,6 +648,7 @@ esp_err_t sx1276_owner_deinit(void)
         vQueueDelete(s_rx_frame_queue);
         s_rx_frame_queue = NULL;
     }
+    s_current_mode = SX1276_MODE_STANDBY;
     return ESP_OK;
 }
 
@@ -647,16 +702,9 @@ esp_err_t sx1276_owner_get_diagnostics(sx1276_diagnostics_t *out_diag)
 
 esp_err_t sx1276_owner_reinit_after_wake(void)
 {
-    // Re-assert reset and verify version
-    esp_err_t err = sx1276_hal_reset();
-    if (err != ESP_OK) return err;
-
-    err = sx1276_hal_verify_version();
-    if (err != ESP_OK) return err;
-
-    // Apply saved plan
+    /* Serialize reset, RegVersion check, and register plan reload through Radio Owner (RTOS-001, ERR-005). */
     sx1276_owner_cmd_t cmd = {
-        .type = SX1276_CMD_APPLY_PLAN,
+        .type = SX1276_CMD_REINIT,
     };
     return sx1276_owner_send_cmd(&cmd, pdMS_TO_TICKS(1000));
 }
