@@ -605,6 +605,14 @@ static esp_err_t send_start_rx_cont(void)
     return sx1276_owner_send_cmd(&cmd, pdMS_TO_TICKS(100));
 }
 
+static esp_err_t send_apply_plan(void)
+{
+    sx1276_owner_cmd_t cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.type = SX1276_CMD_APPLY_PLAN;
+    return sx1276_owner_send_cmd(&cmd, pdMS_TO_TICKS(100));
+}
+
 static esp_err_t send_tx(const uint8_t *payload, uint8_t length, TickType_t timeout_ticks)
 {
     sx1276_owner_cmd_t cmd;
@@ -1606,6 +1614,131 @@ static void test_reinit_after_wake_failure_paths_fail_closed(void)
     printf("PASSED\n");
 }
 
+/* =========================================================================
+ * Test Scenario 10: Fail-Closed Mode Sync in apply_register_plan() (ERR-005, RAD-002)
+ * ========================================================================= */
+
+static void test_apply_register_plan_spi_failure_from_rxcont_clears_mode_and_recovers_rx(void)
+{
+    printf("Running %s ... ", __func__);
+    int16_t rssi = 0;
+    sx1276_channel_sample_context_t ctx = SX1276_CHANNEL_SAMPLE_IDLE;
+    esp_err_t err = ESP_OK;
+
+    /* 10a. SX1276_CMD_APPLY_PLAN from RXCONT fails at Step 2 (RegOpMode=LoRa|SLEEP) */
+    owner_setup(true, SX1276_PA_PATH_BOOST);
+    enter_rx_cont_and_verify();
+    spi_fault_inject(SPI_OP_WRITE_REG,
+                     SX1276_REG_OP_MODE,
+                     true,
+                     (uint8_t)(SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_SLEEP),
+                     0U,
+                     ESP_FAIL);
+
+    err = send_apply_plan();
+    TEST_CHECK(err == ESP_FAIL);
+    TEST_CHECK(s_spi_log_count == 2U);
+    TEST_CHECK(s_spi_log[0].addr == SX1276_REG_OP_MODE);
+    TEST_CHECK(s_spi_log[0].val == SX1276_OPMODE_SLEEP);
+    TEST_CHECK(s_spi_log[0].result == ESP_OK);
+    TEST_CHECK(s_spi_log[1].addr == SX1276_REG_OP_MODE);
+    TEST_CHECK(s_spi_log[1].val == (SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_SLEEP));
+    TEST_CHECK(s_spi_log[1].result == ESP_FAIL);
+
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_ERR_INVALID_STATE);
+
+    spi_fault_clear();
+    spi_log_clear();
+    err = send_start_rx_cont();
+    TEST_CHECK(err == ESP_OK);
+    assert_rx_cont_reprogram_spi_sequence();
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_OK);
+
+    /* 10b. SX1276_CMD_APPLY_PLAN from RXCONT fails mid-plan at SX1276_REG_SYNC_WORD */
+    owner_setup(true, SX1276_PA_PATH_BOOST);
+    enter_rx_cont_and_verify();
+    spi_fault_inject(SPI_OP_WRITE_REG, SX1276_REG_SYNC_WORD, false, 0U, 0U, ESP_FAIL);
+
+    err = send_apply_plan();
+    TEST_CHECK(err == ESP_FAIL);
+    TEST_CHECK(s_spi_log_count == 17U);
+    TEST_CHECK(s_spi_log[s_spi_log_count - 1U].addr == SX1276_REG_SYNC_WORD);
+    TEST_CHECK(s_spi_log[s_spi_log_count - 1U].result == ESP_FAIL);
+
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_ERR_INVALID_STATE);
+
+    spi_fault_clear();
+    spi_log_clear();
+    err = send_start_rx_cont();
+    TEST_CHECK(err == ESP_OK);
+    assert_rx_cont_reprogram_spi_sequence();
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_OK);
+
+    /* 10c. sx1276_set_channel() (SX1276_CMD_SET_CHANNEL) from RXCONT fails at Step 2 (LoRa|SLEEP) */
+    owner_setup(true, SX1276_PA_PATH_BOOST);
+    enter_rx_cont_and_verify();
+    spi_fault_inject(SPI_OP_WRITE_REG,
+                     SX1276_REG_OP_MODE,
+                     true,
+                     (uint8_t)(SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_SLEEP),
+                     0U,
+                     ESP_FAIL);
+
+    err = sx1276_set_channel(1U);
+    TEST_CHECK(err == ESP_FAIL);
+    TEST_CHECK(s_spi_log_count == 2U);
+    TEST_CHECK(s_spi_log[1].addr == SX1276_REG_OP_MODE);
+    TEST_CHECK(s_spi_log[1].val == (SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_SLEEP));
+    TEST_CHECK(s_spi_log[1].result == ESP_FAIL);
+
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_ERR_INVALID_STATE);
+
+    spi_fault_clear();
+    spi_log_clear();
+    err = send_start_rx_cont();
+    TEST_CHECK(err == ESP_OK);
+    assert_rx_cont_reprogram_spi_sequence();
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_OK);
+
+    /* 10d. sx1276_set_channel() from RXCONT fails mid-plan at SX1276_REG_SYNC_WORD */
+    owner_setup(true, SX1276_PA_PATH_BOOST);
+    enter_rx_cont_and_verify();
+    spi_fault_inject(SPI_OP_WRITE_REG, SX1276_REG_SYNC_WORD, false, 0U, 0U, ESP_FAIL);
+
+    err = sx1276_set_channel(1U);
+    TEST_CHECK(err == ESP_FAIL);
+    TEST_CHECK(s_spi_log_count == 17U);
+    TEST_CHECK(s_spi_log[s_spi_log_count - 1U].addr == SX1276_REG_SYNC_WORD);
+    TEST_CHECK(s_spi_log[s_spi_log_count - 1U].result == ESP_FAIL);
+
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_ERR_INVALID_STATE);
+
+    spi_fault_clear();
+    spi_log_clear();
+    err = send_start_rx_cont();
+    TEST_CHECK(err == ESP_OK);
+    assert_rx_cont_reprogram_spi_sequence();
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_OK);
+
+    /* 10e. Out-of-range channel rejects before apply_register_plan() and preserves RXCONT */
+    spi_log_clear();
+    err = sx1276_set_channel((uint8_t)SX1276_VN920_CHANNEL_COUNT);
+    TEST_CHECK(err == ESP_ERR_INVALID_ARG);
+    TEST_CHECK(s_spi_log_count == 0U);
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_OK);
+
+    printf("PASSED\n");
+}
+
 int main(void)
 {
     printf("=== Starting SX1276 Radio Owner Unit Tests ===\n");
@@ -1618,6 +1751,7 @@ int main(void)
     test_tx_preclear_recovers_from_sticky_txdone_after_irq_clear_spi_failure();
     test_reinit_after_wake_serialized_in_owner_task();
     test_reinit_after_wake_failure_paths_fail_closed();
+    test_apply_register_plan_spi_failure_from_rxcont_clears_mode_and_recovers_rx();
     (void)sx1276_owner_deinit();
     printf("=== ALL SX1276 Radio Owner Unit Tests PASSED ===\n");
     return 0;

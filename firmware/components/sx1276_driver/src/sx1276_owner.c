@@ -38,6 +38,11 @@ static esp_err_t apply_register_plan(const sx1276_register_plan_t *plan)
         return ESP_ERR_INVALID_ARG;
     }
 
+    /* Fail-closed mode tracking (ERR-005, RAD-002): leave RXCONT before Step 1
+     * writes RegOpMode=SLEEP so any SPI failure during plan application cannot
+     * leave stale RXCONT and cause START_RX_CONT to short-circuit. */
+    s_current_mode = SX1276_MODE_STANDBY;
+
     esp_err_t err;
 
     // 1. Enter SLEEP mode first (Semtech SX1276 Rev 7 §4.1.3 / SX1276_DRIVER_OPERATIONS.md §4 & §10:

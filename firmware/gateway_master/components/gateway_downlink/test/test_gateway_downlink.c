@@ -505,7 +505,7 @@ void gateway_session_mgr_revoke_node(uint8_t node_id)
 }
 
 /* =========================================================================
- * Unit Test Scenarios (13)
+ * Unit Test Scenarios (14)
  * ========================================================================= */
 
 static void test_register_callbacks_registers_test_mode(void)
@@ -742,19 +742,46 @@ static void test_tx_timeout_conservatively_records_airtime_and_restores_rx(void)
     printf("  [PASS] test_tx_timeout_conservatively_records_airtime_and_restores_rx\n");
 }
 
+static void test_tx_uncertain_spi_failure_conservatively_records_airtime_and_restores_rx(void)
+{
+    printf("  Testing TX ESP_FAIL (uncertain SPI/TxDone-clear fault) conservatively records airtime (RAD-006) and restores Continuous RX...\n");
+    reset_mocks();
+    init_downlink_worker_ok();
+    s_tx_return_code = ESP_FAIL;
+
+    const uint8_t payload[1] = {0x53U};
+    gateway_downlink_test_mode_callback(payload, sizeof(payload));
+    drain_worker_task();
+
+    TEST_CHECK(s_airtime_check_calls == 1U);
+    TEST_CHECK(s_airtime_check_last_toa_ms == 52U);
+    TEST_CHECK(s_tx_calls == 1U);
+    TEST_CHECK(s_tx_last_len == 1U);
+    TEST_CHECK(s_tx_last_payload[0] == 0x53U);
+    TEST_CHECK(s_airtime_record_calls == 1U);
+    TEST_CHECK(s_airtime_record_last_toa_ms == 52U);
+    TEST_CHECK(s_rx_cont_calls == 1U);
+    TEST_CHECK(s_reinit_calls == 0U);
+    TEST_CHECK(gateway_liveness_is_radio_ok());
+    TEST_CHECK(s_airtime_check_order < s_tx_order);
+    TEST_CHECK(s_tx_order < s_airtime_record_order);
+    TEST_CHECK(s_airtime_record_order < s_rx_cont_order);
+
+    printf("  [PASS] test_tx_uncertain_spi_failure_conservatively_records_airtime_and_restores_rx\n");
+}
+
 static void test_tx_pre_emission_errors_skip_airtime_record_and_restore_rx(void)
 {
     printf("  Testing pre-emission TX errors skip airtime_policy_record_tx() and restore Continuous RX...\n");
 
-    const esp_err_t pre_emission_errors[4] = {
+    const esp_err_t pre_emission_errors[3] = {
         ESP_ERR_INVALID_ARG,
         ESP_ERR_INVALID_STATE,
         ESP_ERR_NOT_SUPPORTED,
-        ESP_FAIL,
     };
     const uint8_t payload[1] = {0x53U};
 
-    for (size_t i = 0U; i < 4U; i++) {
+    for (size_t i = 0U; i < 3U; i++) {
         reset_mocks();
         init_downlink_worker_ok();
         s_tx_return_code = pre_emission_errors[i];
@@ -945,6 +972,7 @@ int main(void)
     test_valid_down_test_mode_worker_tx_then_rx();
     test_airtime_denied_blocks_tx_fail_closed();
     test_tx_timeout_conservatively_records_airtime_and_restores_rx();
+    test_tx_uncertain_spi_failure_conservatively_records_airtime_and_restores_rx();
     test_tx_pre_emission_errors_skip_airtime_record_and_restore_rx();
     test_record_tx_failure_still_restores_rx();
     test_rx_restore_transient_failure_recovers_without_reinit();

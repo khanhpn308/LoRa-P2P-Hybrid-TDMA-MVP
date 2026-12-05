@@ -219,17 +219,18 @@ class TestSx1276OwnerUnit(unittest.TestCase):
                 "Running test_tx_preclear_recovers_from_sticky_txdone_after_irq_clear_spi_failure ... PASSED",
                 "Running test_reinit_after_wake_serialized_in_owner_task ... PASSED",
                 "Running test_reinit_after_wake_failure_paths_fail_closed ... PASSED",
+                "Running test_apply_register_plan_spi_failure_from_rxcont_clears_mode_and_recovers_rx ... PASSED",
             )
             for line in expected_lines:
                 self.assertIn(line, res.stdout)
             return res.stdout
 
     def test_compile_and_run_sx1276_owner_unit_tests(self):
-        """Compile and run all 9 sx1276_owner + sx1276_driver C unit test scenarios under strict C11."""
+        """Compile and run all 10 sx1276_owner + sx1276_driver C unit test scenarios under strict C11."""
         self._compile_and_run_owner_tests()
 
     def test_compile_and_run_sx1276_owner_unit_tests_ndebug(self):
-        """Verify all 9 C unit test scenarios compile and pass with -DNDEBUG (C-010)."""
+        """Verify all 10 C unit test scenarios compile and pass with -DNDEBUG (C-010)."""
         self._compile_and_run_owner_tests(extra_cflags=("-DNDEBUG",))
 
 

@@ -431,9 +431,14 @@ static void gateway_downlink_execute_test_mode_tx(void)
     esp_err_t tx_err = sx1276_tx(k_down_test_mode_frame,
                                  (uint8_t)LORA_MAC_V2_LEN_DOWN_TEST_MODE,
                                  pdMS_TO_TICKS(300));
-    /* Conservative RAD-006 accounting: ESP_ERR_TIMEOUT may occur after RF emission started
-     * (e.g., missed DIO0 TxDone), so record airtime on both ESP_OK and ESP_ERR_TIMEOUT. */
-    if (tx_err == ESP_OK || tx_err == ESP_ERR_TIMEOUT) {
+    /* Conservative RAD-006 accounting: only skip airtime accounting on guaranteed
+     * pre-emission rejections (invalid arg/state or fail-closed TX gate). Any other
+     * outcome (ESP_OK, ESP_ERR_TIMEOUT, ESP_FAIL/SPI fault during TX or TxDone clear)
+     * cannot rule out RF emission and MUST conservatively charge airtime. */
+    const bool pre_emission_rejected = (tx_err == ESP_ERR_INVALID_ARG ||
+                                        tx_err == ESP_ERR_INVALID_STATE ||
+                                        tx_err == ESP_ERR_NOT_SUPPORTED);
+    if (!pre_emission_rejected) {
         esp_err_t record_err = airtime_policy_record_tx(toa_ms);
         if (record_err != ESP_OK) {
             ESP_LOGW(TAG, "[TEST_MODE TX] Failed to record TX airtime (%lu ms): %s",
@@ -441,10 +446,14 @@ static void gateway_downlink_execute_test_mode_tx(void)
         }
         if (tx_err == ESP_OK) {
             ESP_LOGI(TAG, "[TEST_MODE TX] DOWN_TEST_MODE broadcast transmitted successfully");
-        } else {
+        } else if (tx_err == ESP_ERR_TIMEOUT) {
             ESP_LOGW(TAG,
                      "[TEST_MODE TX] DOWN_TEST_MODE TX timed out; conservatively recorded airtime (%lu ms)",
                      (unsigned long)toa_ms);
+        } else {
+            ESP_LOGW(TAG,
+                     "[TEST_MODE TX] DOWN_TEST_MODE TX returned uncertain error (%s); conservatively recorded airtime (%lu ms)",
+                     esp_err_to_name(tx_err), (unsigned long)toa_ms);
         }
     } else {
         ESP_LOGE(TAG, "[TEST_MODE TX] Failed to transmit DOWN_TEST_MODE before emission: %s",

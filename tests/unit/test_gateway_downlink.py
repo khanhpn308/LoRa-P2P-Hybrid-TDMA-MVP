@@ -212,6 +212,7 @@ class TestGatewayDownlinkUnit(unittest.TestCase):
                 "[PASS] test_valid_down_test_mode_worker_tx_then_rx",
                 "[PASS] test_airtime_denied_blocks_tx_fail_closed",
                 "[PASS] test_tx_timeout_conservatively_records_airtime_and_restores_rx",
+                "[PASS] test_tx_uncertain_spi_failure_conservatively_records_airtime_and_restores_rx",
                 "[PASS] test_tx_pre_emission_errors_skip_airtime_record_and_restore_rx",
                 "[PASS] test_record_tx_failure_still_restores_rx",
                 "[PASS] test_rx_restore_transient_failure_recovers_without_reinit",
@@ -224,11 +225,11 @@ class TestGatewayDownlinkUnit(unittest.TestCase):
             return res.stdout
 
     def test_compile_and_run_gateway_downlink_unit_tests(self):
-        """Compile and run all 13 gateway_downlink + gateway_liveness C unit tests under strict C11."""
+        """Compile and run all 14 gateway_downlink + gateway_liveness C unit tests under strict C11."""
         self._compile_and_run_downlink_tests()
 
     def test_compile_and_run_gateway_downlink_unit_tests_ndebug(self):
-        """Verify all 13 C unit tests compile and pass with -DNDEBUG (C-010)."""
+        """Verify all 14 C unit tests compile and pass with -DNDEBUG (C-010)."""
         self._compile_and_run_downlink_tests(extra_cflags=("-DNDEBUG",))
 
 
