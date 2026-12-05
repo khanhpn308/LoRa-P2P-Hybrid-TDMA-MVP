@@ -35,9 +35,12 @@ if str(_repo_root) not in sys.path:
     sys.path.insert(0, str(_repo_root))
 
 from tools.provisioning.nvs_generator import (
+    BITMAP_SIZE,
     CHUNK_ANY,
     DEFAULT_PARTITION_SIZE,
     ENTRY_SIZE,
+    ENTRY_STATE_ERASED,
+    HEADER_SIZE,
     ITEM_TYPE_BLOB,
     ITEM_TYPE_BLOB_DATA,
     ITEM_TYPE_BLOB_IDX,
@@ -724,6 +727,155 @@ class TestNVSSecPartitionInspector(unittest.TestCase):
         with self.assertRaises(ValueError):
             inspect_nvs_sec_partition(b"")
 
+    def test_erased_entries_skipped_and_same_page_update_wins(self):
+        writer = NVSV2PartitionWriter(partition_size=DEFAULT_PARTITION_SIZE)
+        jc_old = bytearray(b"\xff" * 8)
+        struct.pack_into("<I", jc_old, 0, 5)
+        jc_new = bytearray(b"\xff" * 8)
+        struct.pack_into("<I", jc_new, 0, 29)
+        entries = [
+            writer._pack_entry_header(0, ITEM_TYPE_U8, 1, CHUNK_ANY, "nvs_sec", bytes([1]) + b"\xff" * 7),
+            writer._pack_entry_header(1, ITEM_TYPE_U32, 1, CHUNK_ANY, "join_counter", bytes(jc_old)),
+            writer._pack_entry_header(1, ITEM_TYPE_U32, 1, CHUNK_ANY, "join_counter", bytes(jc_new)),
+        ]
+        k_join_bytes = bytes.fromhex(self.k_join)
+        hdr_data = bytearray(b"\xff" * 8)
+        struct.pack_into("<H", hdr_data, 0, len(k_join_bytes))
+        struct.pack_into("<I", hdr_data, 4, writer._crc32(k_join_bytes))
+        entries.append(writer._pack_entry_header(1, ITEM_TYPE_BLOB, 2, CHUNK_ANY, "k_join", bytes(hdr_data)))
+        entries.append(k_join_bytes)
+
+        page0 = bytearray(writer._finalize_page(0, entries, writer._build_page_header(0, PAGE_STATE_ACTIVE)))
+        # Mark slot 1 (old join_counter=5) as ENTRY_STATE_ERASED (0b00)
+        bm_byte = page0[HEADER_SIZE + (1 // 4)]
+        bm_byte &= ~(0x03 << ((1 % 4) * 2))
+        bm_byte |= ENTRY_STATE_ERASED << ((1 % 4) * 2)
+        page0[HEADER_SIZE + (1 // 4)] = bm_byte
+
+        img = bytes(page0) + b"\xff" * (DEFAULT_PARTITION_SIZE - PAGE_SIZE)
+        res = inspect_nvs_sec_partition(img)
+        self.assertTrue(res.is_provisioned)
+        self.assertFalse(res.corrupt_or_unrecognized)
+        self.assertEqual(res.join_counter, 29)
+
+    def test_multichunk_cross_page_v2_blob_with_chunk_start_0x80(self):
+        writer = NVSV2PartitionWriter(partition_size=DEFAULT_PARTITION_SIZE)
+        k_join_bytes = bytes.fromhex("33" * 16 + "44" * 16)
+        chunk0 = k_join_bytes[:16]
+        chunk1 = k_join_bytes[16:]
+
+        def build_blob_data_entries(ns_id: int, key: str, chunk_idx: int, data: bytes) -> list[bytes]:
+            padded = data + b"\xff" * ((ENTRY_SIZE - (len(data) % ENTRY_SIZE)) % ENTRY_SIZE)
+            span = 1 + len(padded) // ENTRY_SIZE
+            hdr = bytearray(b"\xff" * 8)
+            struct.pack_into("<H", hdr, 0, len(data))
+            struct.pack_into("<I", hdr, 4, writer._crc32(data))
+            out = [writer._pack_entry_header(ns_id, ITEM_TYPE_BLOB_DATA, span, chunk_idx, key, bytes(hdr))]
+            for off in range(0, len(padded), ENTRY_SIZE):
+                out.append(padded[off : off + ENTRY_SIZE])
+            return out
+
+        # Page 0 (FULL, seq 0): namespace + chunk 0x80
+        p0_entries = [
+            writer._pack_entry_header(0, ITEM_TYPE_U8, 1, CHUNK_ANY, "nvs_sec", bytes([1]) + b"\xff" * 7),
+            *build_blob_data_entries(1, "k_join", 0x80, chunk0),
+        ]
+        page0 = writer._finalize_page(0, p0_entries, writer._build_page_header(0, PAGE_STATE_FULL))
+
+        # Page 1 (ACTIVE, seq 1): chunk 0x81 + BLOB_IDX (chunk_start=0x80, chunk_count=2)
+        idx_data = bytearray(b"\xff" * 8)
+        struct.pack_into("<I", idx_data, 0, len(k_join_bytes))
+        idx_data[4] = 2
+        idx_data[5] = 0x80
+        p1_entries = [
+            *build_blob_data_entries(1, "k_join", 0x81, chunk1),
+            writer._pack_entry_header(1, ITEM_TYPE_BLOB_IDX, 1, CHUNK_ANY, "k_join", bytes(idx_data)),
+        ]
+        page1 = writer._finalize_page(1, p1_entries, writer._build_page_header(1, PAGE_STATE_ACTIVE))
+
+        img = page0 + page1 + b"\xff" * (DEFAULT_PARTITION_SIZE - 2 * PAGE_SIZE)
+        res = inspect_nvs_sec_partition(img)
+        self.assertTrue(res.is_provisioned)
+        self.assertTrue(res.has_valid_k_join)
+        self.assertFalse(res.corrupt_or_unrecognized)
+
+    def test_entry_level_corruption_inside_valid_page_sets_corrupt_flag(self):
+        base_img = synthesize_nvs_partition(
+            device_mac=self.mac,
+            k_join_hex=self.k_join,
+            join_counter=7,
+            k_beacon_hex=self.k_beacon,
+        )
+
+        # Case A: Corrupt entry header CRC32 on slot 1 (device_mac) while keeping page header valid
+        img_bad_entry_crc = bytearray(base_img)
+        slot1_off = HEADER_SIZE + BITMAP_SIZE + 1 * ENTRY_SIZE
+        img_bad_entry_crc[slot1_off + 4] ^= 0xFF
+        res_a = inspect_nvs_sec_partition(img_bad_entry_crc)
+        self.assertTrue(res_a.corrupt_or_unrecognized)
+
+        # Case B: Corrupt BLOB_DATA payload byte (bad data CRC32) while keeping entry header valid
+        img_bad_data_crc = bytearray(base_img)
+        # Slot 2 is payload of device_mac BLOB_DATA
+        slot2_off = HEADER_SIZE + BITMAP_SIZE + 2 * ENTRY_SIZE
+        img_bad_data_crc[slot2_off] ^= 0xFF
+        res_b = inspect_nvs_sec_partition(img_bad_data_crc)
+        self.assertTrue(res_b.corrupt_or_unrecognized)
+
+        # Case C: Invalid bitmap state 0b01 on slot 0
+        img_bad_bitmap = bytearray(base_img)
+        img_bad_bitmap[HEADER_SIZE] = (img_bad_bitmap[HEADER_SIZE] & ~0x03) | 0x01
+        res_c = inspect_nvs_sec_partition(img_bad_bitmap)
+        self.assertTrue(res_c.corrupt_or_unrecognized)
+
+        # Case D: BLOB_IDX referencing missing chunk
+        writer = NVSV2PartitionWriter(partition_size=DEFAULT_PARTITION_SIZE)
+        idx_data = bytearray(b"\xff" * 8)
+        struct.pack_into("<I", idx_data, 0, 32)
+        idx_data[4] = 1
+        idx_data[5] = 0
+        p_missing_chunk = writer._finalize_page(
+            0,
+            [
+                writer._pack_entry_header(0, ITEM_TYPE_U8, 1, CHUNK_ANY, "nvs_sec", bytes([1]) + b"\xff" * 7),
+                writer._pack_entry_header(1, ITEM_TYPE_BLOB_IDX, 1, CHUNK_ANY, "k_join", bytes(idx_data)),
+            ],
+            writer._build_page_header(0, PAGE_STATE_ACTIVE),
+        )
+        res_d = inspect_nvs_sec_partition(p_missing_chunk + b"\xff" * (DEFAULT_PARTITION_SIZE - PAGE_SIZE))
+        self.assertTrue(res_d.corrupt_or_unrecognized)
+        self.assertFalse(res_d.is_provisioned)
+
+    def test_node_join_firmware_monotonic_counter_inspected(self):
+        writer = NVSV2PartitionWriter(partition_size=DEFAULT_PARTITION_SIZE)
+        base = bytearray(
+            writer.synthesize_credentials_partition(
+                device_mac=self.mac,
+                k_join_hex=self.k_join,
+                join_counter=0,
+                k_beacon_hex=self.k_beacon,
+            )
+        )
+        page0 = bytearray(base[0:PAGE_SIZE])
+        page0[0:32] = writer._build_page_header(seq_num=0, state=PAGE_STATE_FULL)
+
+        ctr_data = bytearray(b"\xff" * 8)
+        struct.pack_into("<I", ctr_data, 0, 53)
+        page1 = writer._finalize_page(
+            1,
+            [
+                writer._pack_entry_header(0, ITEM_TYPE_U8, 1, CHUNK_ANY, "node_join", bytes([2]) + b"\xff" * 7),
+                writer._pack_entry_header(2, ITEM_TYPE_U32, 1, CHUNK_ANY, "join_ctr", bytes(ctr_data)),
+            ],
+            writer._build_page_header(seq_num=1, state=PAGE_STATE_ACTIVE),
+        )
+        img = bytes(page0) + page1 + b"\xff" * (DEFAULT_PARTITION_SIZE - 2 * PAGE_SIZE)
+        res = inspect_nvs_sec_partition(img)
+        self.assertTrue(res.is_provisioned)
+        self.assertTrue(res.has_node_join_counter)
+        self.assertEqual(res.node_join_counter, 53)
+        self.assertEqual(res.join_counter, 53)
+
 
 class TestFullFlashImageResolver(unittest.TestCase):
     """Test prebuilt full-flash resolution, path safety, and overlap checks."""
@@ -1071,6 +1223,127 @@ class TestNodeHardwareLifecycleAndDECSec06(unittest.TestCase):
             self.assertIn("0x1000", joined)
             self.assertIn("0x8000", joined)
             self.assertIn("0x10000", joined)
+
+    def test_partial_nvs_sec_without_valid_k_join_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            build_dir = _create_prebuilt_build_dir(Path(tmpdir))
+            partial_img = synthesize_nvs_partition(
+                device_mac="aabbccddeeff",
+                k_join_hex="00" * 32,
+                join_counter=9,
+                k_beacon_hex="00" * 32,
+            )
+
+            def fake_run(cmd, **kwargs):
+                if "read_flash" in cmd:
+                    Path(cmd[-1]).write_bytes(partial_img)
+                    return MagicMock(returncode=0, stdout="Read OK", stderr="")
+                raise AssertionError(f"Should not execute {cmd} on partial nvs_sec without --force-reprovision")
+
+            with (
+                patch("tools.provisioning.provision_node.find_esptool_path", return_value="/usr/bin/esptool.py"),
+                patch("tools.provisioning.provision_node.subprocess.run", side_effect=fake_run),
+                patch("tools.provisioning.provision_node.register_device_with_backend") as mock_backend,
+            ):
+                config = ProvisioningConfig(port="/dev/ttyUSB0", build_dir=build_dir, dry_run=False)
+                rc = run_provisioning(config)
+
+            self.assertEqual(rc, EXIT_ERROR)
+            mock_backend.assert_not_called()
+
+    def test_node_join_counter_without_nvs_sec_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            build_dir = _create_prebuilt_build_dir(Path(tmpdir))
+            writer = NVSV2PartitionWriter(partition_size=DEFAULT_PARTITION_SIZE)
+            ctr_data = bytearray(b"\xff" * 8)
+            struct.pack_into("<I", ctr_data, 0, 11)
+            page0 = writer._finalize_page(
+                0,
+                [
+                    writer._pack_entry_header(0, ITEM_TYPE_U8, 1, CHUNK_ANY, "node_join", bytes([1]) + b"\xff" * 7),
+                    writer._pack_entry_header(1, ITEM_TYPE_U32, 1, CHUNK_ANY, "join_ctr", bytes(ctr_data)),
+                ],
+                writer._build_page_header(0, PAGE_STATE_ACTIVE),
+            )
+            node_join_only_img = page0 + b"\xff" * (DEFAULT_PARTITION_SIZE - PAGE_SIZE)
+
+            def fake_run(cmd, **kwargs):
+                if "read_flash" in cmd:
+                    Path(cmd[-1]).write_bytes(node_join_only_img)
+                    return MagicMock(returncode=0, stdout="Read OK", stderr="")
+                raise AssertionError(f"Should not execute {cmd} when node_join:join_ctr is present")
+
+            with (
+                patch("tools.provisioning.provision_node.find_esptool_path", return_value="/usr/bin/esptool.py"),
+                patch("tools.provisioning.provision_node.subprocess.run", side_effect=fake_run),
+                patch("tools.provisioning.provision_node.register_device_with_backend") as mock_backend,
+            ):
+                config = ProvisioningConfig(port="/dev/ttyUSB0", build_dir=build_dir, dry_run=False)
+                rc = run_provisioning(config)
+
+            self.assertEqual(rc, EXIT_ERROR)
+            mock_backend.assert_not_called()
+
+    def test_build_dir_override_offset_collision_fails_closed_and_relocated_override_drops_stale(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            build_dir = _create_prebuilt_build_dir(root)
+            alt_pt = root / "alt_pt.bin"
+            alt_app = root / "alt_app.bin"
+            alt_pt.write_bytes(b"\xaa" * 128)
+            alt_app.write_bytes(b"\xbb" * 256)
+
+            # Colliding override offset (partition table placed at app's 0x10000) must fail closed
+            with self.assertRaises(ProvisioningError):
+                resolve_full_flash_images(
+                    build_dir=build_dir,
+                    partition_table_bin=alt_pt,
+                    partition_table_offset=0x10000,
+                )
+
+            # Relocated app override at 0x20000 must drop stale 0x10000 app binary
+            spec = resolve_full_flash_images(
+                build_dir=build_dir,
+                firmware_bin=alt_app,
+                firmware_offset=0x20000,
+            )
+            offsets = [off for off, _ in spec.segments]
+            self.assertEqual(offsets, [0x1000, 0x8000, 0x20000])
+            self.assertEqual(spec.segments[-1][1], alt_app.resolve())
+
+    def test_invalid_nvs_bounds_and_leading_dash_outdir_fail_before_backend(self):
+        with patch("tools.provisioning.provision_node.register_device_with_backend") as mock_backend:
+            rc_neg = run_provisioning(
+                ProvisioningConfig(
+                    port=None,
+                    mac="001122334455",
+                    nvs_partition_offset=-0x1000,
+                    dry_run=True,
+                    mock_backend=True,
+                )
+            )
+            rc_small = run_provisioning(
+                ProvisioningConfig(
+                    port=None,
+                    mac="001122334455",
+                    nvs_partition_size=0x1000,
+                    dry_run=True,
+                    mock_backend=True,
+                )
+            )
+            rc_dash_outdir = run_provisioning(
+                ProvisioningConfig(
+                    port=None,
+                    mac="001122334455",
+                    outdir=Path("-evil-outdir"),
+                    dry_run=True,
+                    mock_backend=True,
+                )
+            )
+        self.assertEqual(rc_neg, EXIT_ERROR)
+        self.assertEqual(rc_small, EXIT_ERROR)
+        self.assertEqual(rc_dash_outdir, EXIT_ERROR)
+        mock_backend.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -13,7 +13,7 @@ Automates the provisioning workflow for ESP32 Sensor Nodes:
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import logging
 import os
@@ -97,6 +97,43 @@ class FlashImageSpec:
     chip: str = "esp32"
     before: Optional[str] = None
     after: Optional[str] = None
+    core_offsets: dict[str, int] = field(default_factory=dict)
+
+
+def validate_nvs_partition_bounds(nvs_offset: int, nvs_size: int) -> tuple[int, int]:
+    """Validate NVS partition flash offset and size fail-closed before side effects."""
+    if not isinstance(nvs_offset, int) or isinstance(nvs_offset, bool) or nvs_offset < 0:
+        raise ProvisioningError(
+            f"Invalid NVS partition offset {nvs_offset!r}: must be a non-negative integer."
+        )
+    min_nvs_size = 3 * 4096
+    if (
+        not isinstance(nvs_size, int)
+        or isinstance(nvs_size, bool)
+        or nvs_size < min_nvs_size
+        or (nvs_size % 4096) != 0
+    ):
+        raise ProvisioningError(
+            f"Invalid NVS partition size {nvs_size!r}: must be a multiple of 0x1000 (>= 0x{min_nvs_size:x})."
+        )
+    return nvs_offset, nvs_size
+
+
+def validate_safe_output_path(path: Path, label: str) -> Path:
+    """Validate a host output file or directory path fail-closed against option injection and symlinks."""
+    raw = str(path)
+    if not raw or not raw.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ProvisioningError(f"Invalid {label} path: empty or contains forbidden control characters.")
+    if raw.startswith("-"):
+        raise ProvisioningError(f"Invalid {label} path '{raw}': leading '-' is not allowed.")
+    if ".." in path.parts:
+        raise ProvisioningError(f"Invalid {label} path '{raw}': parent traversal '..' is not allowed.")
+    if path.is_symlink():
+        raise ProvisioningError(f"Invalid {label} path '{raw}': symlinks are not allowed.")
+    resolved = path.resolve()
+    if resolved.is_symlink():
+        raise ProvisioningError(f"Invalid {label} path '{resolved}': symlinks are not allowed.")
+    return resolved
 
 
 def validate_serial_port(port: Optional[str]) -> str:
@@ -175,8 +212,17 @@ def validate_no_segment_overlaps(
 
     if reserved_ranges:
         for res_start, res_size, res_label in reserved_ranges:
-            if res_size <= 0:
-                continue
+            if (
+                not isinstance(res_start, int)
+                or isinstance(res_start, bool)
+                or res_start < 0
+                or not isinstance(res_size, int)
+                or isinstance(res_size, bool)
+                or res_size <= 0
+            ):
+                raise ProvisioningError(
+                    f"Invalid reserved range for {res_label}: start={res_start!r}, size={res_size!r}."
+                )
             res_end = res_start + res_size
             for seg_start, seg_end, seg_path in enriched:
                 overlaps_empty = (seg_start == seg_end) and (res_start <= seg_start < res_end)
@@ -313,6 +359,7 @@ def parse_flasher_args(build_dir: Path) -> FlashImageSpec:
 
     # Verify all 3 core ESP-IDF sections: bootloader, partition-table, app
     core_sections = ("bootloader", "partition-table", "app")
+    core_offsets: dict[str, int] = {}
     if any(section in data for section in core_sections):
         for section in core_sections:
             sec_obj = data.get(section)
@@ -332,6 +379,7 @@ def parse_flasher_args(build_dir: Path) -> FlashImageSpec:
                     f"flasher_args.json section '{section}' (offset=0x{sec_offset:x}, file='{sec_file_raw}') "
                     "is missing from or inconsistent with 'flash_files'."
                 )
+            core_offsets[section] = sec_offset
     else:
         bootloader_offs = [
             off for off, rel in rel_map.items() if off == 0x1000 or "bootloader" in Path(rel).name.lower()
@@ -349,6 +397,9 @@ def parse_flasher_args(build_dir: Path) -> FlashImageSpec:
                 f"Incomplete flash_files in '{flasher_args_path}': full-flash requires prebuilt "
                 "bootloader, partition-table, and app binaries."
             )
+        core_offsets["bootloader"] = bootloader_offs[0]
+        core_offsets["partition-table"] = part_offs[0]
+        core_offsets["app"] = app_offs[0]
 
     sorted_segments = validate_no_segment_overlaps(list(resolved_map.items()))
     return FlashImageSpec(
@@ -357,6 +408,7 @@ def parse_flasher_args(build_dir: Path) -> FlashImageSpec:
         chip=chip,
         before=before,
         after=after,
+        core_offsets=core_offsets,
     )
 
 
@@ -372,16 +424,24 @@ def resolve_full_flash_images(
     nvs_size: int = DEFAULT_PARTITION_SIZE,
 ) -> FlashImageSpec:
     """Resolve and validate prebuilt firmware binaries and offsets without invoking `idf.py build`."""
+    validate_nvs_partition_bounds(nvs_offset, nvs_size)
+
     if build_dir is not None:
         base_spec = parse_flasher_args(build_dir)
-        seg_map = dict(base_spec.segments)
-        if bootloader_bin is not None:
-            seg_map[bootloader_offset] = validate_safe_binary_path(bootloader_bin, "bootloader")
-        if partition_table_bin is not None:
-            seg_map[partition_table_offset] = validate_safe_binary_path(partition_table_bin, "partition-table")
-        if firmware_bin is not None:
-            seg_map[firmware_offset] = validate_safe_binary_path(firmware_bin, "firmware")
-        segments = list(seg_map.items())
+        segments: list[tuple[int, Path]] = list(base_spec.segments)
+        override_specs = [
+            ("bootloader", bootloader_bin, bootloader_offset),
+            ("partition-table", partition_table_bin, partition_table_offset),
+            ("app", firmware_bin, firmware_offset),
+        ]
+        for section_name, override_path, override_offset in override_specs:
+            if override_path is None:
+                continue
+            prior_offset = base_spec.core_offsets.get(section_name)
+            if prior_offset is not None:
+                segments = [(off, p) for off, p in segments if off != prior_offset]
+            label = "firmware" if section_name == "app" else section_name
+            segments.append((override_offset, validate_safe_binary_path(override_path, label)))
         write_flash_args = list(base_spec.write_flash_args)
         chip = base_spec.chip
         before = base_spec.before
@@ -704,6 +764,7 @@ def read_nvs_partition(
         raise ProvisioningError(f"Disallowed chip '{chip}' for esptool read_flash.")
     if nvs_offset < 0 or nvs_size <= 0:
         raise ProvisioningError(f"Invalid NVS read_flash range: offset=0x{nvs_offset:x}, size=0x{nvs_size:x}")
+    resolved_output = validate_safe_output_path(output_path, "read_flash output")
 
     cmd = build_esptool_base_cmd(esptool_path) + [
         "--chip",
@@ -715,7 +776,7 @@ def read_nvs_partition(
         "read_flash",
         hex(nvs_offset),
         hex(nvs_size),
-        str(output_path),
+        str(resolved_output),
     ]
     logger.info(
         "Inspecting existing NVS partition on %s (offset=0x%x, size=0x%x)...",
@@ -723,17 +784,20 @@ def read_nvs_partition(
         nvs_offset,
         nvs_size,
     )
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+    except subprocess.SubprocessError as exc:
+        raise ProvisioningError(f"esptool read_flash execution error: {exc}") from exc
     if proc.returncode != 0:
         raise ProvisioningError(
             f"esptool read_flash failed (exit code {proc.returncode}):\n{proc.stderr}\n{proc.stdout}"
         )
-    if not output_path.is_file() or output_path.stat().st_size != nvs_size:
-        actual = output_path.stat().st_size if output_path.is_file() else 0
+    if not resolved_output.is_file() or resolved_output.stat().st_size != nvs_size:
+        actual = resolved_output.stat().st_size if resolved_output.is_file() else 0
         raise ProvisioningError(
             f"esptool read_flash produced incomplete NVS dump: expected {nvs_size} bytes, got {actual}."
         )
-    os.chmod(output_path, 0o600)
+    os.chmod(resolved_output, 0o600)
 
 
 def inspect_device_nvs_sec(
@@ -809,18 +873,15 @@ def flash_device(
     if nvs_bin is not None:
         if nvs_offset is None:
             raise ProvisioningError("nvs_offset is required when nvs_bin is provided.")
-        if not nvs_bin.is_file():
-            raise ProvisioningError(f"NVS binary not found: {nvs_bin}")
-        segments.append((nvs_offset, nvs_bin))
+        resolved_nvs = validate_safe_binary_path(nvs_bin, "NVS")
+        segments.append((nvs_offset, resolved_nvs))
 
     if firmware_bin is not None:
-        if not firmware_bin.is_file():
-            raise ProvisioningError(f"Firmware binary not found: {firmware_bin}")
+        resolved_fw = validate_safe_binary_path(firmware_bin, "firmware")
         fw_off = firmware_offset if firmware_offset is not None else 0x10000
-        fw_resolved = firmware_bin.resolve()
-        already_present = any(off == fw_off and p.resolve() == fw_resolved for off, p in segments)
+        already_present = any(off == fw_off and p.resolve() == resolved_fw for off, p in segments)
         if not already_present:
-            segments.append((fw_off, firmware_bin))
+            segments.append((fw_off, resolved_fw))
 
     if not segments:
         raise ProvisioningError("No flash segments specified for esptool write_flash.")
@@ -837,10 +898,13 @@ def flash_device(
     if validated_wf_args:
         cmd.extend(validated_wf_args)
     for off, seg_path in sorted_segments:
-        cmd.extend([hex(off), str(seg_path)])
+        cmd.extend([hex(off), str(seg_path.resolve())])
 
     logger.info("Executing esptool flashing command: %s", " ".join(cmd))
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
+    except subprocess.SubprocessError as exc:
+        raise ProvisioningError(f"esptool write_flash execution error: {exc}") from exc
     if proc.returncode != 0:
         raise ProvisioningError(
             f"esptool write_flash failed (exit code {proc.returncode}):\n{proc.stderr}\n{proc.stdout}"
@@ -856,7 +920,13 @@ def run_provisioning(config: ProvisioningConfig) -> int:
     k_beacon_raw: Optional[bytearray] = None
 
     try:
-        # 0. Resolve and validate prebuilt full-flash images fail-closed first
+        # 0. Resolve and validate prebuilt full-flash images and --outdir fail-closed first
+        validated_outdir: Optional[Path] = None
+        if config.outdir is not None:
+            validated_outdir = validate_safe_output_path(Path(config.outdir), "--outdir")
+            if validated_outdir.exists() and not validated_outdir.is_dir():
+                raise ProvisioningError(f"Invalid --outdir '{validated_outdir}': path exists and is not a directory.")
+
         flash_spec = resolve_full_flash_images(
             build_dir=config.build_dir,
             bootloader_bin=config.bootloader_bin,
@@ -886,6 +956,16 @@ def run_provisioning(config: ProvisioningConfig) -> int:
                     raise ProvisioningError(
                         "NVS partition contains non-empty unrecognized/corrupt data; "
                         "refusing to overwrite without --force-reprovision."
+                    )
+                if inspection.has_nvs_sec_namespace and not inspection.has_valid_k_join:
+                    raise ProvisioningError(
+                        "Existing 'nvs_sec' namespace detected without a valid non-zero K_JOIN; "
+                        "refusing to overwrite potential monotonic JOIN_COUNTER without --force-reprovision (DEC-SEC-06)."
+                    )
+                if inspection.has_node_join_counter and not inspection.is_provisioned:
+                    raise ProvisioningError(
+                        f"Existing monotonic 'node_join:join_ctr' ({inspection.node_join_counter}) detected "
+                        "without valid 'nvs_sec'; refusing to overwrite without --force-reprovision (DEC-SEC-06)."
                     )
                 if inspection.is_provisioned:
                     logger.info(
@@ -968,9 +1048,10 @@ def run_provisioning(config: ProvisioningConfig) -> int:
             logger.info("[DRY-RUN] Backend registration skipped (--skip-backend).")
 
         # 5. Prepare Workspace Directory for NVS Synthesis
-        if config.outdir:
-            work_dir = Path(config.outdir)
-            work_dir.mkdir(parents=True, exist_ok=True)
+        if validated_outdir is not None:
+            work_dir = validated_outdir
+            work_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(work_dir, 0o700)
         else:
             temp_dir_obj = tempfile.TemporaryDirectory(prefix="nvs_prov_")
             os.chmod(temp_dir_obj.name, 0o700)

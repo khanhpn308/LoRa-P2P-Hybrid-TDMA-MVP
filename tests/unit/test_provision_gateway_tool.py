@@ -61,6 +61,25 @@ def make_synthetic_pem(label: str, body_chars: int = 1200) -> bytes:
     return (begin_hdr + body + end_hdr).encode("utf-8")
 
 
+_GATEWAY_SCP_ENV_KEYS = (
+    "GATEWAY_SCP_HOST",
+    "GATEWAY_SCP_USER",
+    "GATEWAY_SCP_PORT",
+    "GATEWAY_SCP_IDENTITY",
+    "GATEWAY_SCP_REMOTE_DIR",
+    "GATEWAY_SCP_REMOTE_CA_DIR",
+    "GATEWAY_SCP_REMOTE_CLIENT_DIR",
+    "GATEWAY_CERT_DIR",
+)
+
+
+def _clean_scp_env(overrides: dict[str, str] | None = None) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in _GATEWAY_SCP_ENV_KEYS}
+    if overrides:
+        env.update(overrides)
+    return env
+
+
 class TestGatewayProvisioningValidation(unittest.TestCase):
     def test_validate_gateway_id(self):
         self.assertEqual(validate_gateway_id("gw-a"), "gw-a")
@@ -462,14 +481,16 @@ class TestGatewayDECSec01AndSCPFullFlash(unittest.TestCase):
     def test_scp_dry_run_and_env_fallbacks_do_not_invoke_network(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             build_dir = _create_gateway_build_dir(Path(tmpdir))
-            env = {
-                "GATEWAY_SCP_HOST": "broker.lab.local",
-                "GATEWAY_SCP_USER": "ops",
-                "GATEWAY_SCP_PORT": "2200",
-                "GATEWAY_SCP_REMOTE_DIR": "/srv/certs",
-            }
+            env = _clean_scp_env(
+                {
+                    "GATEWAY_SCP_HOST": "broker.lab.local",
+                    "GATEWAY_SCP_USER": "ops",
+                    "GATEWAY_SCP_PORT": "2200",
+                    "GATEWAY_SCP_REMOTE_DIR": "/srv/certs",
+                }
+            )
             with (
-                patch.dict(os.environ, env, clear=False),
+                patch.dict(os.environ, env, clear=True),
                 patch("tools.provisioning.provision_gateway.fetch_gateway_certs_via_scp") as mock_scp,
                 self.assertLogs("provision_gateway", level="INFO") as logs,
             ):
@@ -519,6 +540,7 @@ class TestGatewayDECSec01AndSCPFullFlash(unittest.TestCase):
                 return fake_esptool_run(cmd, **kwargs)
 
             with (
+                patch.dict(os.environ, _clean_scp_env(), clear=True),
                 patch("tools.provisioning.provision_gateway.shutil.which", return_value="/usr/bin/scp"),
                 patch("tools.provisioning.provision_gateway.find_esptool_path", return_value="/usr/bin/esptool.py"),
                 patch("tools.provisioning.provision_gateway.subprocess.run", side_effect=dispatch_run),
@@ -602,6 +624,7 @@ class TestGatewayDECSec01AndSCPFullFlash(unittest.TestCase):
                 return real_run(cmd, **kwargs)
 
             with (
+                patch.dict(os.environ, _clean_scp_env(), clear=True),
                 patch(
                     "tools.provisioning.provision_gateway.shutil.which",
                     side_effect=lambda name: "/usr/bin/scp" if name == "scp" else real_which(name),
@@ -626,7 +649,7 @@ class TestGatewayDECSec01AndSCPFullFlash(unittest.TestCase):
             mock_flash.assert_not_called()
 
     def test_missing_or_ambiguous_cert_source_fails_closed(self):
-        with patch.dict(os.environ, {"GATEWAY_SCP_HOST": ""}, clear=False):
+        with patch.dict(os.environ, _clean_scp_env(), clear=True):
             self.assertEqual(provision_gateway_main(["--gateway-id", "gw-a", "--dry-run"]), EXIT_ERROR)
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -728,9 +751,14 @@ class TestGatewayDECSec01AndSCPFullFlash(unittest.TestCase):
                 os.chdir(prev_cwd)
 
             self.assertEqual(len(scp_calls), 3)
+            expected_dest_dir = (root / "rel_certs").resolve()
             for cmd in scp_calls:
                 self.assertTrue(cmd[-1].startswith("/"), f"Expected absolute local path in scp cmd, got {cmd[-1]}")
-                self.assertEqual(Path(cmd[-1]).parent, (root / "rel_certs").resolve())
+                self.assertEqual(Path(cmd[-1]).parent.parent, expected_dest_dir)
+                self.assertTrue(Path(cmd[-1]).parent.name.startswith(".scp_stage_"))
+            self.assertTrue((expected_dest_dir / "ca.crt").is_file())
+            self.assertTrue((expected_dest_dir / "gw-a.crt").is_file())
+            self.assertTrue((expected_dest_dir / "gw-a.key").is_file())
 
             with (
                 patch("tools.provisioning.provision_gateway.shutil.which", return_value="/usr/bin/scp"),
@@ -749,21 +777,22 @@ class TestGatewayDECSec01AndSCPFullFlash(unittest.TestCase):
 
     def test_cli_and_env_cert_dir_validation_fails_closed_in_dry_run(self):
         for bad_cert_dir in ("evil:dir", "../escape", "-bad", "/tmp/bad\ndir"):
-            rc_cli = provision_gateway_main(
-                [
-                    "--gateway-id",
-                    "gw-a",
-                    "--scp-host",
-                    "192.0.2.50",
-                    "--scp-remote-dir",
-                    "/srv/certs",
-                    f"--cert-dir={bad_cert_dir}",
-                    "--dry-run",
-                ]
-            )
+            with patch.dict(os.environ, _clean_scp_env(), clear=True):
+                rc_cli = provision_gateway_main(
+                    [
+                        "--gateway-id",
+                        "gw-a",
+                        "--scp-host",
+                        "192.0.2.50",
+                        "--scp-remote-dir",
+                        "/srv/certs",
+                        f"--cert-dir={bad_cert_dir}",
+                        "--dry-run",
+                    ]
+                )
             self.assertEqual(rc_cli, EXIT_ERROR, f"Expected EXIT_ERROR for --cert-dir {bad_cert_dir!r}")
 
-            with patch.dict(os.environ, {"GATEWAY_CERT_DIR": bad_cert_dir}, clear=False):
+            with patch.dict(os.environ, _clean_scp_env({"GATEWAY_CERT_DIR": bad_cert_dir}), clear=True):
                 rc_env = provision_gateway_main(
                     [
                         "--gateway-id",
@@ -827,6 +856,7 @@ class TestGatewayDECSec01AndSCPFullFlash(unittest.TestCase):
                 return MagicMock(returncode=0, stdout="", stderr="")
 
             with (
+                patch.dict(os.environ, _clean_scp_env(), clear=True),
                 patch(
                     "tools.provisioning.provision_gateway.shutil.which",
                     side_effect=lambda name: "/usr/bin/scp" if name == "scp" else None,
@@ -848,6 +878,116 @@ class TestGatewayDECSec01AndSCPFullFlash(unittest.TestCase):
                 )
             self.assertEqual(rc_scp, EXIT_ERROR)
             mock_flash.assert_not_called()
+
+    def test_scp_host_rejects_ipv6_scope_id_and_remote_dir_rejects_normalized_leading_dash(self):
+        for bad_host in (
+            "fe80::1%eth0",
+            "[fe80::1%eth0]",
+            "fe80::1%x]:*.key",
+            "[fe80::1%x]:..]",
+            "2001:db8::1*",
+            "broker.internal~",
+        ):
+            with self.assertRaises(ProvisioningError, msg=f"Expected rejection for host {bad_host!r}"):
+                validate_scp_host(bad_host)
+
+        for bad_remote_dir in ("./-f", "./-r/certs", "-flag", "././-opt"):
+            with self.assertRaises(ProvisioningError, msg=f"Expected rejection for remote dir {bad_remote_dir!r}"):
+                validate_scp_remote_dir(bad_remote_dir)
+
+    def test_scp_rejects_symlink_cert_dir_and_destination_files_without_touching_target(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            victim_dir = root / "victim_dir"
+            victim_dir.mkdir()
+            victim_file = victim_dir / "precious.txt"
+            victim_file.write_text("DO_NOT_OVERWRITE", encoding="utf-8")
+
+            symlink_dir = root / "symlink_certs"
+            symlink_dir.symlink_to(victim_dir)
+            with self.assertRaises(ProvisioningError):
+                validate_scp_cert_dir(symlink_dir)
+
+            real_cert_dir = root / "real_certs"
+            real_cert_dir.mkdir()
+            key_symlink = real_cert_dir / "gw-a.key"
+            key_symlink.symlink_to(victim_file)
+
+            with (
+                patch("tools.provisioning.provision_gateway.shutil.which", return_value="/usr/bin/scp"),
+                patch("tools.provisioning.provision_gateway.subprocess.run") as mock_run,
+            ):
+                with self.assertRaises(ProvisioningError):
+                    fetch_gateway_certs_via_scp(
+                        gateway_id="gw-a",
+                        scp_host="192.0.2.50",
+                        remote_ca_dir="/srv/certs",
+                        remote_client_dir="/srv/certs",
+                        dest_dir=real_cert_dir,
+                    )
+                mock_run.assert_not_called()
+
+            self.assertEqual(victim_file.read_text(encoding="utf-8"), "DO_NOT_OVERWRITE")
+
+    def test_scp_keyboard_interrupt_wipes_staged_key_and_timeout_returns_exit_error(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            dest_dir = root / "certs"
+            wiped_paths: list[Path] = []
+            real_wipe = __import__("tools.provisioning.provision_gateway", fromlist=["secure_wipe_file"]).secure_wipe_file
+
+            def spy_wipe(path: Path) -> None:
+                wiped_paths.append(path)
+                real_wipe(path)
+
+            def fake_interrupt_scp(cmd, **kwargs):
+                self.assertEqual(kwargs.get("umask"), 0o077)
+                self.assertIn("BatchMode=yes", cmd)
+                dest = Path(cmd[-1])
+                dest.write_bytes(b"PARTIAL_SECRET_KEY")
+                if dest.name.endswith(".key"):
+                    raise KeyboardInterrupt("simulated ctrl-c")
+                return MagicMock(returncode=0, stdout="", stderr="")
+
+            with (
+                patch("tools.provisioning.provision_gateway.shutil.which", return_value="/usr/bin/scp"),
+                patch("tools.provisioning.provision_gateway.subprocess.run", side_effect=fake_interrupt_scp),
+                patch("tools.provisioning.provision_gateway.secure_wipe_file", side_effect=spy_wipe),
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    fetch_gateway_certs_via_scp(
+                        gateway_id="gw-a",
+                        scp_host="192.0.2.50",
+                        remote_ca_dir="/srv/certs",
+                        remote_client_dir="/srv/certs",
+                        dest_dir=dest_dir,
+                    )
+
+            self.assertTrue(any(p.name == "gw-a.key" for p in wiped_paths))
+            self.assertFalse((dest_dir / "gw-a.key").exists())
+
+            # TimeoutExpired must be caught cleanly and return EXIT_ERROR
+            with (
+                patch.dict(os.environ, _clean_scp_env(), clear=True),
+                patch("tools.provisioning.provision_gateway.shutil.which", return_value="/usr/bin/scp"),
+                patch(
+                    "tools.provisioning.provision_gateway.subprocess.run",
+                    side_effect=subprocess.TimeoutExpired(cmd=["scp"], timeout=30),
+                ),
+            ):
+                rc = provision_gateway_main(
+                    [
+                        "--gateway-id",
+                        "gw-a",
+                        "--scp-host",
+                        "192.0.2.50",
+                        "--scp-remote-dir",
+                        "/srv/certs",
+                        "--port",
+                        "/dev/ttyUSB0",
+                    ]
+                )
+            self.assertEqual(rc, EXIT_ERROR)
 
 
 if __name__ == "__main__":

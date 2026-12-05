@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import logging
 from pathlib import Path
+import subprocess
 import sys
 from typing import Optional
 
@@ -68,7 +69,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.role == "gateway":
         try:
             return provision_gateway.run_provisioning(args)
-        except (ProvisioningError, ValueError, OSError) as exc:
+        except (ProvisioningError, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
             logger.error("Gateway flash & provisioning failed: %s", exc)
             return EXIT_ERROR
 

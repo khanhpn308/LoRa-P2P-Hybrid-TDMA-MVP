@@ -50,6 +50,8 @@ try:
         resolve_full_flash_images,
         secure_wipe_file,
         validate_no_segment_overlaps,
+        validate_safe_binary_path,
+        validate_safe_output_path,
         validate_serial_port,
         zeroize_memory,
     )
@@ -77,6 +79,8 @@ except ImportError:
         resolve_full_flash_images,
         secure_wipe_file,
         validate_no_segment_overlaps,
+        validate_safe_binary_path,
+        validate_safe_output_path,
         validate_serial_port,
         zeroize_memory,
     )
@@ -108,12 +112,19 @@ def validate_scp_host(host: str) -> str:
         raise ProvisioningError("Invalid --scp-host: whitespace and control characters are not allowed.")
     if host.startswith("-"):
         raise ProvisioningError(f"Invalid --scp-host '{host}': leading '-' is not allowed.")
-    if any(ch in host for ch in (";", "&", "|", "$", "`", "(", ")", "<", ">", "\\", "'", '"', "/", "@")):
+    if any(
+        ch in host
+        for ch in (";", "&", "|", "$", "`", "(", ")", "<", ">", "\\", "'", '"', "/", "@", "%", "*", "?", "~", "{", "}")
+    ):
         raise ProvisioningError(f"Invalid --scp-host '{host}': forbidden characters detected.")
 
     candidate = host[1:-1] if (host.startswith("[") and host.endswith("]")) else host
+    if "[" in candidate or "]" in candidate or "%" in candidate:
+        raise ProvisioningError(f"Invalid --scp-host '{host}': invalid bracket or IPv6 scope syntax.")
     try:
         ip_obj = ipaddress.ip_address(candidate)
+        if getattr(ip_obj, "scope_id", None) is not None or "%" in str(ip_obj):
+            raise ProvisioningError(f"Invalid --scp-host '{host}': IPv6 zone/scope IDs are not allowed.")
         return str(ip_obj)
     except ValueError:
         pass
@@ -162,7 +173,16 @@ def validate_scp_remote_dir(remote_dir: str) -> str:
     posix_path = PurePosixPath(remote_dir)
     if ".." in posix_path.parts:
         raise ProvisioningError(f"Invalid remote SCP directory '{remote_dir}': parent traversal '..' is not allowed.")
-    return remote_dir
+    normalized = str(posix_path)
+    if (
+        not posix_path.parts
+        or normalized.startswith("-")
+        or posix_path.parts[0].startswith("-")
+    ):
+        raise ProvisioningError(
+            f"Invalid remote SCP directory '{remote_dir}': normalized path '{normalized}' must not start with '-'."
+        )
+    return normalized
 
 
 def validate_scp_identity(path: Path) -> Path:
@@ -199,9 +219,13 @@ def validate_scp_cert_dir(path: Path) -> Path:
         raise ProvisioningError(
             f"Invalid --cert-dir path '{raw}': relative path containing ':' is ambiguous with remote scp specs."
         )
+    if path.is_symlink():
+        raise ProvisioningError(f"Invalid --cert-dir path '{raw}': symlinks are not allowed.")
     resolved = path.resolve()
     if not resolved.is_absolute():
         raise ProvisioningError(f"Invalid --cert-dir path '{raw}': failed to resolve to an absolute path.")
+    if resolved.is_symlink():
+        raise ProvisioningError(f"Invalid --cert-dir path '{resolved}': symlinks are not allowed.")
     if resolved.exists() and not resolved.is_dir():
         raise ProvisioningError(f"Invalid --cert-dir path '{resolved}': path exists and is not a directory.")
     return resolved
@@ -211,6 +235,8 @@ def _format_scp_remote_spec(host: str, user: Optional[str], remote_dir: str, fil
     host_part = f"[{host}]" if ":" in host else host
     target_prefix = f"{user}@{host_part}" if user else host_part
     remote_file = str(PurePosixPath(remote_dir) / filename)
+    if remote_file.startswith("-"):
+        raise ProvisioningError(f"Invalid remote SCP file path '{remote_file}': leading '-' is not allowed.")
     return f"{target_prefix}:{remote_file}"
 
 
@@ -251,48 +277,91 @@ def fetch_gateway_certs_via_scp(
             raise ProvisioningError("scp executable not found in PATH.")
         scp_bin = resolved_bin
 
-    clean_dest_dir.mkdir(parents=True, exist_ok=True)
+    if clean_dest_dir.is_symlink():
+        raise ProvisioningError(f"Refusing to download certificates into symlink directory: {clean_dest_dir}")
+    clean_dest_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(clean_dest_dir, 0o700)
 
     local_ca = clean_dest_dir / "ca.crt"
     local_cert = clean_dest_dir / f"{clean_gw_id}.crt"
     local_key = clean_dest_dir / f"{clean_gw_id}.key"
+    for target in (local_ca, local_cert, local_key):
+        if target.is_symlink():
+            raise ProvisioningError(f"Refusing to overwrite symlink certificate path: {target}")
+
+    stage_dir_obj = tempfile.TemporaryDirectory(prefix=".scp_stage_", dir=str(clean_dest_dir))
+    stage_dir = Path(stage_dir_obj.name)
+    os.chmod(stage_dir, 0o700)
+
+    staged_ca = stage_dir / "ca.crt"
+    staged_cert = stage_dir / f"{clean_gw_id}.crt"
+    staged_key = stage_dir / f"{clean_gw_id}.key"
 
     transfers = [
-        (_format_scp_remote_spec(clean_host, clean_user, clean_ca_dir, "ca.crt"), local_ca, False),
+        (_format_scp_remote_spec(clean_host, clean_user, clean_ca_dir, "ca.crt"), staged_ca, local_ca, False),
         (
             _format_scp_remote_spec(clean_host, clean_user, clean_client_dir, f"{clean_gw_id}.crt"),
+            staged_cert,
             local_cert,
             False,
         ),
         (
             _format_scp_remote_spec(clean_host, clean_user, clean_client_dir, f"{clean_gw_id}.key"),
+            staged_key,
             local_key,
             True,
         ),
     ]
 
+    promoted_key = False
     try:
-        for remote_spec, local_dest, is_key in transfers:
+        for remote_spec, staged_dest, _final_dest, is_key in transfers:
             cmd = [scp_bin, "-q"]
             if clean_port is not None:
                 cmd.extend(["-P", str(clean_port)])
             if clean_identity is not None:
                 cmd.extend(["-i", str(clean_identity)])
-            cmd.extend(["-o", "ConnectTimeout=15", "--", remote_spec, str(local_dest)])
+            cmd.extend(["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "--", remote_spec, str(staged_dest)])
 
-            logger.info("Fetching %s via scp into %s...", local_dest.name, clean_dest_dir)
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
-            if proc.returncode != 0 or not local_dest.is_file():
-                detail = proc.stderr.strip() or proc.stdout.strip() or "file not created"
-                raise ProvisioningError(
-                    f"scp transfer failed for '{local_dest.name}' (exit {proc.returncode}): {detail}"
+            logger.info("Fetching %s via scp into %s...", staged_dest.name, clean_dest_dir)
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                    umask=0o077,
                 )
-            os.chmod(local_dest, 0o600 if is_key else 0o644)
-    except Exception:
-        if local_key.exists():
+            except subprocess.SubprocessError as exc:
+                raise ProvisioningError(f"scp transfer error for '{staged_dest.name}': {exc}") from exc
+            if proc.returncode != 0 or not staged_dest.is_file() or staged_dest.is_symlink():
+                detail = proc.stderr.strip() or proc.stdout.strip() or "file not created or symlink rejected"
+                raise ProvisioningError(
+                    f"scp transfer failed for '{staged_dest.name}' (exit {proc.returncode}): {detail}"
+                )
+            os.chmod(staged_dest, 0o600 if is_key else 0o644)
+
+        for _remote_spec, staged_dest, final_dest, is_key in transfers:
+            if final_dest.is_symlink():
+                raise ProvisioningError(f"Refusing to replace symlink certificate path: {final_dest}")
+            os.replace(staged_dest, final_dest)
+            os.chmod(final_dest, 0o600 if is_key else 0o644)
+            if is_key:
+                promoted_key = True
+    except BaseException:
+        if staged_key.exists() and not staged_key.is_symlink():
+            secure_wipe_file(staged_key)
+        if promoted_key and local_key.exists() and not local_key.is_symlink():
             secure_wipe_file(local_key)
         raise
+    finally:
+        if staged_key.exists() and not staged_key.is_symlink():
+            secure_wipe_file(staged_key)
+        try:
+            stage_dir_obj.cleanup()
+        except OSError:
+            pass
 
     return local_ca, local_cert, local_key
 
@@ -312,13 +381,16 @@ def extract_cert_common_name(cert_path: Path) -> str:
     """Extract X.509 Subject CN using openssl CLI (fails closed if openssl is missing)."""
     openssl_bin = _require_openssl_bin()
 
-    proc = subprocess.run(
-        [openssl_bin, "x509", "-in", str(cert_path), "-noout", "-subject", "-nameopt", "RFC2253"],
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            [openssl_bin, "x509", "-in", str(cert_path), "-noout", "-subject", "-nameopt", "RFC2253"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except subprocess.SubprocessError as exc:
+        raise ProvisioningError(f"openssl failed while inspecting '{cert_path}': {exc}") from exc
     if proc.returncode != 0:
         raise ProvisioningError(
             f"openssl failed to inspect certificate '{cert_path}': {proc.stderr.strip()}"
@@ -338,18 +410,21 @@ def verify_cert_and_key_pair(cert_path: Path, key_path: Path) -> None:
     """Verify public key of client certificate matches client private key via openssl."""
     openssl_bin = _require_openssl_bin()
 
-    cert_pub = subprocess.run(
-        [openssl_bin, "x509", "-in", str(cert_path), "-pubkey", "-noout"],
-        capture_output=True,
-        timeout=10,
-        check=False,
-    )
-    key_pub = subprocess.run(
-        [openssl_bin, "pkey", "-in", str(key_path), "-pubout"],
-        capture_output=True,
-        timeout=10,
-        check=False,
-    )
+    try:
+        cert_pub = subprocess.run(
+            [openssl_bin, "x509", "-in", str(cert_path), "-pubkey", "-noout"],
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        key_pub = subprocess.run(
+            [openssl_bin, "pkey", "-in", str(key_path), "-pubout"],
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+    except subprocess.SubprocessError as exc:
+        raise ProvisioningError(f"openssl failed while verifying cert/key pair: {exc}") from exc
     if cert_pub.returncode != 0 or key_pub.returncode != 0:
         raise ProvisioningError("Failed to extract public key from client certificate or private key")
     if cert_pub.stdout.strip() != key_pub.stdout.strip():
@@ -362,13 +437,16 @@ def verify_cert_signed_by_ca(ca_path: Path, cert_path: Path) -> None:
     """Verify client certificate chains to ca_cert via openssl verify."""
     openssl_bin = _require_openssl_bin()
 
-    proc = subprocess.run(
-        [openssl_bin, "verify", "-CAfile", str(ca_path), str(cert_path)],
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            [openssl_bin, "verify", "-CAfile", str(ca_path), str(cert_path)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except subprocess.SubprocessError as exc:
+        raise ProvisioningError(f"openssl failed during CA verification: {exc}") from exc
     if proc.returncode != 0:
         raise ProvisioningError(
             f"Client certificate '{cert_path.name}' failed CA verification against '{ca_path.name}': "
@@ -398,21 +476,18 @@ def flash_gateway_nvs_esptool(
         raise ProvisioningError(f"Disallowed before mode '{before}' for esptool write_flash.")
     if after is not None and after not in ALLOWED_AFTER_MODES:
         raise ProvisioningError(f"Disallowed after mode '{after}' for esptool write_flash.")
-    if not nvs_bin_path.is_file():
-        raise ProvisioningError(f"NVS binary not found: {nvs_bin_path}")
+    resolved_nvs = validate_safe_binary_path(nvs_bin_path, "NVS")
 
     validated_wf_args = _validate_write_flash_args(write_flash_args) if write_flash_args else []
 
     segments: list[tuple[int, Path]] = list(flash_segments) if flash_segments else []
-    segments.append((nvs_offset, nvs_bin_path))
+    segments.append((nvs_offset, resolved_nvs))
 
     if firmware_bin_path is not None:
-        if not firmware_bin_path.is_file():
-            raise ProvisioningError(f"Firmware binary not found: {firmware_bin_path}")
-        fw_resolved = firmware_bin_path.resolve()
+        fw_resolved = validate_safe_binary_path(firmware_bin_path, "firmware")
         already_present = any(off == firmware_offset and p.resolve() == fw_resolved for off, p in segments)
         if not already_present:
-            segments.append((firmware_offset, firmware_bin_path))
+            segments.append((firmware_offset, fw_resolved))
 
     sorted_segments = validate_no_segment_overlaps(segments)
 
@@ -426,7 +501,7 @@ def flash_gateway_nvs_esptool(
     if validated_wf_args:
         cmd.extend(validated_wf_args)
     for off, seg_path in sorted_segments:
-        cmd.extend([hex(off), str(seg_path)])
+        cmd.extend([hex(off), str(seg_path.resolve())])
 
     logger.info(
         "Executing esptool flash to port %s (NVS offset=0x%x, total_segments=%d)...",
@@ -434,7 +509,10 @@ def flash_gateway_nvs_esptool(
         nvs_offset,
         len(sorted_segments),
     )
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
+    except subprocess.SubprocessError as exc:
+        raise ProvisioningError(f"esptool write_flash execution error: {exc}") from exc
     if proc.returncode != 0:
         raise ProvisioningError(
             f"esptool write_flash failed (exit {proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
@@ -830,7 +908,7 @@ def run_provisioning(args: argparse.Namespace) -> int:
         )
 
         if args.output_bin is not None:
-            target_bin = args.output_bin
+            target_bin = validate_safe_output_path(args.output_bin, "--output-bin")
         else:
             tmp_dir_obj = tempfile.TemporaryDirectory(prefix="gw_nvs_tls_")
             os.chmod(tmp_dir_obj.name, 0o700)
@@ -912,7 +990,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = parser.parse_args(argv)
     try:
         return run_provisioning(args)
-    except (ProvisioningError, ValueError, OSError) as exc:
+    except (ProvisioningError, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         logger.error("Gateway mTLS provisioning failed: %s", exc)
         return EXIT_ERROR
 
