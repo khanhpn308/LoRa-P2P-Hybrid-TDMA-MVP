@@ -120,6 +120,13 @@ esp_err_t gateway_app_init(void)
     }
     ESP_LOGI(TAG, "Airtime policy initialized (VN920 10.0%% duty cycle, 100 permille)");
 
+    // Initialize Gateway liveness state before transport/downlink callbacks can observe or mutate it (RTOS-002)
+    ret = gateway_liveness_init();
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to initialize gateway liveness: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
     // Initialize Gateway Transport (WiFi Station & MQTT 5.0 mTLS)
     gateway_transport_config_t transport_cfg = {
 #ifdef CONFIG_GATEWAY_ID
@@ -212,6 +219,7 @@ esp_err_t gateway_app_init(void)
                  transport_cfg.broker_uri);
     }
 
+    bool transport_initialized = false;
     if (transport_ready_to_init) {
         ret = gateway_transport_init(&transport_cfg);
         if (ret != ESP_OK) {
@@ -221,7 +229,7 @@ esp_err_t gateway_app_init(void)
             mbedtls_platform_zeroize(s_tls_client_key, sizeof(s_tls_client_key));
         } else {
             ESP_LOGI(TAG, "Gateway transport initialized successfully (%s)", transport_cfg.broker_uri);
-            gateway_downlink_register_callbacks();
+            transport_initialized = true;
             gateway_transport_register_status_callback(&gateway_liveness_on_transport_connection_status);
         }
     }
@@ -247,14 +255,23 @@ esp_err_t gateway_app_init(void)
         gateway_restore_sessions_from_nvs();
     }
 
-    gateway_downlink_init(&s_join_engine);
-
     // Initialize Gateway SX1276 radio transceiver
     ret = sx1276_init(NULL, NULL);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Failed to initialize SX1276 driver: %s", esp_err_to_name(ret));
     } else {
         ESP_LOGI(TAG, "SX1276 radio initialized in STANDBY mode");
+    }
+
+    // Initialize Gateway Downlink static worker queue/task after join engine and radio init (RTOS-002, ERR-001)
+    ret = gateway_downlink_init(&s_join_engine);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to initialize gateway downlink: %s", esp_err_to_name(ret));
+        return ret;
+    }
+    if (transport_initialized) {
+        /* Enable downlink callbacks only after join engine, radio, and downlink worker are initialized (RTOS-002). */
+        gateway_downlink_register_callbacks();
     }
 
     // Create static FreeRTOS task for 24/7 Continuous RX per RTOS-005
@@ -275,9 +292,11 @@ esp_err_t gateway_app_init(void)
         return ret;
     }
 
-    // Initialize and start Heartbeat and Liveness timers
-    (void)gateway_liveness_init();
-    (void)gateway_liveness_start_timers();
+    // Start Heartbeat and Liveness timers
+    ret = gateway_liveness_start_timers();
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to start gateway liveness timers: %s", esp_err_to_name(ret));
+    }
 
     ESP_LOGI(TAG, "Gateway Master active and operational in 24/7 Continuous RX mode");
     return ESP_OK;

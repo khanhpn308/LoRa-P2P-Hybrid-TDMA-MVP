@@ -21,6 +21,7 @@ typedef enum {
     SX1276_CMD_CAD,
     SX1276_CMD_SET_CHANNEL,
     SX1276_CMD_READ_CHANNEL_RSSI,
+    SX1276_CMD_REINIT,
 } sx1276_owner_cmd_type_t;
 
 typedef struct {
