@@ -102,6 +102,7 @@ Mọi gói tin V2 Unicast sử dụng **Header chuẩn 7 byte** không mã hóa 
 | `0x4D` | `DOWN_SCHED_DECISION` | Backend-signed GW → Broadcast | **80** | Canonical header16 + Backend Ed25519 signature64, COMMIT/ABORT | **80B/CRYPTO APPROVED, TYPE CODE CANDIDATE** | #208 |
 | `0x51` | `DOWN_JOIN_WAIT` | GW $\to$ Node | 20 | HMAC-SHA256-64 (8B) trên prefix12 dưới khóa $K_{\text{JREQ}}$ | **OWNER_APPROVED_DESIGN** | Issue #337 |
 | `0x52` | `DOWN_JOIN_REJECT` | GW $\to$ Node | 20 | HMAC-SHA256-64 (8B) trên prefix12 dưới khóa $K_{\text{JREQ}}$ | **OWNER_APPROVED_DESIGN** | Issue #337 |
+| `0x53` | `DOWN_TEST_MODE` | GW $\to$ Broadcast | 1 | Không có chữ ký mật mã RF / bộ đếm replay (chỉ dùng lab; xác thực tại chặng Backend $\to$ Gateway bằng JWT `ADMIN` + mTLS/ACL) | **OWNER_APPROVED_LAB_ONLY** | Issue #489 / #492 |
 
 ---
 
@@ -197,6 +198,15 @@ Khung thông báo yêu cầu gia nhập bị từ chối để Node hủy phiên
 - `GW_ID` (1B): ID của Gateway phát bản tin (`0x01`..`0xFE`).
 - `JOIN_COUNTER` (4B, Big-Endian): Echoed Big-Endian join counter từ `UP_JOIN_HELLO` (chống Replay).
 - `AUTH_TAG` (8B): Thẻ xác thực HMAC-SHA256-64 trên tiền tố 12 bytes đầu (`prefix12`) dưới khóa $K_{\text{JREQ}}$ hoặc Gateway Tag.
+
+#### 10. `DOWN_TEST_MODE` (0x53, 1 octet) — Lab-Only Broadcast Trigger
+Khung kích hoạt chế độ kiểm thử thủ công ở môi trường phòng thí nghiệm (GW $\to$ Broadcast (Node), 1B cố định, không mang payload bổ sung):
+- **Khung dây cố định (1B):** `[0x53]` (`LORA_MAC_V2_TYPE_DOWN_TEST_MODE = 0x53`, `LORA_MAC_V2_LEN_DOWN_TEST_MODE = 1U`).
+- **Ranh giới bảo mật chỉ dùng cho Lab (`OWNER_APPROVED_LAB_ONLY`):**
+  - Bản tin **không có** chữ ký mật mã RF, thẻ xác thực AEAD/HMAC, hay bộ đếm chống phát lại (replay counter); PHY CRC không phải xác thực mật mã.
+  - Quyền kích hoạt chỉ dựa vào kiểm soát truy cập trên chặng Backend $\to$ Gateway (JWT vai trò `ADMIN` tại REST API và Mosquitto mTLS/ACL cho chủ đề `iot/v1/gw/{gateway_id}/downlink/test-mode`).
+  - Yêu cầu thẩm định kỹ thuật và bảo mật thủ công trước khi hợp nhất; **TUYỆT ĐỐI KHÔNG** sử dụng hoặc xem như lệnh điều khiển đã xác thực trong môi trường vận hành sản xuất.
+- **Hành vi Gateway:** Kiểm tra fail-closed (`data != NULL && len == 1 && data[0] == 0x53`), phát khung 1 byte qua Single SX1276 Radio Owner (`sx1276_tx`), và **khôi phục vô điều kiện** chế độ nhận liên tục Continuous RX 24/7 ([ADR-0004](../../docs/adr/0004-pure-cad-csma-ca-mac.md)) bất kể kết quả phát TX thành công hay thất bại.
 ---
 
 ## 4. Ranh giới Mật mã & Thẩm quyền Khóa phiên (Cryptographic Authority)
