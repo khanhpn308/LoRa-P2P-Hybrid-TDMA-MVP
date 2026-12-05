@@ -53,16 +53,18 @@ const (
 	HandshakeRejectedNotWaiting
 )
 
-type nodeKey struct {
+// NodeKey uniquely identifies a node within its owning gateway.
+type NodeKey struct {
 	GatewayID string
 	NodeID    int
 }
 
 type handshakeEntry struct {
-	status     domain.HealthStatus
-	generation uint64
-	timer      HandshakeTimer
-	startedAt  time.Time
+	status           domain.HealthStatus
+	generation       uint64
+	timer            HandshakeTimer
+	startedAt        time.Time
+	attemptUpdatedAt time.Time
 }
 
 // GatewayTelemetry holds the latest ephemeral health metrics reported via heartbeat.
@@ -78,28 +80,30 @@ type GatewayTelemetry struct {
 
 // Tracker manages ephemeral in-memory presence for Gateways and Nodes without disk writes.
 type Tracker struct {
-	mu           sync.RWMutex
-	gateways     map[string]bool
-	nodes        map[int]bool
-	gwLastSeen   map[string]time.Time
-	nodeLastSeen map[int]time.Time
-	gwTelemetry  map[string]*GatewayTelemetry
-	handshakes   map[nodeKey]*handshakeEntry
-	handshakeGen uint64
-	afterFunc    AfterFunc
-	nowFunc      NowFunc
-	rfTracker    *RFTracker
+	mu               sync.RWMutex
+	timeoutWG        sync.WaitGroup
+	gateways         map[string]bool
+	nodes            map[NodeKey]bool
+	gwLastSeen       map[string]time.Time
+	nodeLastSeen     map[NodeKey]time.Time
+	gwTelemetry      map[string]*GatewayTelemetry
+	handshakes       map[NodeKey]*handshakeEntry
+	handshakeGen     uint64
+	handshakesClosed bool
+	afterFunc        AfterFunc
+	nowFunc          NowFunc
+	rfTracker        *RFTracker
 }
 
 // NewTracker creates an initialized thread-safe Presence Tracker.
 func NewTracker(opts ...TrackerOption) *Tracker {
 	t := &Tracker{
 		gateways:     make(map[string]bool),
-		nodes:        make(map[int]bool),
+		nodes:        make(map[NodeKey]bool),
 		gwLastSeen:   make(map[string]time.Time),
-		nodeLastSeen: make(map[int]time.Time),
+		nodeLastSeen: make(map[NodeKey]time.Time),
 		gwTelemetry:  make(map[string]*GatewayTelemetry),
-		handshakes:   make(map[nodeKey]*handshakeEntry),
+		handshakes:   make(map[NodeKey]*handshakeEntry),
 		afterFunc: func(d time.Duration, f func()) HandshakeTimer {
 			return time.AfterFunc(d, f)
 		},
@@ -187,12 +191,15 @@ func (t *Tracker) GetGatewayTelemetry(gatewayID string) *GatewayTelemetry {
 
 // ApplyNodeBitmap updates node presence based on the binary bitmap reported by a gateway.
 func (t *Tracker) ApplyNodeBitmap(gatewayID string, nodeCount int, bitmap []byte) {
+	if gatewayID == "" {
+		return
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := t.now()
 
 	for i := 1; i <= nodeCount; i++ {
-		key := nodeKey{GatewayID: gatewayID, NodeID: i}
+		key := NodeKey{GatewayID: gatewayID, NodeID: i}
 		entry, hasHS := t.handshakes[key]
 		if hasHS && (entry.status == domain.HealthStatusWaiting || entry.status == domain.HealthStatusHandshakeFail) {
 			continue
@@ -203,11 +210,11 @@ func (t *Tracker) ApplyNodeBitmap(gatewayID string, nodeCount int, bitmap []byte
 		if byteIdx < len(bitmap) {
 			isOnline := (bitmap[byteIdx] & (1 << bitIdx)) != 0
 			if isOnline {
-				t.nodes[i] = true
-				t.nodeLastSeen[i] = now
+				t.nodes[key] = true
+				t.nodeLastSeen[key] = now
 			} else {
-				delete(t.nodes, i)
-				delete(t.nodeLastSeen, i)
+				delete(t.nodes, key)
+				delete(t.nodeLastSeen, key)
 				if hasHS && entry.status == domain.HealthStatusOnline {
 					delete(t.handshakes, key)
 				}
@@ -243,27 +250,74 @@ func (t *Tracker) IsGatewayOnline(gatewayID string) bool {
 	return t.gateways[gatewayID]
 }
 
-// SetNodeStatus explicitly sets the in-memory presence of a node.
-func (t *Tracker) SetNodeStatus(nodeID int, online bool) {
+// SetNodeStatus explicitly sets the in-memory presence of a node scoped to gatewayID.
+func (t *Tracker) SetNodeStatus(gatewayID string, nodeID int, online bool) {
+	if gatewayID == "" || nodeID < 1 || nodeID > 254 {
+		return
+	}
+	key := NodeKey{GatewayID: gatewayID, NodeID: nodeID}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if online {
-		t.nodes[nodeID] = true
-		t.nodeLastSeen[nodeID] = t.now()
+		t.nodes[key] = true
+		t.nodeLastSeen[key] = t.now()
 	} else {
-		delete(t.nodes, nodeID)
-		delete(t.nodeLastSeen, nodeID)
-		for k, entry := range t.handshakes {
-			if k.NodeID == nodeID && entry.status == domain.HealthStatusOnline {
-				delete(t.handshakes, k)
-			}
+		delete(t.nodes, key)
+		delete(t.nodeLastSeen, key)
+		if entry, ok := t.handshakes[key]; ok && entry.status == domain.HealthStatusOnline {
+			delete(t.handshakes, key)
+		}
+	}
+}
+
+// ClearGatewayNodes removes all in-memory node presence entries associated with gatewayID.
+func (t *Tracker) ClearGatewayNodes(gatewayID string) {
+	if t == nil || gatewayID == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for k := range t.nodes {
+		if k.GatewayID == gatewayID {
+			delete(t.nodes, k)
+		}
+	}
+	for k := range t.nodeLastSeen {
+		if k.GatewayID == gatewayID {
+			delete(t.nodeLastSeen, k)
+		}
+	}
+}
+
+// ClearNodeStatus removes all in-memory presence and ONLINE handshake entries for nodeID across all gateways.
+// Used only when the owning gateway is unknown.
+func (t *Tracker) ClearNodeStatus(nodeID int) {
+	if t == nil || nodeID < 1 || nodeID > 254 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for k := range t.nodes {
+		if k.NodeID == nodeID {
+			delete(t.nodes, k)
+		}
+	}
+	for k := range t.nodeLastSeen {
+		if k.NodeID == nodeID {
+			delete(t.nodeLastSeen, k)
+		}
+	}
+	for k, entry := range t.handshakes {
+		if k.NodeID == nodeID && entry.status == domain.HealthStatusOnline {
+			delete(t.handshakes, k)
 		}
 	}
 }
 
 // StartHandshake places (gatewayID, nodeID) in WAITING state and schedules a timeout callback.
+// Stale out-of-order attempts with an attemptUpdatedAt strictly older than the existing entry are ignored.
 // Any prior timer for the same (gatewayID, nodeID) is stopped cleanly.
-func (t *Tracker) StartHandshake(gatewayID string, nodeID int, timeout time.Duration, onTimeout func(gatewayID string, nodeID int)) {
+func (t *Tracker) StartHandshake(gatewayID string, nodeID int, timeout time.Duration, attemptUpdatedAt time.Time, onTimeout func(gatewayID string, nodeID int, attemptUpdatedAt time.Time)) {
 	if gatewayID == "" || nodeID < 1 || nodeID > 254 {
 		return
 	}
@@ -271,22 +325,38 @@ func (t *Tracker) StartHandshake(gatewayID string, nodeID int, timeout time.Dura
 		timeout = DefaultHandshakeTimeout
 	}
 
-	key := nodeKey{GatewayID: gatewayID, NodeID: nodeID}
+	var fencedAt time.Time
+	if !attemptUpdatedAt.IsZero() {
+		fencedAt = attemptUpdatedAt.UTC()
+	}
+
+	key := NodeKey{GatewayID: gatewayID, NodeID: nodeID}
 
 	t.mu.Lock()
-	if existing, ok := t.handshakes[key]; ok && existing.timer != nil {
-		existing.timer.Stop()
-		existing.timer = nil
+	if t.handshakesClosed {
+		t.mu.Unlock()
+		return
+	}
+	if existing, ok := t.handshakes[key]; ok {
+		if !fencedAt.IsZero() && !existing.attemptUpdatedAt.IsZero() && fencedAt.Before(existing.attemptUpdatedAt) {
+			t.mu.Unlock()
+			return
+		}
+		if existing.timer != nil {
+			existing.timer.Stop()
+			existing.timer = nil
+		}
 	}
 	t.handshakeGen++
 	gen := t.handshakeGen
 	t.handshakes[key] = &handshakeEntry{
-		status:     domain.HealthStatusWaiting,
-		generation: gen,
-		startedAt:  t.now(),
+		status:           domain.HealthStatusWaiting,
+		generation:       gen,
+		startedAt:        t.now(),
+		attemptUpdatedAt: fencedAt,
 	}
-	delete(t.nodes, nodeID)
-	delete(t.nodeLastSeen, nodeID)
+	delete(t.nodes, key)
+	delete(t.nodeLastSeen, key)
 	afterFn := t.afterFunc
 	t.mu.Unlock()
 
@@ -295,7 +365,7 @@ func (t *Tracker) StartHandshake(gatewayID string, nodeID int, timeout time.Dura
 	})
 
 	t.mu.Lock()
-	if cur, ok := t.handshakes[key]; ok && cur.generation == gen && cur.status == domain.HealthStatusWaiting {
+	if cur, ok := t.handshakes[key]; !t.handshakesClosed && ok && cur.generation == gen && cur.status == domain.HealthStatusWaiting {
 		cur.timer = timer
 	} else if timer != nil {
 		timer.Stop()
@@ -303,40 +373,46 @@ func (t *Tracker) StartHandshake(gatewayID string, nodeID int, timeout time.Dura
 	t.mu.Unlock()
 }
 
-func (t *Tracker) handleHandshakeTimeout(gatewayID string, nodeID int, gen uint64, onTimeout func(gatewayID string, nodeID int)) {
-	key := nodeKey{GatewayID: gatewayID, NodeID: nodeID}
+func (t *Tracker) handleHandshakeTimeout(gatewayID string, nodeID int, gen uint64, onTimeout func(gatewayID string, nodeID int, attemptUpdatedAt time.Time)) {
+	key := NodeKey{GatewayID: gatewayID, NodeID: nodeID}
 
 	t.mu.Lock()
 	entry, ok := t.handshakes[key]
-	if !ok || entry.generation != gen || entry.status != domain.HealthStatusWaiting {
+	if t.handshakesClosed || !ok || entry.generation != gen || entry.status != domain.HealthStatusWaiting {
 		t.mu.Unlock()
 		return
 	}
 	entry.status = domain.HealthStatusHandshakeFail
 	entry.timer = nil
-	delete(t.nodes, nodeID)
-	delete(t.nodeLastSeen, nodeID)
+	attemptUpdatedAt := entry.attemptUpdatedAt
+	delete(t.nodes, key)
+	delete(t.nodeLastSeen, key)
+	if onTimeout != nil {
+		t.timeoutWG.Add(1)
+	}
 	t.mu.Unlock()
 
 	if onTimeout != nil {
-		onTimeout(gatewayID, nodeID)
+		defer t.timeoutWG.Done()
+		onTimeout(gatewayID, nodeID, attemptUpdatedAt)
 	}
 }
 
 // CompleteHandshake transitions a WAITING (gatewayID, nodeID) to ONLINE and stops its timer.
 // Duplicate calls when ONLINE are idempotent; late calls after HANDSHAKE_FAIL or unknown nodes fail closed.
-func (t *Tracker) CompleteHandshake(gatewayID string, nodeID int) HandshakeResult {
+// On HandshakeCompleted, it also returns the fenced attemptUpdatedAt timestamp associated with the WAITING attempt.
+func (t *Tracker) CompleteHandshake(gatewayID string, nodeID int) (HandshakeResult, time.Time) {
 	if gatewayID == "" || nodeID < 1 || nodeID > 254 {
-		return HandshakeInvalid
+		return HandshakeInvalid, time.Time{}
 	}
 
-	key := nodeKey{GatewayID: gatewayID, NodeID: nodeID}
+	key := NodeKey{GatewayID: gatewayID, NodeID: nodeID}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	entry, ok := t.handshakes[key]
 	if !ok {
-		return HandshakeRejectedNotWaiting
+		return HandshakeRejectedNotWaiting, time.Time{}
 	}
 
 	switch entry.status {
@@ -347,15 +423,15 @@ func (t *Tracker) CompleteHandshake(gatewayID string, nodeID int) HandshakeResul
 		}
 		entry.generation++
 		entry.status = domain.HealthStatusOnline
-		t.nodes[nodeID] = true
-		t.nodeLastSeen[nodeID] = t.now()
-		return HandshakeCompleted
+		t.nodes[key] = true
+		t.nodeLastSeen[key] = t.now()
+		return HandshakeCompleted, entry.attemptUpdatedAt
 	case domain.HealthStatusOnline:
-		return HandshakeAlreadyOnline
+		return HandshakeAlreadyOnline, time.Time{}
 	case domain.HealthStatusHandshakeFail:
-		return HandshakeRejectedTimeout
+		return HandshakeRejectedTimeout, time.Time{}
 	default:
-		return HandshakeRejectedNotWaiting
+		return HandshakeRejectedNotWaiting, time.Time{}
 	}
 }
 
@@ -363,7 +439,7 @@ func (t *Tracker) CompleteHandshake(gatewayID string, nodeID int) HandshakeResul
 func (t *Tracker) GetNodeHandshakeStatus(gatewayID string, nodeID int) (domain.HealthStatus, bool) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	entry, ok := t.handshakes[nodeKey{GatewayID: gatewayID, NodeID: nodeID}]
+	entry, ok := t.handshakes[NodeKey{GatewayID: gatewayID, NodeID: nodeID}]
 	if !ok {
 		return "", false
 	}
@@ -374,8 +450,9 @@ func (t *Tracker) GetNodeHandshakeStatus(gatewayID string, nodeID int) (domain.H
 func (t *Tracker) CancelHandshake(gatewayID string, nodeID int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	key := nodeKey{GatewayID: gatewayID, NodeID: nodeID}
+	key := NodeKey{GatewayID: gatewayID, NodeID: nodeID}
 	if entry, ok := t.handshakes[key]; ok {
+		entry.generation++
 		if entry.timer != nil {
 			entry.timer.Stop()
 			entry.timer = nil
@@ -390,6 +467,7 @@ func (t *Tracker) CancelNodeHandshakes(nodeID int) {
 	defer t.mu.Unlock()
 	for k, entry := range t.handshakes {
 		if k.NodeID == nodeID {
+			entry.generation++
 			if entry.timer != nil {
 				entry.timer.Stop()
 				entry.timer = nil
@@ -405,6 +483,7 @@ func (t *Tracker) CancelGatewayHandshakes(gatewayID string) {
 	defer t.mu.Unlock()
 	for k, entry := range t.handshakes {
 		if k.GatewayID == gatewayID {
+			entry.generation++
 			if entry.timer != nil {
 				entry.timer.Stop()
 				entry.timer = nil
@@ -414,11 +493,38 @@ func (t *Tracker) CancelGatewayHandshakes(gatewayID string) {
 	}
 }
 
-// IsNodeOnline checks if a node is currently online in memory.
-func (t *Tracker) IsNodeOnline(nodeID int) bool {
+// CancelAllHandshakes closes handshake registration so late StartHandshake calls
+// during or after shutdown become safe no-ops, stops and removes all active handshake
+// timers across all gateways, and waits for any already-dispatched timeout callbacks to finish.
+// Safe on a nil receiver and idempotent across repeated invocations.
+func (t *Tracker) CancelAllHandshakes() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.handshakesClosed = true
+	t.handshakeGen++
+	for k, entry := range t.handshakes {
+		entry.generation++
+		if entry.timer != nil {
+			entry.timer.Stop()
+			entry.timer = nil
+		}
+		delete(t.handshakes, k)
+	}
+	t.mu.Unlock()
+
+	t.timeoutWG.Wait()
+}
+
+// IsNodeOnline checks if a node is currently online in memory for gatewayID.
+func (t *Tracker) IsNodeOnline(gatewayID string, nodeID int) bool {
+	if gatewayID == "" || nodeID < 1 || nodeID > 254 {
+		return false
+	}
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	return t.nodes[nodeID]
+	return t.nodes[NodeKey{GatewayID: gatewayID, NodeID: nodeID}]
 }
 
 // GetAllOnlineGateways returns a slice of all currently online gateway IDs.
@@ -434,14 +540,14 @@ func (t *Tracker) GetAllOnlineGateways() []string {
 	return out
 }
 
-// GetAllOnlineNodes returns a slice of all currently online node IDs.
-func (t *Tracker) GetAllOnlineNodes() []int {
+// GetAllOnlineNodes returns a slice of all currently online (gateway, node) pairs.
+func (t *Tracker) GetAllOnlineNodes() []NodeKey {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	out := make([]int, 0, len(t.nodes))
-	for nID, online := range t.nodes {
+	out := make([]NodeKey, 0, len(t.nodes))
+	for key, online := range t.nodes {
 		if online {
-			out = append(out, nID)
+			out = append(out, key)
 		}
 	}
 	return out

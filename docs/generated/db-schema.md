@@ -7,7 +7,7 @@
 
 - **Generated from:** `backend-go/migrations/*.up.sql` + `backend-go/Dockerfile` (`/app/migrate.sh`)
 - **Provenance mode:** Content-addressed from migration SQL and runner sources (shallow-checkout-reproducible)
-- **Migrations tree SHA-256:** `4960b9e9de881dbdfc89ffd002515d1c806b2011f1854b829de64b29ef76c0dd`
+- **Migrations tree SHA-256:** `c820fc5d9eab990c1366d102d18354efc79e7b3d40a2b8d51c643ac49f993364`
 - **Generation command:** `python3 scripts/agent_harness/advanced_pack.py generate-db-schema --repo . --output docs/generated/db-schema.md`
 - **Freshness check command:** `python3 scripts/agent_harness/advanced_pack.py check-db-schema --repo . --schema docs/generated/db-schema.md`
 - **Verification status:** `SOURCE_DERIVED_ONLY` (`LIVE_DB_INTROSPECTION: NOT_RUN`, `MIGRATION_EXECUTION: NOT_VERIFIED`)
@@ -34,6 +34,7 @@
 | 9 | `000007_device_join_requests.up.sql` | `000007` | YES | `766ad79511a8...` | CREATE device_join_requests |
 | 10 | `000008_drop_last_seen_and_transient_status.up.sql` | `000008` | YES | `21cd6384c871...` | ALTER gateway_status, node_health |
 | 11 | `000009_drop_tdma_schedules.up.sql` | `000009` | YES | `e7385cd11975...` | DROP schedule_migration_transactions, active_gateway_schedules, schedule_slots, schedules |
+| 12 | `000010_add_node_handshake_statuses.up.sql` | `000010` | YES | `0d88c5248b46...` | ALTER node_health |
 
 ## Active Source-Derived Tables (13 application tables + 1 runner table)
 
@@ -50,7 +51,7 @@
 | `gateway_status` | `000004_create_gateway_status.up.sql + 000008_drop_last_seen_and_transient_status.up.sql` | `gateway_id (VARCHAR(64))`, `gateway_epoch (UUID)`, `mode (VARCHAR(32))`, `active_schedule_version (BIGINT)`, `channel_id (VARCHAR(16))`, `rf_duty_permille (INT)`, `node_count (INT)`, `free_heap_bytes (BIGINT)`, `offline_queue_count (INT)`, `pending_event_count (INT)`, `dropped_event_count (NUMERIC(20, 0))`, `updated_at (TIMESTAMPTZ)` |
 | `gateways` | `000005_gateways_registry.up.sql` | `gateway_id (VARCHAR(64))`, `name (VARCHAR(128))`, `location (VARCHAR(128))`, `ip_address (VARCHAR(64))`, `created_at (TIMESTAMPTZ)`, `updated_at (TIMESTAMPTZ)` |
 | `join_transactions` | `000002_device_join_registry.up.sql` | `id (BIGSERIAL)`, `network_id (BIGINT)`, `device_mac (BYTEA)`, `generation (INT)`, `target_gw_id (INT)`, `join_counter (BIGINT)`, `status (VARCHAR(48))`, `raw_hello_sha256 (BYTEA)`, `node_nonce (BYTEA)`, `node_x25519_pub (BYTEA)`, `created_at (TIMESTAMPTZ)` |
-| `node_health` | `000003_event_storage_and_health.up.sql + 000008_drop_last_seen_and_transient_status.up.sql` | `gateway_id (VARCHAR(64))`, `node_id (INT)`, `session_sel (INT)`, `frame_counter (BIGINT)`, `maint_seq (BIGINT)`, `status_flags (INT)`, `pending_event_count (INT)`, `health_status (VARCHAR(16))`, `updated_at (TIMESTAMPTZ)` |
+| `node_health` | `000003_event_storage_and_health.up.sql + 000008_drop_last_seen_and_transient_status.up.sql, 000010_add_node_handshake_statuses.up.sql` | `gateway_id (VARCHAR(64))`, `node_id (INT)`, `session_sel (INT)`, `frame_counter (BIGINT)`, `maint_seq (BIGINT)`, `status_flags (INT)`, `pending_event_count (INT)`, `health_status (VARCHAR(16))`, `updated_at (TIMESTAMPTZ)`, `CONSTRAINT (chk_node_health_status)` |
 | `rf_channels` | `000001_rf_channels.up.sql` | `channel_id (VARCHAR(16))`, `channel_plan_version (VARCHAR(32))`, `center_frequency_hz (BIGINT)`, `bandwidth_hz (BIGINT)`, `is_enabled (BOOLEAN)`, `created_at (TIMESTAMPTZ)`, `updated_at (TIMESTAMPTZ)` |
 | `users` | `000004_create_users_table.up.sql + 000006_add_user_full_name_and_email.up.sql` | `id (UUID)`, `username (VARCHAR(64))`, `password_hash (VARCHAR(255))`, `role (VARCHAR(16))`, `is_active (BOOLEAN)`, `created_at (TIMESTAMPTZ)`, `updated_at (TIMESTAMPTZ)`, `full_name (VARCHAR(128))`, `email (VARCHAR(128))` |
 
@@ -68,4 +69,4 @@
 - **Static source derivation only:** Derived offline from `backend-go/migrations/*.up.sql` and `backend-go/Dockerfile`; no live or production PostgreSQL database was accessed (`LIVE_DB_INTROSPECTION: NOT_RUN`).
 - **Does not prove migration runtime success:** Applying migrations against PostgreSQL 16 (including constraints, seeds, and rollback `.down.sql` parity) requires an authorized integration test run (`MIGRATION_EXECUTION: NOT_VERIFIED` by this generator).
 - **Column summary scope:** Parses top-level `CREATE TABLE` / `ALTER TABLE` / `DROP TABLE` DDL; constraints, triggers, and seed rows live in the authoritative `.up.sql` files.
-<!-- GENERATED_BODY_SHA256: 0895db89178b2a6219724b8cffb79621f057f1bcfc7874a3170a93e744f26f49 -->
+<!-- GENERATED_BODY_SHA256: 0320376d0404c6e77329f7dca83e2d04266803c643e7b4f1a2e4c9b04d67615b -->

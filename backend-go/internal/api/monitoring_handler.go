@@ -315,7 +315,7 @@ func (h *MonitoringHandler) handleListNodes(w http.ResponseWriter, r *http.Reque
 			page.Items[i].LastSeenAt = nil
 			if hsStatus, ok := h.presenceTracker.GetNodeHandshakeStatus(page.Items[i].GatewayID, page.Items[i].NodeID); ok {
 				page.Items[i].Status = string(hsStatus)
-			} else if h.presenceTracker.IsNodeOnline(page.Items[i].NodeID) {
+			} else if h.presenceTracker.IsNodeOnline(page.Items[i].GatewayID, page.Items[i].NodeID) {
 				page.Items[i].Status = "ONLINE"
 			} else if page.Items[i].Status != string(domain.HealthStatusWaiting) &&
 				page.Items[i].Status != string(domain.HealthStatusHandshakeFail) {
@@ -418,6 +418,7 @@ func (h *MonitoringHandler) deleteGateway(ctx context.Context, gwID string) erro
 		}
 		if h.presenceTracker != nil {
 			h.presenceTracker.SetGatewayStatus(gwID, false)
+			h.presenceTracker.ClearGatewayNodes(gwID)
 			h.presenceTracker.CancelGatewayHandshakes(gwID)
 		}
 		if h.rfTracker != nil {
@@ -492,6 +493,7 @@ func (h *MonitoringHandler) deleteGateway(ctx context.Context, gwID string) erro
 
 	if h.presenceTracker != nil {
 		h.presenceTracker.SetGatewayStatus(gwID, false)
+		h.presenceTracker.ClearGatewayNodes(gwID)
 		h.presenceTracker.CancelGatewayHandshakes(gwID)
 	}
 	if h.rfTracker != nil {
@@ -670,11 +672,13 @@ func (h *MonitoringHandler) deleteNodeWithGateway(ctx context.Context, nodeID st
 	}
 
 	if h.presenceTracker != nil && targetNodeID > 0 {
-		h.presenceTracker.SetNodeStatus(targetNodeID, false)
-		for gid := range gwMap {
-			h.presenceTracker.CancelHandshake(gid, targetNodeID)
-		}
-		if len(gwMap) == 0 {
+		if len(gwMap) > 0 {
+			for gid := range gwMap {
+				h.presenceTracker.SetNodeStatus(gid, targetNodeID, false)
+				h.presenceTracker.CancelHandshake(gid, targetNodeID)
+			}
+		} else {
+			h.presenceTracker.ClearNodeStatus(targetNodeID)
 			h.presenceTracker.CancelNodeHandshakes(targetNodeID)
 		}
 	}

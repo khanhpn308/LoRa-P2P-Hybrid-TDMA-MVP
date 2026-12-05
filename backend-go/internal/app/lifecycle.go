@@ -40,6 +40,17 @@ func (a *App) Run(ctx context.Context) error {
 
 	select {
 	case err := <-serverErr:
+		if sub != nil {
+			sub.Stop()
+		}
+		if a.presenceTracker != nil {
+			a.presenceTracker.CancelAllHandshakes()
+		}
+		if a.db != nil {
+			if closeErr := a.db.Close(); closeErr != nil {
+				log.Printf("error closing database connection: %v", closeErr)
+			}
+		}
 		return fmt.Errorf("server error: %w", err)
 	case <-ctx.Done():
 	}
@@ -56,14 +67,23 @@ func (a *App) Run(ctx context.Context) error {
 		log.Printf("error shutting down realtime hub: %v", err)
 	}
 
+	var shutdownErr error
 	if err := a.server.Shutdown(shutdownCtx); err != nil {
-		return fmt.Errorf("forced server shutdown: %w", err)
+		shutdownErr = fmt.Errorf("forced server shutdown: %w", err)
+	}
+
+	if a.presenceTracker != nil {
+		a.presenceTracker.CancelAllHandshakes()
 	}
 
 	if a.db != nil {
 		if err := a.db.Close(); err != nil {
 			log.Printf("error closing database connection: %v", err)
 		}
+	}
+
+	if shutdownErr != nil {
+		return shutdownErr
 	}
 
 	log.Println("server gracefully stopped.")

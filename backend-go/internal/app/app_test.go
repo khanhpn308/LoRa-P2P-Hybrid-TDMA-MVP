@@ -23,6 +23,7 @@ import (
 
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/app"
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/config"
+	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/presence"
 )
 
 func TestApp_New_InMemoryDefaults(t *testing.T) {
@@ -248,6 +249,10 @@ type recordingSubscriber struct {
 	stopCalled   bool
 	startErr     error
 	onStartBlock chan struct{}
+	startOnce    sync.Once
+	stopOnce     sync.Once
+	startedCh    chan struct{}
+	stoppedCh    chan struct{}
 }
 
 func (r *recordingSubscriber) Start(ctx context.Context) error {
@@ -258,6 +263,9 @@ func (r *recordingSubscriber) Start(ctx context.Context) error {
 	err := r.startErr
 	r.mu.Unlock()
 
+	if r.startedCh != nil {
+		r.startOnce.Do(func() { close(r.startedCh) })
+	}
 	if blockCh != nil {
 		<-blockCh
 	}
@@ -266,9 +274,13 @@ func (r *recordingSubscriber) Start(ctx context.Context) error {
 
 func (r *recordingSubscriber) Stop() {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.stopCalled = true
 	r.events = append(r.events, "subscriber_stop")
+	r.mu.Unlock()
+
+	if r.stoppedCh != nil {
+		r.stopOnce.Do(func() { close(r.stoppedCh) })
+	}
 }
 
 func (r *recordingSubscriber) getEvents() []string {
@@ -523,5 +535,247 @@ func TestApp_New_ProductionFailFastSecretValidation(t *testing.T) {
 	}
 	if validApp == nil {
 		t.Fatal("expected non-nil application")
+	}
+}
+
+type fakeAppHandshakeTimer struct {
+	mu      sync.Mutex
+	stopped bool
+	fn      func()
+}
+
+func (f *fakeAppHandshakeTimer) Stop() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	was := !f.stopped
+	f.stopped = true
+	return was
+}
+
+func (f *fakeAppHandshakeTimer) isStopped() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.stopped
+}
+
+func (f *fakeAppHandshakeTimer) fireRaw() {
+	if f.fn != nil {
+		f.fn()
+	}
+}
+
+func TestApp_Run_CancelsHandshakeTimersOnShutdown(t *testing.T) {
+	cfg := config.LoadFromEnv(func(key string) string {
+		if key == "PORT" {
+			return "0"
+		}
+		return ""
+	})
+	cfg.ShutdownTimeout = 500 * time.Millisecond
+
+	var mu sync.Mutex
+	var timers []*fakeAppHandshakeTimer
+	tracker := presence.NewTracker(presence.WithAfterFunc(func(d time.Duration, f func()) presence.HandshakeTimer {
+		tm := &fakeAppHandshakeTimer{fn: f}
+		mu.Lock()
+		timers = append(timers, tm)
+		mu.Unlock()
+		return tm
+	}))
+
+	application, err := app.New(cfg, app.WithPresenceTracker(tracker))
+	if err != nil {
+		t.Fatalf("failed to initialize app: %v", err)
+	}
+	if application.PresenceTracker() != tracker {
+		t.Fatalf("expected application.PresenceTracker() to return injected tracker")
+	}
+
+	var timeoutCalls int
+	var cbMu sync.Mutex
+	ts := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	tracker.StartHandshake("gw-01", 1, 30*time.Second, ts, func(string, int, time.Time) {
+		cbMu.Lock()
+		timeoutCalls++
+		cbMu.Unlock()
+	})
+	tracker.StartHandshake("gw-02", 2, 30*time.Second, ts, func(string, int, time.Time) {
+		cbMu.Lock()
+		timeoutCalls++
+		cbMu.Unlock()
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- application.Run(ctx)
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("expected clean shutdown, got error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("application.Run did not terminate within timeout")
+	}
+
+	mu.Lock()
+	gotTimers := append([]*fakeAppHandshakeTimer(nil), timers...)
+	mu.Unlock()
+	if len(gotTimers) != 2 {
+		t.Fatalf("expected 2 scheduled timers, got %d", len(gotTimers))
+	}
+	for i, tm := range gotTimers {
+		if !tm.isStopped() {
+			t.Fatalf("expected timer %d to be stopped on graceful shutdown", i)
+		}
+		tm.fireRaw()
+	}
+
+	cbMu.Lock()
+	calls := timeoutCalls
+	cbMu.Unlock()
+	if calls != 0 {
+		t.Fatalf("expected 0 timeout callbacks firing after shutdown, got %d", calls)
+	}
+}
+
+func TestApp_Run_DrainsInFlightHandshakeTimeoutBeforeClosingDB(t *testing.T) {
+	dbPort := closedLocalPort(t)
+	cfg := config.LoadFromEnv(func(key string) string {
+		switch key {
+		case "PORT":
+			return "0"
+		case "DATABASE_URL":
+			return fmt.Sprintf("postgres://user:pass@127.0.0.1:%s/testdb?sslmode=disable&connect_timeout=1", dbPort)
+		case "MQTT_HOST":
+			return "127.0.0.1"
+		default:
+			return ""
+		}
+	})
+	cfg.ShutdownTimeout = 500 * time.Millisecond
+
+	var mu sync.Mutex
+	var timers []*fakeAppHandshakeTimer
+	tracker := presence.NewTracker(presence.WithAfterFunc(func(d time.Duration, f func()) presence.HandshakeTimer {
+		tm := &fakeAppHandshakeTimer{fn: f}
+		mu.Lock()
+		timers = append(timers, tm)
+		mu.Unlock()
+		return tm
+	}))
+
+	recSub := &recordingSubscriber{
+		startedCh: make(chan struct{}),
+		stoppedCh: make(chan struct{}),
+	}
+
+	application, err := app.New(cfg, app.WithPresenceTracker(tracker), app.WithSubscriber(recSub))
+	if err != nil {
+		t.Fatalf("failed to initialize app: %v", err)
+	}
+	if application.DB() == nil {
+		t.Fatal("expected non-nil DB in persistent mode")
+	}
+
+	cbEntered := make(chan struct{})
+	releaseCB := make(chan struct{})
+	cbDone := make(chan struct{})
+	var dbClosedDuringCB bool
+
+	ts := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	tracker.StartHandshake("gw-01", 1, 30*time.Second, ts, func(string, int, time.Time) {
+		close(cbEntered)
+		<-releaseCB
+		// Verify DB pool is still open until this in-flight callback returns.
+		checkCtx, checkCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer checkCancel()
+		if conn, connErr := application.DB().Conn(checkCtx); connErr == nil {
+			_ = conn.Close()
+		} else if strings.Contains(connErr.Error(), "database is closed") {
+			dbClosedDuringCB = true
+		}
+		close(cbDone)
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- application.Run(ctx)
+	}()
+
+	select {
+	case <-recSub.startedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for subscriber to start")
+	}
+
+	mu.Lock()
+	if len(timers) != 1 {
+		mu.Unlock()
+		t.Fatalf("expected 1 scheduled timer, got %d", len(timers))
+	}
+	tm := timers[0]
+	mu.Unlock()
+
+	go tm.fireRaw()
+
+	select {
+	case <-cbEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for in-flight onTimeout callback to enter")
+	}
+
+	// Trigger graceful shutdown while onTimeout is actively running.
+	cancel()
+
+	select {
+	case <-recSub.stoppedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for shutdown to stop subscriber")
+	}
+
+	// App.Run must block in CancelAllHandshakes() and MUST NOT close DB while onTimeout is in-flight.
+	select {
+	case runErr := <-errCh:
+		t.Fatalf("App.Run returned before in-flight onTimeout drained: err=%v", runErr)
+	case <-time.After(50 * time.Millisecond):
+	}
+	checkCtx, checkCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	if conn, connErr := application.DB().Conn(checkCtx); connErr == nil {
+		_ = conn.Close()
+	} else if strings.Contains(connErr.Error(), "database is closed") {
+		checkCancel()
+		t.Fatal("expected DB to remain open while in-flight onTimeout callback is blocked")
+	}
+	checkCancel()
+
+	// Unblock callback; shutdown should now drain cleanly and close DB afterwards.
+	close(releaseCB)
+
+	select {
+	case <-cbDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for in-flight onTimeout callback to finish")
+	}
+	select {
+	case runErr := <-errCh:
+		if runErr != nil {
+			t.Fatalf("expected clean shutdown after callback drained, got error: %v", runErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("App.Run did not terminate after in-flight onTimeout completed")
+	}
+
+	if dbClosedDuringCB {
+		t.Fatal("DB was closed before in-flight onTimeout callback finished")
+	}
+	if pingErr := application.DB().PingContext(context.Background()); pingErr == nil || !strings.Contains(pingErr.Error(), "database is closed") {
+		t.Fatalf("expected DB to be closed after App.Run returned, got %v", pingErr)
 	}
 }
