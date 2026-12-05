@@ -219,7 +219,7 @@ func (s *PostgresJoinRequestStorage) ApproveRequest(ctx context.Context, id int6
 		return nil, fmt.Errorf("acquire gateway approval lock: %w", err)
 	}
 
-	hasExistingSlot := existingAssigned.Valid && existingAssigned.Int64 >= 1 && existingAssigned.Int64 <= 254
+	hasExistingSlot := r.Status == "APPROVED" && existingAssigned.Valid && existingAssigned.Int64 >= 1 && existingAssigned.Int64 <= 254
 	existingSlot := int(existingAssigned.Int64)
 
 	// Determine node_id safely: reuse existing slot on re-approve, and reject conflicting/occupied requests.

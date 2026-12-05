@@ -2,6 +2,7 @@ package presence
 
 import (
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -612,4 +613,154 @@ func TestTracker_CancelAllHandshakes_DrainsInFlightTimeoutCallback(t *testing.T)
 
 	// Idempotent subsequent call must return immediately.
 	tracker.CancelAllHandshakes()
+}
+
+func TestTracker_StartHandshake_NoOpAfterCancelAllHandshakes(t *testing.T) {
+	sched := &fakeScheduler{}
+	tracker := NewTracker(WithAfterFunc(sched.afterFunc))
+	ts := time.Date(2026, 12, 5, 4, 30, 0, 0, time.UTC)
+
+	tracker.CancelAllHandshakes()
+
+	var timeoutCalls int
+	tracker.StartHandshake("gw-01", 10, 30*time.Second, ts, func(string, int, time.Time) {
+		timeoutCalls++
+	})
+
+	if sched.count() != 0 {
+		t.Fatalf("expected 0 timers scheduled after CancelAllHandshakes, got %d", sched.count())
+	}
+	if st, ok := tracker.GetNodeHandshakeStatus("gw-01", 10); ok {
+		t.Fatalf("expected no handshake entry after CancelAllHandshakes, got (%q, true)", st)
+	}
+	if timeoutCalls != 0 {
+		t.Fatalf("expected 0 timeout callbacks after CancelAllHandshakes, got %d", timeoutCalls)
+	}
+}
+
+func TestTracker_StartHandshake_RacesWithCancelAllHandshakes(t *testing.T) {
+	t.Run("StartHandshake blocked in afterFn while CancelAllHandshakes runs stops late timer cleanly", func(t *testing.T) {
+		afterEntered := make(chan struct{})
+		releaseAfter := make(chan struct{})
+		var (
+			timerMu   sync.Mutex
+			lateTimer *fakeHandshakeTimer
+		)
+
+		tracker := NewTracker(WithAfterFunc(func(d time.Duration, f func()) HandshakeTimer {
+			close(afterEntered)
+			<-releaseAfter
+			ft := &fakeHandshakeTimer{delay: d, fn: f}
+			timerMu.Lock()
+			lateTimer = ft
+			timerMu.Unlock()
+			return ft
+		}))
+
+		ts := time.Date(2026, 12, 5, 4, 31, 0, 0, time.UTC)
+		var timeoutCalls atomic.Int64
+		startDone := make(chan struct{})
+		go func() {
+			tracker.StartHandshake("gw-01", 11, 30*time.Second, ts, func(string, int, time.Time) {
+				timeoutCalls.Add(1)
+			})
+			close(startDone)
+		}()
+
+		select {
+		case <-afterEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for StartHandshake to enter afterFn")
+		}
+
+		// Shutdown runs while StartHandshake is between its two lock acquisitions.
+		tracker.CancelAllHandshakes()
+
+		close(releaseAfter)
+		select {
+		case <-startDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for StartHandshake to finish")
+		}
+
+		timerMu.Lock()
+		ft := lateTimer
+		timerMu.Unlock()
+		if ft == nil {
+			t.Fatal("expected afterFn to create a timer")
+		}
+		if !ft.isStopped() {
+			t.Fatal("expected late timer returned after CancelAllHandshakes to be stopped")
+		}
+		if st, ok := tracker.GetNodeHandshakeStatus("gw-01", 11); ok {
+			t.Fatalf("expected zero active handshakes for (gw-01, 11), got (%q, true)", st)
+		}
+
+		tracker.mu.RLock()
+		activeCount := len(tracker.handshakes)
+		tracker.mu.RUnlock()
+		if activeCount != 0 {
+			t.Fatalf("expected 0 active handshakes after CancelAllHandshakes, got %d", activeCount)
+		}
+
+		// Even if the late timer callback fires raw after CancelAllHandshakes, it must be a safe no-op.
+		ft.fireRaw()
+		if got := timeoutCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 timeout callbacks from late timer, got %d", got)
+		}
+	})
+
+	t.Run("concurrent StartHandshake and CancelAllHandshakes have no WaitGroup race and leave zero handshakes", func(t *testing.T) {
+		for iter := 0; iter < 5; iter++ {
+			tracker := NewTracker()
+			ts := time.Date(2026, 12, 5, 4, 32, 0, 0, time.UTC)
+
+			var (
+				wg       sync.WaitGroup
+				fired    atomic.Int64
+				startAll = make(chan struct{})
+			)
+
+			const workers = 16
+			for i := 1; i <= workers; i++ {
+				nodeID := i
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-startAll
+					for j := 0; j < 10; j++ {
+						tracker.StartHandshake("gw-01", nodeID, time.Millisecond, ts.Add(time.Duration(j)*time.Microsecond), func(string, int, time.Time) {
+							fired.Add(1)
+						})
+					}
+				}()
+			}
+
+			cancelDone := make(chan struct{})
+			go func() {
+				<-startAll
+				time.Sleep(time.Millisecond)
+				tracker.CancelAllHandshakes()
+				close(cancelDone)
+			}()
+
+			close(startAll)
+			wg.Wait()
+			<-cancelDone
+
+			// No new callbacks may fire after CancelAllHandshakes returned.
+			countAtCancel := fired.Load()
+			time.Sleep(5 * time.Millisecond)
+			if got := fired.Load(); got != countAtCancel {
+				t.Fatalf("iter %d: timeout callback fired after CancelAllHandshakes returned: before=%d after=%d", iter, countAtCancel, got)
+			}
+
+			tracker.mu.RLock()
+			activeCount := len(tracker.handshakes)
+			tracker.mu.RUnlock()
+			if activeCount != 0 {
+				t.Fatalf("iter %d: expected 0 active handshakes after CancelAllHandshakes, got %d", iter, activeCount)
+			}
+		}
+	})
 }

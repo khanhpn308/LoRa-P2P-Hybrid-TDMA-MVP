@@ -590,6 +590,110 @@ func TestPostgresJoinRequestStorage_ApproveRequest_ReapproveAndConflictSafety(t 
 		}
 	})
 
+	t.Run("re-approve of REJECTED request with stale assigned_node_id and nil requestedNodeID allocates free slot with fail-closed DO NOTHING insert", func(t *testing.T) {
+		healthTS := time.Date(2026, 12, 5, 4, 30, 0, 250000, time.UTC)
+		state := &approveMockState{
+			reqExists:          true,
+			reqID:              27,
+			reqMAC:             "aabbccddeeff",
+			reqGatewayID:       "gw01",
+			reqStatus:          "REJECTED",
+			existingAssignedID: int64(7),
+			nextFreeSlot:       8,
+			healthUpdatedAt:    healthTS,
+		}
+		store := storage.NewPostgresJoinRequestStorage(openApproveMockDB(t, state))
+
+		req, err := store.ApproveRequest(context.Background(), 27, nil)
+		if err != nil {
+			t.Fatalf("unexpected error approving previously rejected request: %v", err)
+		}
+		if req.Status != "APPROVED" {
+			t.Fatalf("expected status APPROVED, got %q", req.Status)
+		}
+		if req.AssignedNodeID == nil || *req.AssignedNodeID != 8 {
+			t.Fatalf("expected newly allocated free slot 8 (not stale slot 7), got %v", req.AssignedNodeID)
+		}
+		if !req.UpdatedAt.Equal(healthTS) {
+			t.Fatalf("expected UpdatedAt=%v, got %v", healthTS, req.UpdatedAt)
+		}
+		lockIdx, findSlotIdx := -1, -1
+		var foundDoNothingHealth, foundUpdateReq bool
+		for i, c := range state.calls {
+			lq := strings.ToLower(c.query)
+			if strings.Contains(lq, "pg_advisory_xact_lock(hashtext($1))") {
+				lockIdx = i
+			}
+			if strings.Contains(lq, "generate_series") {
+				findSlotIdx = i
+			}
+			if strings.Contains(lq, "update device_join_requests") {
+				if len(c.args) != 2 || c.args[0] != int64(8) || c.args[1] != int64(27) {
+					t.Fatalf("expected updateReq args [8 27], got %#v", c.args)
+				}
+				foundUpdateReq = true
+			}
+			if strings.Contains(lq, "insert into node_health") {
+				if !strings.Contains(lq, "on conflict (gateway_id, node_id) do nothing") ||
+					strings.Contains(lq, "do update") ||
+					!strings.Contains(lq, "returning updated_at") {
+					t.Fatalf("expected fail-closed ON CONFLICT DO NOTHING RETURNING updated_at for REJECTED request, got query: %s", c.query)
+				}
+				if len(c.args) != 2 || c.args[0] != "gw01" || c.args[1] != int64(8) {
+					t.Fatalf("expected node_health insert args [gw01 8], got %#v", c.args)
+				}
+				foundDoNothingHealth = true
+			}
+		}
+		if lockIdx < 0 || findSlotIdx < 0 || lockIdx >= findSlotIdx {
+			t.Fatalf("expected pg_advisory_xact_lock (%d) before findSlot (%d)", lockIdx, findSlotIdx)
+		}
+		if !foundUpdateReq || !foundDoNothingHealth {
+			t.Fatalf("expected updateReq=%v and fail-closed insertHealth=%v", foundUpdateReq, foundDoNothingHealth)
+		}
+	})
+
+	t.Run("re-approve of REJECTED request with stale assigned_node_id=7 and occupied requestedNodeID=7 checks occupancy and returns ErrNodeIDConflict", func(t *testing.T) {
+		state := &approveMockState{
+			reqExists:          true,
+			reqID:              28,
+			reqMAC:             "aabbccddeeff",
+			reqGatewayID:       "gw01",
+			reqStatus:          "REJECTED",
+			existingAssignedID: int64(7),
+			occupiedSlots:      map[int64]bool{7: true},
+		}
+		store := storage.NewPostgresJoinRequestStorage(openApproveMockDB(t, state))
+
+		requested := 7
+		req, err := store.ApproveRequest(context.Background(), 28, &requested)
+		if !errors.Is(err, storage.ErrNodeIDConflict) {
+			t.Fatalf("expected ErrNodeIDConflict for occupied stale slot 7, got req=%+v err=%v", req, err)
+		}
+		if state.committed {
+			t.Fatalf("expected transaction NOT to commit on occupied stale slot conflict")
+		}
+		if !state.rolledBack {
+			t.Fatalf("expected transaction to roll back on occupied stale slot conflict")
+		}
+		lockIdx, checkIdx := -1, -1
+		for i, c := range state.calls {
+			lq := strings.ToLower(c.query)
+			if strings.Contains(lq, "pg_advisory_xact_lock(hashtext($1))") {
+				lockIdx = i
+			}
+			if strings.Contains(lq, "union all") && strings.Contains(lq, "from node_health") {
+				checkIdx = i
+			}
+			if strings.Contains(lq, "update ") || strings.Contains(lq, "insert ") || strings.Contains(lq, "delete ") {
+				t.Fatalf("expected no write queries on occupied stale slot conflict, got: %s", c.query)
+			}
+		}
+		if lockIdx < 0 || checkIdx < 0 || lockIdx >= checkIdx {
+			t.Fatalf("expected pg_advisory_xact_lock (%d) before checkSlotOccupied (%d)", lockIdx, checkIdx)
+		}
+	})
+
 	t.Run("invalid out-of-range requestedNodeID fails closed with ErrInvalidHealthNodeID", func(t *testing.T) {
 		for _, bad := range []int{0, 255, -1} {
 			state := &approveMockState{

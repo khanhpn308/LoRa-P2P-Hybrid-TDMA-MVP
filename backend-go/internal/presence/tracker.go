@@ -80,18 +80,19 @@ type GatewayTelemetry struct {
 
 // Tracker manages ephemeral in-memory presence for Gateways and Nodes without disk writes.
 type Tracker struct {
-	mu           sync.RWMutex
-	timeoutWG    sync.WaitGroup
-	gateways     map[string]bool
-	nodes        map[NodeKey]bool
-	gwLastSeen   map[string]time.Time
-	nodeLastSeen map[NodeKey]time.Time
-	gwTelemetry  map[string]*GatewayTelemetry
-	handshakes   map[NodeKey]*handshakeEntry
-	handshakeGen uint64
-	afterFunc    AfterFunc
-	nowFunc      NowFunc
-	rfTracker    *RFTracker
+	mu               sync.RWMutex
+	timeoutWG        sync.WaitGroup
+	gateways         map[string]bool
+	nodes            map[NodeKey]bool
+	gwLastSeen       map[string]time.Time
+	nodeLastSeen     map[NodeKey]time.Time
+	gwTelemetry      map[string]*GatewayTelemetry
+	handshakes       map[NodeKey]*handshakeEntry
+	handshakeGen     uint64
+	handshakesClosed bool
+	afterFunc        AfterFunc
+	nowFunc          NowFunc
+	rfTracker        *RFTracker
 }
 
 // NewTracker creates an initialized thread-safe Presence Tracker.
@@ -332,6 +333,10 @@ func (t *Tracker) StartHandshake(gatewayID string, nodeID int, timeout time.Dura
 	key := NodeKey{GatewayID: gatewayID, NodeID: nodeID}
 
 	t.mu.Lock()
+	if t.handshakesClosed {
+		t.mu.Unlock()
+		return
+	}
 	if existing, ok := t.handshakes[key]; ok {
 		if !fencedAt.IsZero() && !existing.attemptUpdatedAt.IsZero() && fencedAt.Before(existing.attemptUpdatedAt) {
 			t.mu.Unlock()
@@ -360,7 +365,7 @@ func (t *Tracker) StartHandshake(gatewayID string, nodeID int, timeout time.Dura
 	})
 
 	t.mu.Lock()
-	if cur, ok := t.handshakes[key]; ok && cur.generation == gen && cur.status == domain.HealthStatusWaiting {
+	if cur, ok := t.handshakes[key]; !t.handshakesClosed && ok && cur.generation == gen && cur.status == domain.HealthStatusWaiting {
 		cur.timer = timer
 	} else if timer != nil {
 		timer.Stop()
@@ -373,7 +378,7 @@ func (t *Tracker) handleHandshakeTimeout(gatewayID string, nodeID int, gen uint6
 
 	t.mu.Lock()
 	entry, ok := t.handshakes[key]
-	if !ok || entry.generation != gen || entry.status != domain.HealthStatusWaiting {
+	if t.handshakesClosed || !ok || entry.generation != gen || entry.status != domain.HealthStatusWaiting {
 		t.mu.Unlock()
 		return
 	}
@@ -488,14 +493,16 @@ func (t *Tracker) CancelGatewayHandshakes(gatewayID string) {
 	}
 }
 
-// CancelAllHandshakes stops and removes all active handshake timers across all gateways
-// and waits for any already-dispatched timeout callbacks to finish.
+// CancelAllHandshakes closes handshake registration so late StartHandshake calls
+// during or after shutdown become safe no-ops, stops and removes all active handshake
+// timers across all gateways, and waits for any already-dispatched timeout callbacks to finish.
 // Safe on a nil receiver and idempotent across repeated invocations.
 func (t *Tracker) CancelAllHandshakes() {
 	if t == nil {
 		return
 	}
 	t.mu.Lock()
+	t.handshakesClosed = true
 	t.handshakeGen++
 	for k, entry := range t.handshakes {
 		entry.generation++
