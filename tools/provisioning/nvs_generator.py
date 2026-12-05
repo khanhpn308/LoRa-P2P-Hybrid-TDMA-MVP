@@ -13,10 +13,12 @@ Supports both built-in pure-Python synthesis and invoking external
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -33,13 +35,21 @@ PAGE_SIZE = 4096
 DEFAULT_PARTITION_SIZE = 0x6000  # 24KB (6 pages)
 
 # NVS v2 Constants (per ESP-IDF nvs_partition_gen.py)
+PAGE_STATE_EMPTY = 0xFFFFFFFF
 PAGE_STATE_ACTIVE = 0xFFFFFFFE
 PAGE_STATE_FULL = 0xFFFFFFFC
+PAGE_STATE_FREEING = 0xFFFFFFF8
+PAGE_STATE_CORRUPT = 0xFFFFFFF0
 NVS_VERSION_V2 = 0xFE
 HEADER_SIZE = 32
 BITMAP_SIZE = 32
 ENTRY_SIZE = 32
 MAX_ENTRIES_PER_PAGE = 126
+
+# NVS Entry State Bitmap (2 bits per entry slot)
+ENTRY_STATE_EMPTY = 0b11
+ENTRY_STATE_WRITTEN = 0b10
+ENTRY_STATE_ERASED = 0b00
 
 # NVS Data Types
 ITEM_TYPE_U8 = 0x01
@@ -547,6 +557,65 @@ def find_esp_idf_nvs_gen_tool() -> Optional[str]:
     return None
 
 
+def _write_secure_file(path: Path, data: bytes, mode: int = 0o600) -> None:
+    """Create or overwrite a regular non-symlink file with restrictive permissions prior to writing."""
+    if path.is_symlink():
+        raise ValueError(f"Refusing to write secret material to symlink path: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(path), flags, mode)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing to write secret material to non-regular file: {path}")
+        os.fchmod(fd, mode)
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
+
+
+def _secure_wipe_temp_file(path: Path) -> None:
+    """Zero-overwrite and unlink a temporary regular non-symlink file without following symlinks."""
+    try:
+        if path.is_symlink():
+            return
+        flags = os.O_WRONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            fd = os.open(str(path), flags)
+        except FileNotFoundError:
+            return
+        is_regular = False
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return
+            is_regular = True
+            remaining = st.st_size
+            zero_chunk = b"\x00" * 65536
+            while remaining > 0:
+                to_write = zero_chunk if remaining >= len(zero_chunk) else zero_chunk[:remaining]
+                written = os.write(fd, to_write)
+                if written <= 0:
+                    raise OSError(f"Short write while wiping {path}")
+                remaining -= written
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if is_regular and not path.is_symlink():
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+    except OSError:
+        pass
+
+
 def synthesize_nvs_partition(
     device_mac: str,
     k_join_hex: str,
@@ -574,8 +643,7 @@ def synthesize_nvs_partition(
     )
 
     if output_csv:
-        output_csv.parent.mkdir(parents=True, exist_ok=True)
-        output_csv.write_text(csv_content, encoding="utf-8")
+        _write_secure_file(output_csv, csv_content.encode("utf-8"), mode=0o600)
 
     tool_used = False
     if use_external_tool:
@@ -584,24 +652,28 @@ def synthesize_nvs_partition(
             import tempfile
 
             with tempfile.TemporaryDirectory() as tmpdir:
+                os.chmod(tmpdir, 0o700)
                 tmp_csv = Path(tmpdir) / "credentials.csv"
                 tmp_bin = Path(tmpdir) / "credentials.bin"
-                tmp_csv.write_text(csv_content, encoding="utf-8")
+                try:
+                    _write_secure_file(tmp_csv, csv_content.encode("utf-8"), mode=0o600)
 
-                if " -m " in tool_cmd:
-                    python_exe, mod_part = tool_cmd.split(" -m ", 1)
-                    cmd = [python_exe, "-m", mod_part, "generate", str(tmp_csv), str(tmp_bin), hex(partition_size)]
-                else:
-                    cmd = [sys.executable, tool_cmd, "generate", str(tmp_csv), str(tmp_bin), hex(partition_size)]
+                    if " -m " in tool_cmd:
+                        python_exe, mod_part = tool_cmd.split(" -m ", 1)
+                        cmd = [python_exe, "-m", mod_part, "generate", str(tmp_csv), str(tmp_bin), hex(partition_size)]
+                    else:
+                        cmd = [sys.executable, tool_cmd, "generate", str(tmp_csv), str(tmp_bin), hex(partition_size)]
 
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
-                if proc.returncode == 0 and tmp_bin.is_file():
-                    bin_data = tmp_bin.read_bytes()
-                    tool_used = True
-                    if output_bin:
-                        output_bin.parent.mkdir(parents=True, exist_ok=True)
-                        output_bin.write_bytes(bin_data)
-                    return bin_data
+                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False, umask=0o077)
+                    if proc.returncode == 0 and tmp_bin.is_file():
+                        bin_data = tmp_bin.read_bytes()
+                        tool_used = True
+                        if output_bin:
+                            _write_secure_file(output_bin, bin_data, mode=0o600)
+                        return bin_data
+                finally:
+                    _secure_wipe_temp_file(tmp_csv)
+                    _secure_wipe_temp_file(tmp_bin)
 
     # Fallback to pure-Python synthesizer (default and fully compatible)
     writer = NVSV2PartitionWriter(partition_size=partition_size)
@@ -613,8 +685,7 @@ def synthesize_nvs_partition(
     )
 
     if output_bin:
-        output_bin.parent.mkdir(parents=True, exist_ok=True)
-        output_bin.write_bytes(bin_data)
+        _write_secure_file(output_bin, bin_data, mode=0o600)
 
     return bin_data
 
@@ -670,6 +741,7 @@ def synthesize_gateway_tls_partition(
             import tempfile
 
             with tempfile.TemporaryDirectory() as tmpdir:
+                os.chmod(tmpdir, 0o700)
                 tmp_dir = Path(tmpdir)
                 tmp_csv = tmp_dir / "nvs_tls.csv"
                 tmp_bin = tmp_dir / "nvs_tls.bin"
@@ -677,37 +749,38 @@ def synthesize_gateway_tls_partition(
                 cert_p = tmp_dir / "cert.bin"
                 key_p = tmp_dir / "key.bin"
                 gw_p = tmp_dir / "gw.bin"
-                gw_p.write_bytes(clean_gw_id.encode("utf-8") + b"\x00")
-                ca_p.write_bytes(ca_bytes + b"\x00")
-                cert_p.write_bytes(cert_bytes + b"\x00")
-                key_p.write_bytes(key_bytes + b"\x00")
-                os.chmod(key_p, 0o600)
+                try:
+                    _write_secure_file(gw_p, clean_gw_id.encode("utf-8") + b"\x00", mode=0o600)
+                    _write_secure_file(ca_p, ca_bytes + b"\x00", mode=0o600)
+                    _write_secure_file(cert_p, cert_bytes + b"\x00", mode=0o600)
+                    _write_secure_file(key_p, key_bytes + b"\x00", mode=0o600)
 
-                csv_lines = [
-                    "key,type,encoding,value",
-                    "nvs_tls,namespace,,",
-                    f"gateway_id,file,binary,{gw_p}",
-                    f"ca_cert,file,binary,{ca_p}",
-                    f"client_cert,file,binary,{cert_p}",
-                    f"client_key,file,binary,{key_p}",
-                    "",
-                ]
-                tmp_csv.write_text("\n".join(csv_lines), encoding="utf-8")
+                    csv_lines = [
+                        "key,type,encoding,value",
+                        "nvs_tls,namespace,,",
+                        f"gateway_id,file,binary,{gw_p}",
+                        f"ca_cert,file,binary,{ca_p}",
+                        f"client_cert,file,binary,{cert_p}",
+                        f"client_key,file,binary,{key_p}",
+                        "",
+                    ]
+                    _write_secure_file(tmp_csv, "\n".join(csv_lines).encode("utf-8"), mode=0o600)
 
-                if " -m " in tool_cmd:
-                    python_exe, mod_part = tool_cmd.split(" -m ", 1)
-                    cmd = [python_exe, "-m", mod_part, "generate", str(tmp_csv), str(tmp_bin), hex(partition_size)]
-                else:
-                    cmd = [sys.executable, tool_cmd, "generate", str(tmp_csv), str(tmp_bin), hex(partition_size)]
+                    if " -m " in tool_cmd:
+                        python_exe, mod_part = tool_cmd.split(" -m ", 1)
+                        cmd = [python_exe, "-m", mod_part, "generate", str(tmp_csv), str(tmp_bin), hex(partition_size)]
+                    else:
+                        cmd = [sys.executable, tool_cmd, "generate", str(tmp_csv), str(tmp_bin), hex(partition_size)]
 
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
-                if proc.returncode == 0 and tmp_bin.is_file():
-                    bin_data = tmp_bin.read_bytes()
-                    if output_bin:
-                        output_bin.parent.mkdir(parents=True, exist_ok=True)
-                        output_bin.write_bytes(bin_data)
-                        os.chmod(output_bin, 0o600)
-                    return bin_data
+                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False, umask=0o077)
+                    if proc.returncode == 0 and tmp_bin.is_file():
+                        bin_data = tmp_bin.read_bytes()
+                        if output_bin:
+                            _write_secure_file(output_bin, bin_data, mode=0o600)
+                        return bin_data
+                finally:
+                    for temp_file in (key_p, tmp_bin, tmp_csv, gw_p, ca_p, cert_p):
+                        _secure_wipe_temp_file(temp_file)
 
     writer = NVSV2PartitionWriter(partition_size=partition_size)
     bin_data = writer.synthesize_gateway_tls_partition(
@@ -718,8 +791,294 @@ def synthesize_gateway_tls_partition(
     )
 
     if output_bin:
-        output_bin.parent.mkdir(parents=True, exist_ok=True)
-        output_bin.write_bytes(bin_data)
-        os.chmod(output_bin, 0o600)
+        _write_secure_file(output_bin, bin_data, mode=0o600)
 
     return bin_data
+
+
+@dataclass(frozen=True)
+class NVSSecInspectionResult:
+    """Sanitized inspection summary of an ESP-IDF v6.1 NVS partition for `nvs_sec` / `node_join`.
+
+    Never retains or exposes raw `k_join` or `k_beacon` key material.
+    """
+
+    is_erased: bool
+    valid_nvs_pages: int
+    has_nvs_sec_namespace: bool
+    has_valid_k_join: bool
+    device_mac: Optional[str]
+    join_counter: Optional[int]
+    has_k_beacon: bool
+    corrupt_or_unrecognized: bool
+    has_node_join_counter: bool = False
+    node_join_counter: Optional[int] = None
+
+    @property
+    def is_provisioned(self) -> bool:
+        """True when a valid `nvs_sec` namespace with non-zero 32B `k_join` is present."""
+        return self.has_nvs_sec_namespace and self.has_valid_k_join
+
+
+def inspect_nvs_sec_partition(image: bytes | bytearray | memoryview) -> NVSSecInspectionResult:
+    """Inspect an NVS v2 partition image for Sensor Node `nvs_sec` provisioning state.
+
+    Supports multi-page wear-leveling layouts (sorts readable pages by ascending
+    `(seq_num, page_idx)` so newer entries supersede older ones) and both V2
+    chunked blobs (`BLOB_DATA` + `BLOB_IDX`) and legacy V1 `BLOB` entries.
+
+    All temporary mutable buffers holding key bytes are zeroized before return.
+    """
+    if not isinstance(image, (bytes, bytearray, memoryview)):
+        raise ValueError("NVS partition image must be bytes, bytearray, or memoryview")
+
+    mv = memoryview(image)
+    total_len = len(mv)
+    if total_len < PAGE_SIZE or (total_len % PAGE_SIZE) != 0:
+        raise ValueError(
+            f"NVS partition image length must be a positive multiple of {PAGE_SIZE} bytes, got {total_len}"
+        )
+
+    num_pages = total_len // PAGE_SIZE
+    erased_page = b"\xff" * PAGE_SIZE
+    is_erased = all(mv[p * PAGE_SIZE : (p + 1) * PAGE_SIZE] == erased_page for p in range(num_pages))
+    if is_erased:
+        return NVSSecInspectionResult(
+            is_erased=True,
+            valid_nvs_pages=0,
+            has_nvs_sec_namespace=False,
+            has_valid_k_join=False,
+            device_mac=None,
+            join_counter=None,
+            has_k_beacon=False,
+            corrupt_or_unrecognized=False,
+        )
+
+    readable_states = {PAGE_STATE_ACTIVE, PAGE_STATE_FULL, PAGE_STATE_FREEING}
+    valid_versions = {NVS_VERSION_V2, 0xFF}
+    valid_pages: list[tuple[int, int, memoryview]] = []
+    has_corrupt_or_unrecognized_page = False
+
+    for page_idx in range(num_pages):
+        page_mv = mv[page_idx * PAGE_SIZE : (page_idx + 1) * PAGE_SIZE]
+        if page_mv == erased_page:
+            continue
+
+        state, seq_num = struct.unpack_from("<II", page_mv, 0)
+        version = page_mv[8]
+        stored_crc = struct.unpack_from("<I", page_mv, 28)[0]
+
+        if state not in readable_states or version not in valid_versions:
+            has_corrupt_or_unrecognized_page = True
+            continue
+        computed_crc = NVSV2PartitionWriter._crc32(bytes(page_mv[4:28]))
+        if stored_crc != computed_crc:
+            has_corrupt_or_unrecognized_page = True
+            continue
+        valid_pages.append((seq_num, page_idx, page_mv))
+
+    corrupt_or_unrecognized = has_corrupt_or_unrecognized_page or ((not is_erased) and len(valid_pages) == 0)
+
+    if not valid_pages:
+        return NVSSecInspectionResult(
+            is_erased=False,
+            valid_nvs_pages=0,
+            has_nvs_sec_namespace=False,
+            has_valid_k_join=False,
+            device_mac=None,
+            join_counter=None,
+            has_k_beacon=False,
+            corrupt_or_unrecognized=corrupt_or_unrecognized,
+        )
+
+    valid_pages.sort(key=lambda item: (item[0], item[1]))
+
+    namespaces: dict[str, int] = {}
+    u32_values: dict[tuple[int, str], int] = {}
+    blob_chunks: dict[tuple[int, str], dict[int, bytearray]] = {}
+    blob_indices: dict[tuple[int, str], tuple[int, int, int]] = {}
+    v1_blobs: dict[tuple[int, str], bytearray] = {}
+    mutable_buffers: list[bytearray] = []
+    has_corrupt_entry = False
+
+    try:
+        for _seq_num, _page_idx, page_mv in valid_pages:
+            bitmap = page_mv[HEADER_SIZE : HEADER_SIZE + BITMAP_SIZE]
+            slot = 0
+            while slot < MAX_ENTRIES_PER_PAGE:
+                state_bits = (bitmap[slot // 4] >> ((slot % 4) * 2)) & 0x03
+                if state_bits == 0b01:
+                    # 0b01 is an invalid/corrupted ESP-IDF NVS bitmap state
+                    has_corrupt_entry = True
+                    slot += 1
+                    continue
+                if state_bits != ENTRY_STATE_WRITTEN:
+                    slot += 1
+                    continue
+
+                entry_off = HEADER_SIZE + BITMAP_SIZE + slot * ENTRY_SIZE
+                entry = page_mv[entry_off : entry_off + ENTRY_SIZE]
+                ns_index = entry[0]
+                entry_type = entry[1]
+                span = entry[2]
+                chunk_index = entry[3]
+                stored_entry_crc = struct.unpack_from("<I", entry, 4)[0]
+
+                if span < 1 or span > (MAX_ENTRIES_PER_PAGE - slot):
+                    has_corrupt_entry = True
+                    slot += 1
+                    continue
+
+                entry_crc = zlib.crc32(entry[8:32], zlib.crc32(entry[0:4], 0xFFFFFFFF)) & 0xFFFFFFFF
+                if stored_entry_crc != entry_crc:
+                    has_corrupt_entry = True
+                    slot += 1
+                    continue
+
+                if any(
+                    ((bitmap[(slot + sub) // 4] >> (((slot + sub) % 4) * 2)) & 0x03) != ENTRY_STATE_WRITTEN
+                    for sub in range(1, span)
+                ):
+                    has_corrupt_entry = True
+                    slot += 1
+                    continue
+
+                raw_key = bytes(entry[8:24])
+                nul_idx = raw_key.find(0)
+                if nul_idx >= 0:
+                    raw_key = raw_key[:nul_idx]
+                try:
+                    key = raw_key.decode("utf-8")
+                except UnicodeDecodeError:
+                    has_corrupt_entry = True
+                    slot += span
+                    continue
+
+                if ns_index == 0 and entry_type == ITEM_TYPE_U8 and span == 1:
+                    namespaces[key] = entry[24]
+                elif entry_type == ITEM_TYPE_U32 and span == 1:
+                    u32_values[(ns_index, key)] = struct.unpack_from("<I", entry, 24)[0]
+                elif entry_type == ITEM_TYPE_BLOB_DATA:
+                    if span < 2:
+                        has_corrupt_entry = True
+                    else:
+                        chunk_size = struct.unpack_from("<H", entry, 24)[0]
+                        expected_data_crc = struct.unpack_from("<I", entry, 28)[0]
+                        max_chunk_bytes = (span - 1) * ENTRY_SIZE
+                        if chunk_size > max_chunk_bytes:
+                            has_corrupt_entry = True
+                        else:
+                            data_start = entry_off + ENTRY_SIZE
+                            chunk_mv = page_mv[data_start : data_start + chunk_size]
+                            actual_crc = zlib.crc32(chunk_mv, 0xFFFFFFFF) & 0xFFFFFFFF
+                            if actual_crc != expected_data_crc:
+                                has_corrupt_entry = True
+                            else:
+                                chunk_buf = bytearray(chunk_mv)
+                                mutable_buffers.append(chunk_buf)
+                                blob_chunks.setdefault((ns_index, key), {})[chunk_index] = chunk_buf
+                elif entry_type == ITEM_TYPE_BLOB_IDX and span == 1:
+                    total_size = struct.unpack_from("<I", entry, 24)[0]
+                    chunk_count = entry[28]
+                    chunk_start = entry[29]
+                    blob_indices[(ns_index, key)] = (total_size, chunk_count, chunk_start)
+                elif entry_type == ITEM_TYPE_BLOB:
+                    if span < 2:
+                        has_corrupt_entry = True
+                    else:
+                        blob_size = struct.unpack_from("<H", entry, 24)[0]
+                        expected_data_crc = struct.unpack_from("<I", entry, 28)[0]
+                        max_blob_bytes = (span - 1) * ENTRY_SIZE
+                        if blob_size > max_blob_bytes:
+                            has_corrupt_entry = True
+                        else:
+                            data_start = entry_off + ENTRY_SIZE
+                            blob_mv = page_mv[data_start : data_start + blob_size]
+                            actual_crc = zlib.crc32(blob_mv, 0xFFFFFFFF) & 0xFFFFFFFF
+                            if actual_crc != expected_data_crc:
+                                has_corrupt_entry = True
+                            else:
+                                blob_buf = bytearray(blob_mv)
+                                mutable_buffers.append(blob_buf)
+                                v1_blobs[(ns_index, key)] = blob_buf
+
+                slot += span
+
+        has_nvs_sec_namespace = "nvs_sec" in namespaces
+        has_valid_k_join = False
+        has_k_beacon = False
+        device_mac: Optional[str] = None
+        nvs_sec_join_counter: Optional[int] = None
+        node_join_counter: Optional[int] = None
+        has_node_join_counter = False
+
+        if "node_join" in namespaces:
+            node_join_ns_id = namespaces["node_join"]
+            if (node_join_ns_id, "join_ctr") in u32_values:
+                node_join_counter = u32_values[(node_join_ns_id, "join_ctr")]
+                has_node_join_counter = True
+
+        if has_nvs_sec_namespace:
+            ns_id = namespaces["nvs_sec"]
+
+            def assemble_blob(key_name: str) -> Optional[bytearray]:
+                nonlocal has_corrupt_entry
+                idx_info = blob_indices.get((ns_id, key_name))
+                if idx_info is not None:
+                    total_size, chunk_count, chunk_start = idx_info
+                    chunks_map = blob_chunks.get((ns_id, key_name), {})
+                    assembled = bytearray()
+                    mutable_buffers.append(assembled)
+                    complete = True
+                    for i in range(chunk_count):
+                        chunk_key = (chunk_start + i) & 0xFF
+                        chunk_data = chunks_map.get(chunk_key)
+                        if chunk_data is None:
+                            complete = False
+                            break
+                        assembled.extend(chunk_data)
+                    if complete and len(assembled) == total_size:
+                        return assembled
+                    has_corrupt_entry = True
+                    return None
+                return v1_blobs.get((ns_id, key_name))
+
+            k_join_buf = assemble_blob("k_join")
+            if k_join_buf is not None and len(k_join_buf) == 32 and any(b != 0 for b in k_join_buf):
+                has_valid_k_join = True
+
+            k_beacon_buf = assemble_blob("k_beacon")
+            if k_beacon_buf is not None and len(k_beacon_buf) == 32 and any(b != 0 for b in k_beacon_buf):
+                has_k_beacon = True
+
+            mac_buf = assemble_blob("device_mac")
+            if mac_buf is not None and len(mac_buf) == 6 and any(b != 0 for b in mac_buf):
+                device_mac = mac_buf.hex().lower()
+
+            nvs_sec_join_counter = u32_values.get((ns_id, "join_counter"))
+
+        if node_join_counter is not None and nvs_sec_join_counter is not None:
+            join_counter: Optional[int] = max(node_join_counter, nvs_sec_join_counter)
+        elif node_join_counter is not None:
+            join_counter = node_join_counter
+        else:
+            join_counter = nvs_sec_join_counter
+
+        corrupt_or_unrecognized = corrupt_or_unrecognized or has_corrupt_entry
+
+        return NVSSecInspectionResult(
+            is_erased=False,
+            valid_nvs_pages=len(valid_pages),
+            has_nvs_sec_namespace=has_nvs_sec_namespace,
+            has_valid_k_join=has_valid_k_join,
+            device_mac=device_mac,
+            join_counter=join_counter,
+            has_k_beacon=has_k_beacon,
+            corrupt_or_unrecognized=corrupt_or_unrecognized,
+            has_node_join_counter=has_node_join_counter,
+            node_join_counter=node_join_counter,
+        )
+    finally:
+        for buf in mutable_buffers:
+            for i in range(len(buf)):
+                buf[i] = 0

@@ -74,30 +74,55 @@ Trong `idf.py -C firmware/gateway_master menuconfig` (mục **Gateway Master Con
 
 ---
 
-## 3. Phương án A (Khuyến nghị): Nạp mTLS vào NVS qua `provision_gateway.py`
+## 3. Phương án A (Khuyến nghị): Nạp mTLS vào NVS qua `provision_gateway.py` hoặc `flash_provision.py gateway`
 
-Công cụ `tools/provisioning/provision_gateway.py` kiểm tra tính hợp lệ PEM, đối chiếu Subject CN với `--gateway-id`, kiểm tra khóa công khai của `client_cert` khớp `client_key`, kiểm tra chuỗi CA, tổng hợp phân vùng NVS v2 (namespace `nvs_tls` gồm `gateway_id`, `ca_cert`, `client_cert`, `client_key` kết thúc NUL) và nạp vào offset `0x9000` (kích thước `0x6000`):
+Công cụ `tools/provisioning/provision_gateway.py` (và CLI hợp nhất `tools/provisioning/flash_provision.py gateway`) kiểm tra tính hợp lệ PEM, đối chiếu Subject CN với `--gateway-id`, kiểm tra khóa công khai của `client_cert` khớp `client_key`, kiểm tra chuỗi CA, tổng hợp phân vùng NVS v2 (namespace `nvs_tls` gồm `gateway_id`, `ca_cert`, `client_cert`, `client_key` kết thúc NUL) và nạp vào offset `0x9000` (kích thước `0x6000`). Công cụ **chỉ nhận binary firmware đã build sẵn** và **không bao giờ tự gọi `idf.py build`**.
 
 1. **Chạy thử (`--dry-run`, không cần phần cứng):**
    ```bash
-   python3 tools/provisioning/provision_gateway.py \
+   python3 tools/provisioning/flash_provision.py gateway \
      --gateway-id gw-a \
      --ca-cert deploy/secrets/broker/ca.crt \
      --client-cert deploy/secrets/clients/gw-a.crt \
      --client-key deploy/secrets/clients/gw-a.key \
+     --build-dir firmware/gateway_master/build \
      --dry-run
    ```
-2. **Nạp lên ESP32-WROOM-32E (chỉ NVS hoặc kèm `gateway_master.bin`):**
+2. **Nạp full-flash (`bootloader + partition-table + nvs_tls + gateway_master.bin`) lên ESP32-WROOM-32E trong 1 lệnh `esptool write_flash`:**
    ```bash
-   python3 tools/provisioning/provision_gateway.py \
+   python3 tools/provisioning/flash_provision.py gateway \
      --gateway-id gw-a \
      --ca-cert deploy/secrets/broker/ca.crt \
      --client-cert deploy/secrets/clients/gw-a.crt \
      --client-key deploy/secrets/clients/gw-a.key \
-     --port /dev/ttyUSB0 \
-     --firmware-bin firmware/gateway_master/build/gateway_master.bin
+     --build-dir firmware/gateway_master/build \
+     --port /dev/ttyUSB0
    ```
-   Tệp NVS tạm được xóa an toàn (`secure_wipe_file`) ngay sau khi nạp xong.
+   Có thể truyền riêng `--bootloader-bin`, `--partition-table-bin`, và `--firmware-bin` thay cho `--build-dir` (bắt buộc đủ cả 3 tệp nếu không dùng `--build-dir`). Tệp NVS tạm được xóa an toàn (`secure_wipe_file`) ngay sau khi nạp xong.
+3. **Kéo chứng chỉ mTLS tự động qua `scp` tham số hóa (không hardcode IP/user/key):**
+   ```bash
+   export GATEWAY_SCP_HOST="<BROKER_SCP_HOST>"
+   export GATEWAY_SCP_USER="<SCP_USER>"
+   export GATEWAY_SCP_PORT="22"
+   export GATEWAY_SCP_IDENTITY="$HOME/.ssh/<DEPLOY_KEY>"
+   export GATEWAY_SCP_REMOTE_CA_DIR="/srv/mosquitto/secrets/broker"
+   export GATEWAY_SCP_REMOTE_CLIENT_DIR="/srv/mosquitto/secrets/clients"
+
+   # Kiểm tra offline (--dry-run không gọi mạng scp hay esptool)
+   python3 tools/provisioning/flash_provision.py gateway \
+     --gateway-id gw-a \
+     --build-dir firmware/gateway_master/build \
+     --dry-run
+
+   # Kéo ca.crt, gw-a.crt, gw-a.key (chmod 0700/0600), kiểm tra OpenSSL CN/key/CA và nạp full-flash
+   python3 tools/provisioning/flash_provision.py gateway \
+     --gateway-id gw-a \
+     --build-dir firmware/gateway_master/build \
+     --port /dev/ttyUSB0
+   ```
+   - Có thể truyền trực tiếp qua cờ CLI `--scp-host`, `--scp-user`, `--scp-port`, `--scp-identity`, `--scp-remote-dir` (thư mục phẳng) hoặc `--scp-remote-ca-dir` + `--scp-remote-client-dir`.
+   - Nếu bỏ qua `--cert-dir` (`GATEWAY_CERT_DIR`), chứng chỉ tải về nằm trong thư mục tạm `0700` với quyền `0600` cho khóa riêng và được `secure_wipe_file` xóa sạch trong `finally`.
+   - Xem quy trình đầy đủ cho cả Gateway và Sensor Node tại [`docs/deploy/device-flash-provisioning.md`](device-flash-provisioning.md).
 
 ---
 
