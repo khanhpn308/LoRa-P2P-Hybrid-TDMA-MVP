@@ -111,6 +111,15 @@ esp_err_t gateway_app_init(void)
         ESP_LOGI(TAG, "LoRa MAC crypto initialized successfully");
     }
 
+    // Initialize local RF airtime admission policy (VN920 10.0% duty cycle = 360,000 ms / 1h window, RAD-006)
+    ret = airtime_policy_init(100U);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Fail-closed: failed to initialize airtime policy (100 permille): %s",
+                 esp_err_to_name(ret));
+        return ret;
+    }
+    ESP_LOGI(TAG, "Airtime policy initialized (VN920 10.0%% duty cycle, 100 permille)");
+
     // Initialize Gateway Transport (WiFi Station & MQTT 5.0 mTLS)
     gateway_transport_config_t transport_cfg = {
 #ifdef CONFIG_GATEWAY_ID
