@@ -292,6 +292,24 @@ esp_err_t gateway_transport_deinit(void);
  */
 void gateway_transport_test_dispatch_downlink(const char *topic, size_t topic_len,
                                               const uint8_t *data, size_t data_len);
+
+/**
+ * @brief Host-unit-test-only predicate hook for MQTT 5.0 downlink retain/fragment filtering.
+ *
+ * Not compiled into ESP-IDF firmware targets.
+ *
+ * @param[in] retain              MQTT retain flag on incoming message.
+ * @param[in] topic_len           Topic byte length.
+ * @param[in] data_len            Payload chunk byte length.
+ * @param[in] current_data_offset Byte offset of this chunk within total message.
+ * @param[in] total_data_len      Total payload length in bytes.
+ * @return true if the message is non-retained, unfragmented, and has valid lengths; false otherwise.
+ */
+bool gateway_transport_test_mqtt_accepts_downlink(bool retain,
+                                                  int topic_len,
+                                                  int data_len,
+                                                  int current_data_offset,
+                                                  int total_data_len);
 #endif /* !ESP_PLATFORM */
 
 #ifdef __cplusplus

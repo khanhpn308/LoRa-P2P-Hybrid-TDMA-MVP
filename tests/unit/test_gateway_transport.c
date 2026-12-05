@@ -307,15 +307,30 @@ static void test_downlink_callbacks(void)
     assert(s_mock_join_reject_cb_called == false);
     assert(s_mock_node_revoke_cb_called == false);
 
-    /* Non-matching suffixes and missing slash boundary must not invoke test-mode callback */
+    /* Non-matching suffixes, wrong gateway_id, non-canonical prefixes, and embedded NUL must be rejected */
     const char *extra_topic = "iot/v1/gw/gw-a/downlink/test-mode-extra";
     const char *unknown_topic = "iot/v1/gw/gw-a/downlink/unknown";
     const char *boundary_topic = "iot/v1/gw/gw-a/xdownlink/test-mode";
+    const char *wrong_gw_topic = "iot/v1/gw/gw-b/downlink/test-mode";
+    const char *bare_suffix_topic = "downlink/test-mode";
+    const char *arbitrary_prefix_topic = "foo/downlink/test-mode";
+    const char embedded_nul_tail[] = "iot/v1/gw/gw-a/downlink/test-mode\0extra";
+    const char embedded_nul_mid[] = "iot/v1/gw/gw-a/downlink\0/test-mode";
     gateway_transport_test_dispatch_downlink(extra_topic, strlen(extra_topic),
                                              valid_payload, sizeof(valid_payload));
     gateway_transport_test_dispatch_downlink(unknown_topic, strlen(unknown_topic),
                                              valid_payload, sizeof(valid_payload));
     gateway_transport_test_dispatch_downlink(boundary_topic, strlen(boundary_topic),
+                                             valid_payload, sizeof(valid_payload));
+    gateway_transport_test_dispatch_downlink(wrong_gw_topic, strlen(wrong_gw_topic),
+                                             valid_payload, sizeof(valid_payload));
+    gateway_transport_test_dispatch_downlink(bare_suffix_topic, strlen(bare_suffix_topic),
+                                             valid_payload, sizeof(valid_payload));
+    gateway_transport_test_dispatch_downlink(arbitrary_prefix_topic, strlen(arbitrary_prefix_topic),
+                                             valid_payload, sizeof(valid_payload));
+    gateway_transport_test_dispatch_downlink(embedded_nul_tail, sizeof(embedded_nul_tail) - 1U,
+                                             valid_payload, sizeof(valid_payload));
+    gateway_transport_test_dispatch_downlink(embedded_nul_mid, sizeof(embedded_nul_mid) - 1U,
                                              valid_payload, sizeof(valid_payload));
     assert(s_mock_test_mode_cb_calls == 1U);
 
@@ -334,6 +349,27 @@ static void test_downlink_callbacks(void)
     assert(s_mock_test_mode_cb_calls == 1U);
 
     printf("  [PASS] test_downlink_callbacks\n");
+}
+
+static void test_mqtt_downlink_event_filtering(void)
+{
+    printf("  Testing MQTT 5.0 downlink retain/fragment acceptance predicate...\n");
+
+    /* Valid single non-retained frame */
+    assert(gateway_transport_test_mqtt_accepts_downlink(false, 34, 1, 0, 1) == true);
+
+    /* Retained frame rejected fail-closed */
+    assert(gateway_transport_test_mqtt_accepts_downlink(true, 34, 1, 0, 1) == false);
+
+    /* Fragmented / partial frames rejected fail-closed */
+    assert(gateway_transport_test_mqtt_accepts_downlink(false, 34, 1, 1, 2) == false);
+    assert(gateway_transport_test_mqtt_accepts_downlink(false, 34, 1, 0, 2) == false);
+
+    /* Invalid lengths rejected fail-closed */
+    assert(gateway_transport_test_mqtt_accepts_downlink(false, 0, 1, 0, 1) == false);
+    assert(gateway_transport_test_mqtt_accepts_downlink(false, 34, -1, 0, -1) == false);
+
+    printf("  [PASS] test_mqtt_downlink_event_filtering\n");
 }
 
 static void test_transport_deinit(void)
@@ -542,6 +578,7 @@ int main(void)
     test_transport_init_and_bounds();
     test_transport_publish_and_queuing();
     test_downlink_callbacks();
+    test_mqtt_downlink_event_filtering();
     test_transport_deinit();
     test_broker_uri_resolution();
     test_mqtt_mtls_fail_closed();

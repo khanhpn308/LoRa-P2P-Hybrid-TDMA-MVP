@@ -11,6 +11,7 @@
 
 #ifndef ESP_PLATFORM
 #include "esp_log.h"
+#include "gateway_transport.h"
 #endif
 
 static const char *TAG __attribute__((unused)) = "gateway_mqtt";
@@ -19,6 +20,24 @@ static gateway_mqtt_config_t s_config;
 static bool s_initialized = false;
 static bool s_running = false;
 static bool s_connected = false;
+
+static bool gateway_mqtt_should_accept_downlink_event(bool retain,
+                                                      int topic_len,
+                                                      int data_len,
+                                                      int current_data_offset,
+                                                      int total_data_len)
+{
+    if (retain) {
+        return false;
+    }
+    if (topic_len <= 0 || data_len < 0) {
+        return false;
+    }
+    if (current_data_offset != 0 || total_data_len != data_len) {
+        return false;
+    }
+    return true;
+}
 
 #ifdef ESP_PLATFORM
 static esp_mqtt_client_handle_t s_mqtt_client = NULL;
@@ -66,6 +85,17 @@ static void mqtt5_event_handler(void *handler_args, esp_event_base_t base,
         int sub_id6 = esp_mqtt_client_subscribe(client, s_sub_topic_node_revoke, 1);
         ESP_LOGI(TAG, "Subscribed to %s (msg_id=%d)", s_sub_topic_node_revoke, sub_id6);
 
+        /* Static storage duration required (MEM-005): esp_mqtt5_client_set_subscribe_property()
+         * stores the raw pointer without copying and only clears it if subscribe packet build succeeds. */
+        static const esp_mqtt5_subscribe_property_config_t k_test_mode_sub_prop = {
+            .retain_handle = 2,
+        };
+        esp_err_t test_mode_prop_err = esp_mqtt5_client_set_subscribe_property(client, &k_test_mode_sub_prop);
+        if (test_mode_prop_err != ESP_OK) {
+            ESP_LOGW(TAG, "Failed to set MQTT5 Retain Handling=2 for %s: %s",
+                     s_sub_topic_test_mode, esp_err_to_name(test_mode_prop_err));
+        }
+
         int sub_id7 = esp_mqtt_client_subscribe(client, s_sub_topic_test_mode, 1);
         if (sub_id7 < 0) {
             ESP_LOGW(TAG, "Failed to subscribe to %s (msg_id=%d)", s_sub_topic_test_mode, sub_id7);
@@ -107,7 +137,25 @@ static void mqtt5_event_handler(void *handler_args, esp_event_base_t base,
     case MQTT_EVENT_DATA:
         ESP_LOGI(TAG, "MQTT_EVENT_DATA received: topic_len=%d, data_len=%d",
                  event->topic_len, event->data_len);
-        if (s_config.downlink_cb && event->topic_len > 0 && event->data_len >= 0) {
+        if (event->retain) {
+            ESP_LOGW(TAG, "Dropping retained MQTT downlink message (topic_len=%d, data_len=%d)",
+                     event->topic_len, event->data_len);
+            break;
+        }
+        if (event->current_data_offset != 0 || event->total_data_len != event->data_len) {
+            ESP_LOGW(TAG,
+                     "Dropping fragmented/partial MQTT downlink message (offset=%d, data_len=%d, total_len=%d)",
+                     event->current_data_offset, event->data_len, event->total_data_len);
+            break;
+        }
+        if (s_config.downlink_cb &&
+            gateway_mqtt_should_accept_downlink_event(event->retain,
+                                                      event->topic_len,
+                                                      event->data_len,
+                                                      event->current_data_offset,
+                                                      event->total_data_len) &&
+            event->topic != NULL &&
+            (event->data_len == 0 || event->data != NULL)) {
             s_config.downlink_cb(event->topic, (size_t)event->topic_len,
                                  (const uint8_t *)event->data, (size_t)event->data_len);
         }
@@ -636,3 +684,15 @@ esp_err_t gateway_mqtt_publish(const char *topic, const uint8_t *payload, size_t
     return ESP_OK;
 #endif
 }
+
+#ifndef ESP_PLATFORM
+bool gateway_transport_test_mqtt_accepts_downlink(bool retain,
+                                                  int topic_len,
+                                                  int data_len,
+                                                  int current_data_offset,
+                                                  int total_data_len)
+{
+    return gateway_mqtt_should_accept_downlink_event(retain, topic_len, data_len,
+                                                     current_data_offset, total_data_len);
+}
+#endif /* !ESP_PLATFORM */

@@ -21,6 +21,7 @@ static uint32_t s_call_seq = 0;
 
 static uint32_t s_tx_calls = 0;
 static uint32_t s_tx_order = 0;
+static const uint8_t *s_tx_last_ptr = NULL;
 static uint8_t s_tx_last_payload[16];
 static uint8_t s_tx_last_len = 0;
 static TickType_t s_tx_last_timeout = 0;
@@ -29,6 +30,10 @@ static esp_err_t s_tx_return_code = ESP_OK;
 static uint32_t s_rx_cont_calls = 0;
 static uint32_t s_rx_cont_order = 0;
 static esp_err_t s_rx_cont_return_code = ESP_OK;
+static uint32_t s_rx_cont_fail_count = 0;
+
+static uint32_t s_delay_calls = 0;
+static TickType_t s_delay_last_ticks = 0;
 
 static gateway_downlink_test_mode_cb_t s_registered_test_mode_cb = NULL;
 static uint32_t s_register_test_mode_calls = 0;
@@ -38,6 +43,7 @@ static void reset_mocks(void)
     s_call_seq = 0;
     s_tx_calls = 0;
     s_tx_order = 0;
+    s_tx_last_ptr = NULL;
     memset(s_tx_last_payload, 0, sizeof(s_tx_last_payload));
     s_tx_last_len = 0;
     s_tx_last_timeout = 0;
@@ -46,6 +52,10 @@ static void reset_mocks(void)
     s_rx_cont_calls = 0;
     s_rx_cont_order = 0;
     s_rx_cont_return_code = ESP_OK;
+    s_rx_cont_fail_count = 0;
+
+    s_delay_calls = 0;
+    s_delay_last_ticks = 0;
 
     s_registered_test_mode_cb = NULL;
     s_register_test_mode_calls = 0;
@@ -58,13 +68,15 @@ int64_t esp_timer_get_time(void)
 
 void vTaskDelay(TickType_t ticks_to_delay)
 {
-    (void)ticks_to_delay;
+    s_delay_calls++;
+    s_delay_last_ticks = ticks_to_delay;
 }
 
 esp_err_t sx1276_tx(const uint8_t *payload, uint8_t length, TickType_t timeout_ticks)
 {
     s_tx_calls++;
     s_tx_order = ++s_call_seq;
+    s_tx_last_ptr = payload;
     s_tx_last_len = length;
     s_tx_last_timeout = timeout_ticks;
     if (payload != NULL && length <= sizeof(s_tx_last_payload)) {
@@ -77,6 +89,10 @@ esp_err_t sx1276_start_rx_continuous(void)
 {
     s_rx_cont_calls++;
     s_rx_cont_order = ++s_call_seq;
+    if (s_rx_cont_fail_count > 0U) {
+        s_rx_cont_fail_count--;
+        return (s_rx_cont_return_code != ESP_OK) ? s_rx_cont_return_code : ESP_FAIL;
+    }
     return s_rx_cont_return_code;
 }
 
@@ -226,10 +242,12 @@ static void test_valid_down_test_mode_tx_then_rx(void)
     on_downlink_test_mode(payload, LORA_MAC_V2_LEN_DOWN_TEST_MODE);
 
     assert(s_tx_calls == 1U);
+    assert(s_tx_last_ptr != NULL && s_tx_last_ptr != payload);
     assert(s_tx_last_len == 1U);
     assert(s_tx_last_payload[0] == 0x53U);
     assert(s_tx_last_timeout == (TickType_t)300U);
     assert(s_rx_cont_calls == 1U);
+    assert(s_delay_calls == 0U);
     assert(s_tx_order == 1U);
     assert(s_rx_cont_order == 2U);
     assert(s_tx_order < s_rx_cont_order);
@@ -262,7 +280,7 @@ static void test_tx_error_still_restores_rx(void)
 
 static void test_rx_restore_failure_handled_safely(void)
 {
-    printf("  Testing Continuous RX restore failure (ESP_FAIL) is handled safely...\n");
+    printf("  Testing Continuous RX restore failure (ESP_FAIL) uses bounded retries...\n");
     reset_mocks();
     s_rx_cont_return_code = ESP_FAIL;
 
@@ -270,10 +288,51 @@ static void test_rx_restore_failure_handled_safely(void)
     on_downlink_test_mode(payload, sizeof(payload));
 
     assert(s_tx_calls == 1U);
-    assert(s_rx_cont_calls == 1U);
+    assert(s_rx_cont_calls == 3U);
+    assert(s_delay_calls == 2U);
+    assert(s_delay_last_ticks == (TickType_t)20U);
     assert(s_tx_order < s_rx_cont_order);
 
     printf("  [PASS] test_rx_restore_failure_handled_safely\n");
+}
+
+static void test_rx_restore_transient_failure_recovers(void)
+{
+    printf("  Testing transient Continuous RX restore failure recovers on 3rd attempt...\n");
+    reset_mocks();
+    s_rx_cont_fail_count = 2U;
+    s_rx_cont_return_code = ESP_OK;
+
+    const uint8_t payload[1] = {0x53U};
+    on_downlink_test_mode(payload, sizeof(payload));
+
+    assert(s_tx_calls == 1U);
+    assert(s_rx_cont_calls == 3U);
+    assert(s_delay_calls == 2U);
+    assert(s_delay_last_ticks == (TickType_t)20U);
+    assert(s_rx_cont_fail_count == 0U);
+    assert(s_tx_order < s_rx_cont_order);
+
+    printf("  [PASS] test_rx_restore_transient_failure_recovers\n");
+}
+
+static void test_rx_restore_persistent_failure_exhausts_budget(void)
+{
+    printf("  Testing persistent Continuous RX restore failure exhausts bounded budget...\n");
+    reset_mocks();
+    s_rx_cont_fail_count = 3U;
+    s_rx_cont_return_code = ESP_ERR_TIMEOUT;
+
+    const uint8_t payload[1] = {0x53U};
+    on_downlink_test_mode(payload, sizeof(payload));
+
+    assert(s_tx_calls == 1U);
+    assert(s_rx_cont_calls == 3U);
+    assert(s_delay_calls == 2U);
+    assert(s_delay_last_ticks == (TickType_t)20U);
+    assert(s_tx_order < s_rx_cont_order);
+
+    printf("  [PASS] test_rx_restore_persistent_failure_exhausts_budget\n");
 }
 
 static void test_invalid_payloads_rejected_fail_closed(void)
@@ -309,6 +368,8 @@ int main(void)
     test_valid_down_test_mode_tx_then_rx();
     test_tx_error_still_restores_rx();
     test_rx_restore_failure_handled_safely();
+    test_rx_restore_transient_failure_recovers();
+    test_rx_restore_persistent_failure_exhausts_budget();
     test_invalid_payloads_rejected_fail_closed();
 
     printf("ALL Gateway Downlink Unit Tests PASSED successfully.\n");

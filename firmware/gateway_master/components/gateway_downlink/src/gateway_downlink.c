@@ -25,6 +25,9 @@ esp_err_t sx1276_start_rx_continuous(void);
 
 static const char *TAG = "gateway_master";
 
+#define GATEWAY_DOWNLINK_RX_RESTORE_MAX_ATTEMPTS   (3U)
+#define GATEWAY_DOWNLINK_RX_RESTORE_RETRY_DELAY_MS (20U)
+
 static gateway_v2_join_engine_t *s_join_engine_ptr = NULL;
 
 esp_err_t gateway_downlink_init(gateway_v2_join_engine_t *join_engine)
@@ -321,9 +324,15 @@ void on_downlink_test_mode(const uint8_t *data, size_t len)
         return;
     }
 
+    /* Static-lifetime canonical frame avoids passing borrowed MQTT pointer to SPI TX (MEM-005). */
+    static const uint8_t k_down_test_mode_frame[LORA_MAC_V2_LEN_DOWN_TEST_MODE] = {
+        (uint8_t)LORA_MAC_V2_TYPE_DOWN_TEST_MODE,
+    };
+
     ESP_LOGI(TAG, "[TEST_MODE TX] Broadcasting lab-only DOWN_TEST_MODE (0x%02X, %u byte)...",
-             (unsigned int)data[0], (unsigned int)LORA_MAC_V2_LEN_DOWN_TEST_MODE);
-    esp_err_t tx_err = sx1276_tx(data,
+             (unsigned int)k_down_test_mode_frame[0],
+             (unsigned int)LORA_MAC_V2_LEN_DOWN_TEST_MODE);
+    esp_err_t tx_err = sx1276_tx(k_down_test_mode_frame,
                                  (uint8_t)LORA_MAC_V2_LEN_DOWN_TEST_MODE,
                                  pdMS_TO_TICKS(300));
     if (tx_err == ESP_OK) {
@@ -333,10 +342,26 @@ void on_downlink_test_mode(const uint8_t *data, size_t len)
                  esp_err_to_name(tx_err));
     }
 
-    /* Unconditionally restore 24/7 Continuous RX per ADR-0004 regardless of TX outcome */
-    esp_err_t rx_err = sx1276_start_rx_continuous();
+    /* Unconditionally restore 24/7 Continuous RX per ADR-0004 with bounded recovery budget (ERR-002). */
+    esp_err_t rx_err = ESP_FAIL;
+    for (uint32_t attempt = 0U; attempt < GATEWAY_DOWNLINK_RX_RESTORE_MAX_ATTEMPTS; attempt++) {
+        rx_err = sx1276_start_rx_continuous();
+        if (rx_err == ESP_OK) {
+            break;
+        }
+        ESP_LOGE(TAG,
+                 "[TEST_MODE TX] Failed to restore Continuous RX (attempt %u/%u): %s",
+                 (unsigned int)(attempt + 1U),
+                 (unsigned int)GATEWAY_DOWNLINK_RX_RESTORE_MAX_ATTEMPTS,
+                 esp_err_to_name(rx_err));
+        if (attempt + 1U < GATEWAY_DOWNLINK_RX_RESTORE_MAX_ATTEMPTS) {
+            vTaskDelay(pdMS_TO_TICKS(GATEWAY_DOWNLINK_RX_RESTORE_RETRY_DELAY_MS));
+        }
+    }
     if (rx_err != ESP_OK) {
-        ESP_LOGE(TAG, "[TEST_MODE TX] Failed to restore Continuous RX: %s",
+        ESP_LOGE(TAG,
+                 "[TEST_MODE TX] Exhausted Continuous RX restore budget after %u attempts (last_err=%s)",
+                 (unsigned int)GATEWAY_DOWNLINK_RX_RESTORE_MAX_ATTEMPTS,
                  esp_err_to_name(rx_err));
     }
 }
