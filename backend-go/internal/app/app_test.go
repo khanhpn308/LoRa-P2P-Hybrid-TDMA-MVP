@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/app"
+	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/auth"
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/config"
 )
 
@@ -523,5 +524,81 @@ func TestApp_New_ProductionFailFastSecretValidation(t *testing.T) {
 	}
 	if validApp == nil {
 		t.Fatal("expected non-nil application")
+	}
+}
+
+func TestApp_New_WiresAdminTestModeRoutesWithAuth(t *testing.T) {
+	jwtSecret := "app-test-mode-jwt-secret-minimum-32-bytes!!"
+	cfg := config.LoadFromEnv(func(key string) string {
+		switch key {
+		case "PORT":
+			return "0"
+		case "JWT_SECRET_KEY":
+			return jwtSecret
+		default:
+			return ""
+		}
+	})
+
+	application, err := app.New(cfg)
+	if err != nil {
+		t.Fatalf("failed to initialize app: %v", err)
+	}
+
+	jwtSvc, err := auth.NewJWTService([]byte(jwtSecret))
+	if err != nil {
+		t.Fatalf("create jwt service: %v", err)
+	}
+	adminTok, err := jwtSvc.GenerateToken(&auth.User{ID: "u1", Username: "admin", Role: auth.RoleAdmin}, time.Hour)
+	if err != nil {
+		t.Fatalf("generate admin token: %v", err)
+	}
+	operatorTok, err := jwtSvc.GenerateToken(&auth.User{ID: "u2", Username: "operator01", Role: auth.RoleOperator}, time.Hour)
+	if err != nil {
+		t.Fatalf("generate operator token: %v", err)
+	}
+	viewerTok, err := jwtSvc.GenerateToken(&auth.User{ID: "u3", Username: "viewer01", Role: auth.RoleViewer}, time.Hour)
+	if err != nil {
+		t.Fatalf("generate viewer token: %v", err)
+	}
+
+	handler := application.Server().Handler
+
+	// Unauthenticated -> 401
+	reqUnauth := httptest.NewRequest(http.MethodGet, "/api/v1/admin/test-mode/status", nil)
+	recUnauth := httptest.NewRecorder()
+	handler.ServeHTTP(recUnauth, reqUnauth)
+	if recUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without JWT, got %d", recUnauth.Code)
+	}
+
+	// OPERATOR & VIEWER -> 403
+	for _, tok := range []string{operatorTok, viewerTok} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/test-mode/status", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for non-admin, got %d", rec.Code)
+		}
+	}
+
+	// ADMIN status -> 200 IDLE
+	reqStatus := httptest.NewRequest(http.MethodGet, "/api/v1/admin/test-mode/status", nil)
+	reqStatus.Header.Set("Authorization", "Bearer "+adminTok)
+	recStatus := httptest.NewRecorder()
+	handler.ServeHTTP(recStatus, reqStatus)
+	if recStatus.Code != http.StatusOK {
+		t.Fatalf("expected 200 for ADMIN status, got %d (%s)", recStatus.Code, recStatus.Body.String())
+	}
+
+	// ADMIN start in in-memory mode (nil MQTT publisher, guarded against typed-nil) -> 503
+	reqStart := httptest.NewRequest(http.MethodPost, "/api/v1/admin/test-mode/start",
+		strings.NewReader(`{"nodes":[{"gateway_id":"gw01","node_id":1}]}`))
+	reqStart.Header.Set("Authorization", "Bearer "+adminTok)
+	recStart := httptest.NewRecorder()
+	handler.ServeHTTP(recStart, reqStart)
+	if recStart.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when MQTT subscriber is nil in in-memory mode, got %d (%s)", recStart.Code, recStart.Body.String())
 	}
 }

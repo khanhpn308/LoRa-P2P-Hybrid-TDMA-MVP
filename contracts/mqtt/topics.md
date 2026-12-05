@@ -18,7 +18,7 @@ Root `iot/v1/gw/{gateway_id}`. **MQTT 5.0 bắt buộc** cho Gateway và Backend
 | `downlink/schedule` | Backend → Gateway | 1 | **false** | [schedule](schemas/schedule.schema.json) | **SUPERSEDED_DEPRECATED** (Bãi bỏ theo DEC-273-01 / ADR-0004) |
 | `downlink/command` | Backend → Gateway | 1 | false | [command](schemas/command.schema.json) | **ACTIVE** (Lệnh điều khiển Node; cấm SET_PERIODIC_MODE) |
 | `downlink/session-key-install` (NEW · DRAFT) | Backend → Gateway | 1 | **false** | [session-key-install](schemas/session-key-install.schema.json) | **DRAFT** (Cài đặt cặp khóa phiên được bọc AES-256-GCM) |
-| `downlink/test-mode` (NEW · LAB) | Backend → Gateway | 1 | **false** | Raw 1B binary `[0x53]` (V2 `DOWN_TEST_MODE` 0x53, [radio-mac](../radio-mac/specification.md)) | **OWNER_APPROVED_LAB_ONLY** (Kích hoạt chế độ test lab 1B; cấm dùng làm lệnh sản xuất) |
+| `downlink/test-mode` (NEW · LAB) | Backend → Gateway | 1 | **false** | Raw 1B binary `[0x53]` (V2 `DOWN_TEST_MODE` 0x53 / `LORA_MAC_V2_TYPE_DOWN_TEST_MODE = 0x53`, [radio-mac](../radio-mac/specification.md)) | **OWNER_APPROVED_LAB_ONLY** (Kích hoạt chế độ test lab 1B; chỉ ADMIN khởi tạo, cấm dùng làm lệnh sản xuất) |
 
 Gateway chỉ publish `uplink/#` và subscribe `downlink/#` của **chính mình**; Backend ngược lại. Topic `gateway_id` phải khớp danh tính đã được Broker xác thực; payload `gateway_id` phải khớp topic/identity (semantic check), không dùng riêng `ClientID` tự khai báo để cấp quyền. Web/Mobile không truy cập MQTT trực tiếp. Không tạo ngầm alias `iot/gw/{id}/control/schedule/set` hay `uplink/sched_ack` nêu trong tài liệu đính kèm: namespace canonical là của repository.
 
@@ -113,12 +113,15 @@ Chuyển tiếp bản tin gia nhập mạng V2 `UP_JOIN_HELLO` (0x45, 68B) nhậ
 - **Ràng buộc định danh trạm (Identity Binding):** Broker MQTT xác thực Gateway qua TLS client certificate (mTLS principal). Topic `iot/v1/gw/{gateway_id}/uplink/join-hello` và trường `gateway_id` trong payload phải khớp chính xác với danh tính đã xác thực. Backend độc lập ánh xạ `gateway_id` sang mã số trạm nội bộ và đối chiếu với `target_gw_id` trong payload cũng như byte 7 (`TARGET_GW_ID`) của khung tin thô; nếu không khớp, gói tin bị từ chối fail-closed.
 - **Tính lũy thừa & Khử trùng lặp:** Bản tin xuất bản với QoS 1, `Retain=false`. Khử trùng lặp hop mạng thông qua `(gateway_id, event_id)` với `event_id` bất biến `gateway_id:gateway_epoch:event_seq`. Tại tầng ứng dụng, Backend thực hiện khóa hàng (`FOR UPDATE`) trên bảng CSDL PostgreSQL, kiểm tra tính đơn điệu của `JOIN_COUNTER` và đối chiếu SHA-256 (`raw_hello_sha256`) để bảo đảm xử lý idempotent cho các gói tin truyền lại nguyên vẹn hoặc từ chối đòn tấn công phát lại (Replay Attack).
 
-## 11. Lab-Only Test Mode Downlink (`downlink/test-mode`) (#492 / #500)
+## 11. Lab-Only Test Mode Downlink (`downlink/test-mode`) (#491 / #492 / #500)
 
-Kênh downlink phục vụ kiểm thử phòng lab để Gateway phát sóng quảng bá khung RF `DOWN_TEST_MODE` (`0x53`, 1 byte cố định theo [contracts/radio-mac/specification.md](../radio-mac/specification.md)):
+Kênh downlink phục vụ kiểm thử phòng lab để Backend Go kích hoạt Gateway phát sóng quảng bá khung RF `DOWN_TEST_MODE` (`0x53`, 1 byte cố định theo [contracts/radio-mac/specification.md](../radio-mac/specification.md)):
 - **Topic canonical & QoS/Retain:** `iot/v1/gw/{gateway_id}/downlink/test-mode`, chiều `Backend → Gateway`, **QoS 1**, **`Retain=false`** (tránh phát lại ngoài ý muốn sau khi Gateway reconnect).
-- **Định dạng payload:** **Raw 1-byte binary `[0x53]`** (không phải JSON envelope UTF-8).
-- **Xác thực fail-closed tại Gateway:**
+- **Định dạng payload:** **Raw 1-byte binary `[0x53]`** (khớp hằng số `LORA_MAC_V2_TYPE_DOWN_TEST_MODE = 0x53`), không bọc JSON envelope UTF-8 và không kèm byte phụ.
+- **Khởi tạo tại Backend Go (#491):**
+  - Chỉ tài khoản vai trò `ADMIN` mới được khởi tạo qua REST API Backend Go (`POST /api/v1/admin/test-mode/start`); Backend kiểm tra định dạng `gateway_id` (`^[A-Za-z0-9_-]{1,32}$`) và phát tối đa 1 bản tin cho mỗi `gateway_id` duy nhất trong phiên test.
+  - Web/Mobile tuyệt đối không publish trực tiếp lên broker MQTT.
+- **Xác thực fail-closed tại Gateway (#492 / #500):**
   - `gateway_transport` từ chối fail-closed mọi topic chứa byte `NUL` (`\0`) nhúng trong `topic_len` trước khi copy hoặc điều phối bất kỳ downlink nào.
   - Định tuyến `downlink/test-mode` yêu cầu khớp chính xác toàn bộ topic canonical `iot/v1/gw/{gateway_id}/downlink/test-mode` gắn với `gateway_id` đã khởi tạo của Gateway (từ chối sai `gateway_id`, tiền tố không canonical, hoặc chưa khởi tạo).
   - Callback `gateway_downlink_test_mode_callback` từ chối fail-closed nếu `data == NULL`, `len != 1`, hoặc `data[0] != 0x53`.
@@ -126,5 +129,6 @@ Kênh downlink phục vụ kiểm thử phòng lab để Gateway phát sóng qu�
   - Ủy quyền người dùng (`ADMIN` JWT tại Backend REST API) và ranh giới vận chuyển MQTT (Mosquitto mTLS + ACL gắn với `gateway_id`) là hai ranh giới tin cậy độc lập.
   - Khung RF `DOWN_TEST_MODE` 1 byte `[0x53]` **không có chữ ký mật mã, MAC/AEAD, hay bộ đếm chống phát lại (replay counter)** trên sóng RF; **tuyệt đối KHÔNG được dùng** làm lệnh điều khiển sản xuất có xác thực.
 - **Tuân thủ phát sóng RF & ADR-0004:**
+  - Gateway giữ toàn quyền thực thi RF tại biên theo [ADR-0004](../../docs/adr/0004-pure-cad-csma-ca-mac.md).
   - Trước khi phát `sx1276_tx()`, Gateway bắt buộc kiểm tra ngân sách phát sóng cục bộ qua `airtime_policy` (giới hạn VN920 10.0% duty cycle, `airtime_policy_check()` / `airtime_policy_record_tx()`; từ chối fail-closed khi vượt hạn mức, không bypass).
   - Sau mỗi lần thử phát `sx1276_tx()`, Gateway vô điều kiện khôi phục chế độ thu liên tục 24/7 (`sx1276_start_rx_continuous()`) theo [ADR-0004](../../docs/adr/0004-pure-cad-csma-ca-mac.md).

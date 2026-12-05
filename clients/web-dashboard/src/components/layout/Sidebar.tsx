@@ -10,6 +10,7 @@ import {
   Cpu,
   Users,
   Settings,
+  FlaskConical,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -22,6 +23,7 @@ export type NavItemKey =
   | "gateways"
   | "nodes"
   | "users"
+  | "test"
   | "settings";
 
 interface SidebarProps {
@@ -52,6 +54,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
       ? "nodes"
       : pathname === "/users"
       ? "users"
+      : pathname === "/test"
+      ? "test"
       : pathname === "/settings"
       ? "settings"
       : "overview");
@@ -187,7 +191,24 @@ export const Sidebar: React.FC<SidebarProps> = ({
           )}
         </div>
 
-        {/* 4. Cài đặt - Settings */}
+        {/* 4. Test (ADMIN only) */}
+        {role === "ADMIN" && (
+          <button
+            type="button"
+            onClick={() => handleNavigate("test", "/test")}
+            title={collapsed ? "Test" : undefined}
+            className={`w-full h-10 px-3 rounded-lg flex items-center gap-3 text-sm font-medium transition-colors ${
+              activeRoute === "test"
+                ? "bg-sidebar-selected text-interactive font-semibold"
+                : "text-text-secondary hover:text-text-primary hover:bg-canvas"
+            } ${collapsed ? "justify-center px-0" : ""}`}
+          >
+            <FlaskConical className="w-5 h-5 shrink-0" />
+            {!collapsed && <span className="truncate">Test</span>}
+          </button>
+        )}
+
+        {/* 5. Cài đặt - Settings */}
         <button
           type="button"
           onClick={() => handleNavigate("settings", "/settings")}

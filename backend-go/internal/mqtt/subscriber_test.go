@@ -18,14 +18,16 @@ import (
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/presence"
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/realtime"
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/storage"
+	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/testmode"
 )
 
 type mockMessage struct {
-	topic   string
-	payload []byte
+	topic     string
+	payload   []byte
+	duplicate bool
 }
 
-func (m *mockMessage) Duplicate() bool   { return false }
+func (m *mockMessage) Duplicate() bool   { return m.duplicate }
 func (m *mockMessage) Qos() byte         { return 1 }
 func (m *mockMessage) Retained() bool    { return false }
 func (m *mockMessage) Topic() string     { return m.topic }
@@ -1251,5 +1253,341 @@ func TestHandleAlertMessage_RebootEpochTransitionAndConvergenceWithDedicatedTopi
 	viewFinal := tracker.GetNodeRFView(gw, nodeID)
 	if viewFinal.RssiDbm != -75 || viewFinal.SnrDb != 8.25 {
 		t.Fatalf("snapshot was corrupted by late sample from retired epoch1: %+v", viewFinal)
+	}
+}
+
+type recordedTestModePublish struct {
+	topic    string
+	qos      byte
+	retained bool
+	payload  []byte
+}
+
+type testModeMqttToken struct {
+	paho.Token
+	doneCh chan struct{}
+	err    error
+}
+
+func newReadyTestModeToken(err error) *testModeMqttToken {
+	ch := make(chan struct{})
+	close(ch)
+	return &testModeMqttToken{doneCh: ch, err: err}
+}
+
+func (t *testModeMqttToken) Done() <-chan struct{}            { return t.doneCh }
+func (t *testModeMqttToken) Wait() bool                       { <-t.doneCh; return true }
+func (t *testModeMqttToken) WaitTimeout(d time.Duration) bool { return true }
+func (t *testModeMqttToken) Error() error                     { return t.err }
+
+type testModeMqttClient struct {
+	paho.Client
+	connected bool
+	tokenFn   func(topic string, qos byte, retained bool, payload []byte) paho.Token
+	mu        sync.Mutex
+	publishes []recordedTestModePublish
+}
+
+func (c *testModeMqttClient) IsConnected() bool { return c.connected }
+
+func (c *testModeMqttClient) Publish(topic string, qos byte, retained bool, payload interface{}) paho.Token {
+	var raw []byte
+	if b, ok := payload.([]byte); ok {
+		raw = append([]byte(nil), b...)
+	}
+	c.mu.Lock()
+	c.publishes = append(c.publishes, recordedTestModePublish{
+		topic:    topic,
+		qos:      qos,
+		retained: retained,
+		payload:  raw,
+	})
+	c.mu.Unlock()
+	if c.tokenFn != nil {
+		return c.tokenFn(topic, qos, retained, raw)
+	}
+	return newReadyTestModeToken(nil)
+}
+
+func TestBuildDownlinkTestModeTopic(t *testing.T) {
+	topic, err := BuildDownlinkTestModeTopic("gw_lab-01")
+	if err != nil {
+		t.Fatalf("expected valid gateway_id to succeed, got %v", err)
+	}
+	if topic != "iot/v1/gw/gw_lab-01/downlink/test-mode" {
+		t.Errorf("unexpected topic %q", topic)
+	}
+
+	invalidIDs := []string{"", "gw/1", "gw+", "gw#", "gw space", "abcdefghijklmnopqrstuvwxyz0123456"}
+	for _, id := range invalidIDs {
+		if _, err := BuildDownlinkTestModeTopic(id); !errors.Is(err, ErrInvalidGatewayID) {
+			t.Errorf("expected ErrInvalidGatewayID for %q, got %v", id, err)
+		}
+	}
+}
+
+func TestPublishTestMode_ExactBinaryPayloadAndErrors(t *testing.T) {
+	t.Run("publishes exact 1-byte 0x53 QoS1 retain=false", func(t *testing.T) {
+		client := &testModeMqttClient{connected: true}
+		sub := NewGatewayStatusSubscriber("tcp://localhost:1883", nil, nil, nil, nil, nil)
+		sub.client = client
+
+		if err := sub.PublishTestMode(context.Background(), "gw01"); err != nil {
+			t.Fatalf("PublishTestMode failed: %v", err)
+		}
+		if len(client.publishes) != 1 {
+			t.Fatalf("expected 1 publish, got %d", len(client.publishes))
+		}
+		got := client.publishes[0]
+		if got.topic != "iot/v1/gw/gw01/downlink/test-mode" {
+			t.Errorf("unexpected topic %q", got.topic)
+		}
+		if got.qos != 1 {
+			t.Errorf("expected QoS 1, got %d", got.qos)
+		}
+		if got.retained {
+			t.Errorf("expected retained=false")
+		}
+		if len(got.payload) != 1 || got.payload[0] != 0x53 {
+			t.Errorf("expected exact 1-byte payload [0x53], got %x", got.payload)
+		}
+	})
+
+	t.Run("nil or disconnected client returns ErrMQTTNotConnected", func(t *testing.T) {
+		subNil := NewGatewayStatusSubscriber("tcp://localhost:1883", nil, nil, nil, nil, nil)
+		if err := subNil.PublishTestMode(context.Background(), "gw01"); !errors.Is(err, ErrMQTTNotConnected) {
+			t.Fatalf("expected ErrMQTTNotConnected for nil client, got %v", err)
+		}
+
+		subDisc := NewGatewayStatusSubscriber("tcp://localhost:1883", nil, nil, nil, nil, nil)
+		subDisc.client = &testModeMqttClient{connected: false}
+		if err := subDisc.PublishTestMode(context.Background(), "gw01"); !errors.Is(err, ErrMQTTNotConnected) {
+			t.Fatalf("expected ErrMQTTNotConnected for disconnected client, got %v", err)
+		}
+	})
+
+	t.Run("propagates broker publish error", func(t *testing.T) {
+		brokerErr := errors.New("broker refused publish")
+		client := &testModeMqttClient{
+			connected: true,
+			tokenFn: func(string, byte, bool, []byte) paho.Token {
+				return newReadyTestModeToken(brokerErr)
+			},
+		}
+		sub := NewGatewayStatusSubscriber("tcp://localhost:1883", nil, nil, nil, nil, nil)
+		sub.client = client
+
+		if err := sub.PublishTestMode(context.Background(), "gw01"); !errors.Is(err, brokerErr) {
+			t.Fatalf("expected %v, got %v", brokerErr, err)
+		}
+	})
+
+	t.Run("respects context cancellation before and during publish wait", func(t *testing.T) {
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		sub := NewGatewayStatusSubscriber("tcp://localhost:1883", nil, nil, nil, nil, nil)
+		sub.client = &testModeMqttClient{connected: true}
+		if err := sub.PublishTestMode(canceledCtx, "gw01"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled on pre-canceled ctx, got %v", err)
+		}
+
+		// Blocking token canceled via ctx
+		pendingCh := make(chan struct{})
+		waitCtx, cancelWait := context.WithCancel(context.Background())
+		client := &testModeMqttClient{
+			connected: true,
+			tokenFn: func(string, byte, bool, []byte) paho.Token {
+				go cancelWait()
+				return &testModeMqttToken{doneCh: pendingCh}
+			},
+		}
+		sub2 := NewGatewayStatusSubscriber("tcp://localhost:1883", nil, nil, nil, nil, nil)
+		sub2.client = client
+		if err := sub2.PublishTestMode(waitCtx, "gw01"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled while awaiting token, got %v", err)
+		}
+	})
+}
+
+func TestHandleAlertMessage_RecordsTestModePackets(t *testing.T) {
+	now := time.Date(2026, 12, 4, 16, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	tracker := testmode.NewSessionTracker(testmode.WithClock(clock))
+	_, err := tracker.StartWithPublish(context.Background(), []testmode.NodeTarget{
+		{GatewayID: "gw01", NodeID: 5},
+		{GatewayID: "gw01", NodeID: 6},
+	}, func(context.Context, []string) error { return nil })
+	if err != nil {
+		t.Fatalf("StartWithPublish failed: %v", err)
+	}
+
+	sub := NewGatewayStatusSubscriber(
+		"tcp://localhost:1883",
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		WithTestModeTracker(tracker),
+		WithClock(clock),
+	)
+
+	// Packet 1 for node 5 with valid RF at t0 + 1s
+	now = now.Add(1 * time.Second)
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:   "iot/v1/gw/gw01/uplink/alert",
+		payload: []byte(`{"node_id": 5, "event_code": 1, "event_value": 1, "rf": {"rssi_dbm": -70, "snr_db": 8.5}}`),
+	})
+
+	// Packet 2 for node 5 with valid RF at t0 + 2s
+	now = now.Add(1 * time.Second)
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:   "iot/v1/gw/gw01/uplink/alert",
+		payload: []byte(`{"node_id": 5, "event_code": 1, "event_value": 1, "rf": {"rssi_dbm": -80, "snr_db": 9.5}}`),
+	})
+
+	// Packet 3 for node 6 without RF at t0 + 3s -> received increments, RF averages stay nil
+	now = now.Add(1 * time.Second)
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:   "iot/v1/gw/gw01/uplink/alert",
+		payload: []byte(`{"node_id": 6, "event_code": 1, "event_value": 1}`),
+	})
+
+	// Unselected node 99 and unselected gateway gw02 -> ignored
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:   "iot/v1/gw/gw01/uplink/alert",
+		payload: []byte(`{"node_id": 99, "event_code": 1, "event_value": 1, "rf": {"rssi_dbm": -50, "snr_db": 12}}`),
+	})
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:   "iot/v1/gw/gw02/uplink/alert",
+		payload: []byte(`{"node_id": 5, "event_code": 1, "event_value": 1, "rf": {"rssi_dbm": -50, "snr_db": 12}}`),
+	})
+
+	// Post-ends_at packet (2 nodes => 10s duration; advance to t0 + 10s) -> ignored
+	now = now.Add(7 * time.Second)
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:   "iot/v1/gw/gw01/uplink/alert",
+		payload: []byte(`{"node_id": 5, "event_code": 1, "event_value": 1, "rf": {"rssi_dbm": -40, "snr_db": 15}}`),
+	})
+
+	snap := tracker.Snapshot()
+	if snap.Status != testmode.StatusCompleted {
+		t.Fatalf("expected COMPLETED at t0+10s, got %q", snap.Status)
+	}
+	if len(snap.Nodes) != 2 {
+		t.Fatalf("expected 2 nodes, got %d", len(snap.Nodes))
+	}
+
+	n5 := snap.Nodes[0]
+	if n5.ReceivedPackets != 2 {
+		t.Errorf("expected node 5 received=2, got %d", n5.ReceivedPackets)
+	}
+	if n5.AvgRSSIDbm == nil || *n5.AvgRSSIDbm != -75.0 {
+		t.Errorf("expected node 5 avg_rssi=-75.0, got %v", n5.AvgRSSIDbm)
+	}
+	if n5.AvgSNRDb == nil || *n5.AvgSNRDb != 9.0 {
+		t.Errorf("expected node 5 avg_snr=9.0, got %v", n5.AvgSNRDb)
+	}
+	if n5.CompletionRate == nil || *n5.CompletionRate != 0.02 {
+		t.Errorf("expected node 5 completion_rate=0.02, got %v", n5.CompletionRate)
+	}
+
+	n6 := snap.Nodes[1]
+	if n6.ReceivedPackets != 1 {
+		t.Errorf("expected node 6 received=1, got %d", n6.ReceivedPackets)
+	}
+	if n6.AvgRSSIDbm != nil || n6.AvgSNRDb != nil {
+		t.Errorf("expected nil RF averages for node 6, got rssi=%v snr=%v", n6.AvgRSSIDbm, n6.AvgSNRDb)
+	}
+	if n6.CompletionRate == nil || *n6.CompletionRate != 0.01 {
+		t.Errorf("expected node 6 completion_rate=0.01, got %v", n6.CompletionRate)
+	}
+}
+
+func TestHandleAlertMessage_TestMode_DeduplicatesQoS1AndExcludesBuffered(t *testing.T) {
+	now := time.Date(2026, 12, 4, 17, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	tracker := testmode.NewSessionTracker(testmode.WithClock(clock))
+	if _, err := tracker.StartWithPublish(context.Background(), []testmode.NodeTarget{
+		{GatewayID: "gw01", NodeID: 5},
+	}, func(context.Context, []string) error { return nil }); err != nil {
+		t.Fatalf("StartWithPublish failed: %v", err)
+	}
+
+	sub := NewGatewayStatusSubscriber(
+		"tcp://localhost:1883",
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		WithTestModeTracker(tracker),
+		WithClock(clock),
+	)
+
+	// (a) Initial alert with explicit event_seq -> counted
+	now = now.Add(1 * time.Second)
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:   "iot/v1/gw/gw01/uplink/alert",
+		payload: []byte(`{"node_id": 5, "gateway_epoch": "ep-1", "event_seq": "100", "buffered": false, "rf": {"rssi_dbm": -80, "snr_db": 8.0}}`),
+	})
+
+	// (a) Duplicate QoS 1 redelivery with identical event_seq (both duplicate=true and duplicate=false) -> deduplicated, RF not skewed
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:     "iot/v1/gw/gw01/uplink/alert",
+		payload:   []byte(`{"node_id": 5, "gateway_epoch": "ep-1", "event_seq": "100", "buffered": false, "rf": {"rssi_dbm": -20, "snr_db": 20.0}}`),
+		duplicate: true,
+	})
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:     "iot/v1/gw/gw01/uplink/alert",
+		payload:   []byte(`{"node_id": 5, "gateway_epoch": "ep-1", "event_seq": "100", "buffered": false, "rf": {"rssi_dbm": -10, "snr_db": 25.0}}`),
+		duplicate: false,
+	})
+
+	// (a) Distinct event_seq -> counted
+	now = now.Add(1 * time.Second)
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:   "iot/v1/gw/gw01/uplink/alert",
+		payload: []byte(`{"node_id": 5, "gateway_epoch": "ep-1", "event_seq": "101", "buffered": false, "rf": {"rssi_dbm": -90, "snr_db": 10.0}}`),
+	})
+
+	// (b) Offline-buffered historical replay (buffered: true) -> ignored by test-mode tracker
+	now = now.Add(1 * time.Second)
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:   "iot/v1/gw/gw01/uplink/alert",
+		payload: []byte(`{"node_id": 5, "gateway_epoch": "ep-1", "event_seq": "102", "buffered": true, "rf": {"rssi_dbm": -30, "snr_db": 18.0}}`),
+	})
+
+	// (c) Alert without event_seq and msg.Duplicate() == true -> skipped by test-mode tracker
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:     "iot/v1/gw/gw01/uplink/alert",
+		payload:   []byte(`{"node_id": 5, "rf": {"rssi_dbm": -30, "snr_db": 18.0}}`),
+		duplicate: true,
+	})
+
+	// Non-duplicate alert without event_seq -> still counted
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:     "iot/v1/gw/gw01/uplink/alert",
+		payload:   []byte(`{"node_id": 5, "rf": {"rssi_dbm": -70, "snr_db": 6.0}}`),
+		duplicate: false,
+	})
+
+	snap := tracker.Snapshot()
+	if len(snap.Nodes) != 1 {
+		t.Fatalf("expected 1 node in snapshot, got %d", len(snap.Nodes))
+	}
+	n5 := snap.Nodes[0]
+	if n5.ReceivedPackets != 3 {
+		t.Errorf("expected exactly 3 counted packets (seq 100, seq 101, non-dup without seq), got %d", n5.ReceivedPackets)
+	}
+	// Expected averages: RSSI = (-80 + -90 + -70) / 3 = -80.0; SNR = (8.0 + 10.0 + 6.0) / 3 = 8.0
+	if n5.AvgRSSIDbm == nil || *n5.AvgRSSIDbm != -80.0 {
+		t.Errorf("expected unskewed avg_rssi=-80.0, got %v", n5.AvgRSSIDbm)
+	}
+	if n5.AvgSNRDb == nil || *n5.AvgSNRDb != 8.0 {
+		t.Errorf("expected unskewed avg_snr=8.0, got %v", n5.AvgSNRDb)
 	}
 }
