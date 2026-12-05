@@ -102,7 +102,7 @@ class TestSx1276OwnerUnit(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
 
-    def test_compile_and_run_sx1276_owner_unit_tests(self):
+    def _compile_and_run_owner_tests(self, extra_cflags: tuple[str, ...] = ()) -> str:
         """Compile sx1276_owner.c and test_sx1276_owner.c with strict C11 flags and run all tests."""
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
@@ -128,6 +128,7 @@ class TestSx1276OwnerUnit(unittest.TestCase):
                 "-Wno-unused-parameter",
                 "-pedantic",
                 "-std=c11",
+                *extra_cflags,
                 *include_flags,
                 "-c",
                 str(self.owner_c),
@@ -148,6 +149,7 @@ class TestSx1276OwnerUnit(unittest.TestCase):
                 "-Werror",
                 "-pedantic",
                 "-std=c11",
+                *extra_cflags,
                 *include_flags,
                 "-c",
                 str(self.test_c),
@@ -181,31 +183,27 @@ class TestSx1276OwnerUnit(unittest.TestCase):
                 0,
                 f"Test execution failed with code {res.returncode}:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}",
             )
-            self.assertIn("=== ALL SX1276 Radio Owner Unit Tests PASSED ===", res.stdout)
-            self.assertIn(
+            expected_lines = (
+                "=== ALL SX1276 Radio Owner Unit Tests PASSED ===",
                 "Running test_tx_burst_write_spi_failure_from_rxcont_recovers_rx ... PASSED",
-                res.stdout,
-            )
-            self.assertIn(
                 "Running test_tx_spi_failures_all_steps_from_rxcont ... PASSED",
-                res.stdout,
-            )
-            self.assertIn(
                 "Running test_start_rx_cont_idempotent_when_in_rxcont ... PASSED",
-                res.stdout,
-            )
-            self.assertIn(
                 "Running test_start_rx_cont_spi_failure_fail_closed ... PASSED",
-                res.stdout,
-            )
-            self.assertIn(
                 "Running test_tx_fail_closed_gates_preserve_rxcont ... PASSED",
-                res.stdout,
-            )
-            self.assertIn(
                 "Running test_tx_happy_path_and_timeout_recovery ... PASSED",
-                res.stdout,
+                "Running test_tx_preclear_recovers_from_sticky_txdone_after_irq_clear_spi_failure ... PASSED",
             )
+            for line in expected_lines:
+                self.assertIn(line, res.stdout)
+            return res.stdout
+
+    def test_compile_and_run_sx1276_owner_unit_tests(self):
+        """Compile and run all 7 sx1276_owner C unit test scenarios under strict C11."""
+        self._compile_and_run_owner_tests()
+
+    def test_compile_and_run_sx1276_owner_unit_tests_ndebug(self):
+        """Verify all 7 C unit test scenarios compile and pass with -DNDEBUG (C-010)."""
+        self._compile_and_run_owner_tests(extra_cflags=("-DNDEBUG",))
 
 
 if __name__ == "__main__":

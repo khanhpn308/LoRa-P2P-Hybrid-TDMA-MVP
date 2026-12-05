@@ -240,17 +240,24 @@ static esp_err_t execute_tx(const uint8_t *payload, uint8_t length, TickType_t t
         return err;
     }
 
-    // 5. Configure DIO0 for TxDone (01b in RegDioMapping1)
+    // 5. Clear stale TxDone flag before mapping DIO0 to TxDone (RAD-004)
+    err = sx1276_hal_write_reg(SX1276_REG_IRQ_FLAGS, SX1276_IRQ_TXDONE);
+    if (err != ESP_OK) {
+        s_diag.spi_failures++;
+        return err;
+    }
+
+    // 6. Configure DIO0 for TxDone (01b in RegDioMapping1)
     err = sx1276_hal_read_modify_write(SX1276_REG_DIO_MAPPING_1, SX1276_DIOMAPPING1_DIO0_MASK, SX1276_DIOMAPPING1_DIO0_TXDONE);
     if (err != ESP_OK) {
         s_diag.spi_failures++;
         return err;
     }
 
-    // 6. Clear stale notifications
+    // 7. Clear stale notifications
     ulTaskNotifyTake(pdTRUE, 0);
 
-    // 7. Transition to TX mode (0x83)
+    // 8. Transition to TX mode (0x83)
     s_current_mode = SX1276_MODE_TX;
     err = sx1276_hal_write_reg(SX1276_REG_OP_MODE, SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_TX);
     if (err != ESP_OK) {
@@ -259,7 +266,7 @@ static esp_err_t execute_tx(const uint8_t *payload, uint8_t length, TickType_t t
         return err;
     }
 
-    // 8. Await TxDone notification from DIO0 ISR
+    // 9. Await TxDone notification from DIO0 ISR
     uint32_t notified = ulTaskNotifyTake(pdTRUE, timeout_ticks);
     s_current_mode = SX1276_MODE_STANDBY; // Silicon auto-reverts to STANDBY upon TxDone
 
@@ -275,7 +282,7 @@ static esp_err_t execute_tx(const uint8_t *payload, uint8_t length, TickType_t t
         return ESP_ERR_TIMEOUT;
     }
 
-    // 9. Clear TxDone flag
+    // 10. Clear TxDone flag
     err = sx1276_hal_write_reg(SX1276_REG_IRQ_FLAGS, SX1276_IRQ_TXDONE);
     if (err != ESP_OK) {
         s_diag.spi_failures++;

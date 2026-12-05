@@ -15,12 +15,22 @@
 #include "sx1276_config.h"
 #include "esp_timer.h"
 
-#include <assert.h>
 #include <setjmp.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+static void test_check(bool cond, const char *expr, const char *file, int line)
+{
+    if (!cond) {
+        fprintf(stderr, "FAIL %s:%d: %s\n", file, line, expr);
+        abort();
+    }
+}
+
+#define TEST_CHECK(cond) test_check((cond), #cond, __FILE__, __LINE__)
 
 /* =========================================================================
  * Deterministic Single-Threaded FreeRTOS Mocks
@@ -260,7 +270,11 @@ typedef struct {
 static spi_log_entry_t s_spi_log[SPI_LOG_CAPACITY];
 static size_t          s_spi_log_count = 0U;
 static spi_fault_t     s_spi_fault;
+static uint8_t         s_mock_irq_flags = 0U;
 static bool            s_simulate_txdone_on_tx_start = false;
+static bool            s_latch_txdone_without_isr_on_tx_start = false;
+static bool            s_simulate_caddone_on_cad_start = false;
+static bool            s_simulate_cad_detected = false;
 
 static void spi_log_clear(void)
 {
@@ -379,6 +393,8 @@ esp_err_t sx1276_hal_read_reg(uint8_t addr, uint8_t *out_val)
             value = 0x00U;
         } else if (addr == SX1276_REG_RSSI_VALUE) {
             value = 60U; /* -157 + 60 = -97 dBm */
+        } else if (addr == SX1276_REG_IRQ_FLAGS) {
+            value = s_mock_irq_flags;
         }
         *out_val = value;
     }
@@ -390,11 +406,34 @@ esp_err_t sx1276_hal_write_reg(uint8_t addr, uint8_t val)
 {
     esp_err_t err = spi_check_fault(SPI_OP_WRITE_REG, addr, val);
     spi_log_record(SPI_OP_WRITE_REG, addr, val, 0U, NULL, 1U, err);
-    if (err == ESP_OK &&
-        s_simulate_txdone_on_tx_start &&
-        addr == SX1276_REG_OP_MODE &&
-        val == (SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_TX)) {
-        sx1276_owner_dio0_isr(NULL);
+    if (err == ESP_OK) {
+        if (addr == SX1276_REG_IRQ_FLAGS) {
+            /* SX1276 RegIrqFlags is write-1-to-clear. */
+            s_mock_irq_flags &= (uint8_t)(~val);
+        } else if (addr == SX1276_REG_OP_MODE &&
+                   val == (SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_TX)) {
+            if (s_simulate_txdone_on_tx_start) {
+                if ((s_mock_irq_flags & SX1276_IRQ_TXDONE) == 0U) {
+                    /* Clean 0 -> 1 latch drives a DIO0 rising edge into the owner ISR. */
+                    s_mock_irq_flags |= SX1276_IRQ_TXDONE;
+                    sx1276_owner_dio0_isr(NULL);
+                }
+                /* If TxDone was already sticky-1, DIO0 stayed HIGH: no rising edge. */
+            } else if (s_latch_txdone_without_isr_on_tx_start) {
+                /* Models a late/missed TxDone latch in silicon without host ISR delivery. */
+                s_mock_irq_flags |= SX1276_IRQ_TXDONE;
+            }
+        } else if (addr == SX1276_REG_OP_MODE &&
+                   val == (SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_CAD) &&
+                   s_simulate_caddone_on_cad_start) {
+            if ((s_mock_irq_flags & SX1276_IRQ_CADDONE) == 0U) {
+                s_mock_irq_flags |= SX1276_IRQ_CADDONE;
+                if (s_simulate_cad_detected) {
+                    s_mock_irq_flags |= SX1276_IRQ_CADDETECTED;
+                }
+                sx1276_owner_dio0_isr(NULL);
+            }
+        }
     }
     return err;
 }
@@ -463,10 +502,15 @@ static void owner_setup(bool rf_tx_enabled, sx1276_pa_path_t pa_path)
     mock_rtos_reset();
     spi_log_clear();
     spi_fault_clear();
+    s_mock_irq_flags = 0U;
     s_simulate_txdone_on_tx_start = false;
+    s_latch_txdone_without_isr_on_tx_start = false;
+    s_simulate_caddone_on_cad_start = false;
+    s_simulate_cad_detected = false;
 
     sx1276_phy_config_t phy = make_phy_config(rf_tx_enabled, pa_path);
-    assert(sx1276_owner_init(&phy) == ESP_OK);
+    esp_err_t err = sx1276_owner_init(&phy);
+    TEST_CHECK(err == ESP_OK);
     spi_log_clear();
 }
 
@@ -489,6 +533,16 @@ static esp_err_t send_tx(const uint8_t *payload, uint8_t length, TickType_t time
     return sx1276_owner_send_cmd(&cmd, pdMS_TO_TICKS(100));
 }
 
+static esp_err_t send_cad(bool *out_detected, TickType_t timeout_ticks)
+{
+    sx1276_owner_cmd_t cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.type = SX1276_CMD_CAD;
+    cmd.params.cad.out_detected = out_detected;
+    cmd.params.cad.timeout_ticks = timeout_ticks;
+    return sx1276_owner_send_cmd(&cmd, pdMS_TO_TICKS(100));
+}
+
 static esp_err_t send_read_channel_rssi(int16_t *out_rssi, sx1276_channel_sample_context_t *out_ctx)
 {
     sx1276_owner_cmd_t cmd;
@@ -501,23 +555,23 @@ static esp_err_t send_read_channel_rssi(int16_t *out_rssi, sx1276_channel_sample
 
 static void assert_rx_cont_reprogram_spi_sequence(void)
 {
-    assert(s_spi_log_count == 3U);
+    TEST_CHECK(s_spi_log_count == 3U);
 
-    assert(s_spi_log[0].kind == SPI_OP_WRITE_REG);
-    assert(s_spi_log[0].addr == SX1276_REG_IRQ_FLAGS);
-    assert(s_spi_log[0].val == 0xFFU);
-    assert(s_spi_log[0].result == ESP_OK);
+    TEST_CHECK(s_spi_log[0].kind == SPI_OP_WRITE_REG);
+    TEST_CHECK(s_spi_log[0].addr == SX1276_REG_IRQ_FLAGS);
+    TEST_CHECK(s_spi_log[0].val == 0xFFU);
+    TEST_CHECK(s_spi_log[0].result == ESP_OK);
 
-    assert(s_spi_log[1].kind == SPI_OP_RMW);
-    assert(s_spi_log[1].addr == SX1276_REG_DIO_MAPPING_1);
-    assert(s_spi_log[1].mask == SX1276_DIOMAPPING1_DIO0_MASK);
-    assert(s_spi_log[1].val == SX1276_DIOMAPPING1_DIO0_RXDONE);
-    assert(s_spi_log[1].result == ESP_OK);
+    TEST_CHECK(s_spi_log[1].kind == SPI_OP_RMW);
+    TEST_CHECK(s_spi_log[1].addr == SX1276_REG_DIO_MAPPING_1);
+    TEST_CHECK(s_spi_log[1].mask == SX1276_DIOMAPPING1_DIO0_MASK);
+    TEST_CHECK(s_spi_log[1].val == SX1276_DIOMAPPING1_DIO0_RXDONE);
+    TEST_CHECK(s_spi_log[1].result == ESP_OK);
 
-    assert(s_spi_log[2].kind == SPI_OP_WRITE_REG);
-    assert(s_spi_log[2].addr == SX1276_REG_OP_MODE);
-    assert(s_spi_log[2].val == (SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_RXCONTINUOUS));
-    assert(s_spi_log[2].result == ESP_OK);
+    TEST_CHECK(s_spi_log[2].kind == SPI_OP_WRITE_REG);
+    TEST_CHECK(s_spi_log[2].addr == SX1276_REG_OP_MODE);
+    TEST_CHECK(s_spi_log[2].val == (SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_RXCONTINUOUS));
+    TEST_CHECK(s_spi_log[2].result == ESP_OK);
 }
 
 static void enter_rx_cont_and_verify(void)
@@ -526,12 +580,14 @@ static void enter_rx_cont_and_verify(void)
     sx1276_channel_sample_context_t ctx = SX1276_CHANNEL_SAMPLE_ACTIVE;
 
     spi_log_clear();
-    assert(send_start_rx_cont() == ESP_OK);
+    esp_err_t err = send_start_rx_cont();
+    TEST_CHECK(err == ESP_OK);
     assert_rx_cont_reprogram_spi_sequence();
 
-    assert(send_read_channel_rssi(&rssi, &ctx) == ESP_OK);
-    assert(rssi == -97);
-    assert(ctx == SX1276_CHANNEL_SAMPLE_IDLE);
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_OK);
+    TEST_CHECK(rssi == -97);
+    TEST_CHECK(ctx == SX1276_CHANNEL_SAMPLE_IDLE);
     spi_log_clear();
 }
 
@@ -548,38 +604,43 @@ static void test_tx_burst_write_spi_failure_from_rxcont_recovers_rx(void)
     const uint8_t payload[4] = {0x11U, 0x22U, 0x33U, 0x44U};
     spi_fault_inject(SPI_OP_BURST_WRITE, SX1276_REG_FIFO, false, 0U, 0U, ESP_FAIL);
 
-    assert(send_tx(payload, (uint8_t)sizeof(payload), pdMS_TO_TICKS(50)) == ESP_FAIL);
+    esp_err_t err = send_tx(payload, (uint8_t)sizeof(payload), pdMS_TO_TICKS(50));
+    TEST_CHECK(err == ESP_FAIL);
 
     /* Verify SPI stopped at burst_write after STANDBY + FIFO_ADDR_PTR */
-    assert(s_spi_log_count == 3U);
-    assert(s_spi_log[0].kind == SPI_OP_WRITE_REG);
-    assert(s_spi_log[0].addr == SX1276_REG_OP_MODE);
-    assert(s_spi_log[0].val == (SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_STANDBY));
-    assert(s_spi_log[1].kind == SPI_OP_WRITE_REG);
-    assert(s_spi_log[1].addr == SX1276_REG_FIFO_ADDR_PTR);
-    assert(s_spi_log[1].val == 0x80U);
-    assert(s_spi_log[2].kind == SPI_OP_BURST_WRITE);
-    assert(s_spi_log[2].addr == SX1276_REG_FIFO);
-    assert(s_spi_log[2].result == ESP_FAIL);
+    TEST_CHECK(s_spi_log_count == 3U);
+    TEST_CHECK(s_spi_log[0].kind == SPI_OP_WRITE_REG);
+    TEST_CHECK(s_spi_log[0].addr == SX1276_REG_OP_MODE);
+    TEST_CHECK(s_spi_log[0].val == (SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_STANDBY));
+    TEST_CHECK(s_spi_log[1].kind == SPI_OP_WRITE_REG);
+    TEST_CHECK(s_spi_log[1].addr == SX1276_REG_FIFO_ADDR_PTR);
+    TEST_CHECK(s_spi_log[1].val == 0x80U);
+    TEST_CHECK(s_spi_log[2].kind == SPI_OP_BURST_WRITE);
+    TEST_CHECK(s_spi_log[2].addr == SX1276_REG_FIFO);
+    TEST_CHECK(s_spi_log[2].result == ESP_FAIL);
 
     sx1276_diagnostics_t diag;
-    assert(sx1276_owner_get_diagnostics(&diag) == ESP_OK);
-    assert(diag.spi_failures == 1U);
-    assert(diag.tx_packets_sent == 0U);
+    err = sx1276_owner_get_diagnostics(&diag);
+    TEST_CHECK(err == ESP_OK);
+    TEST_CHECK(diag.spi_failures == 1U);
+    TEST_CHECK(diag.tx_packets_sent == 0U);
 
     /* Mode MUST NOT remain stale RXCONT */
     int16_t rssi = 0;
     sx1276_channel_sample_context_t ctx = SX1276_CHANNEL_SAMPLE_IDLE;
-    assert(send_read_channel_rssi(&rssi, &ctx) == ESP_ERR_INVALID_STATE);
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_ERR_INVALID_STATE);
 
     /* Subsequent START_RX_CONT MUST re-program IRQ_FLAGS, DIO_MAPPING_1, OP_MODE */
     spi_fault_clear();
     spi_log_clear();
-    assert(send_start_rx_cont() == ESP_OK);
+    err = send_start_rx_cont();
+    TEST_CHECK(err == ESP_OK);
     assert_rx_cont_reprogram_spi_sequence();
 
     /* RXCONT restored */
-    assert(send_read_channel_rssi(&rssi, &ctx) == ESP_OK);
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_OK);
     printf("PASSED\n");
 }
 
@@ -591,6 +652,7 @@ static void assert_tx_step_failure_and_recovery(spi_op_kind_t fault_kind,
                                                 uint8_t fault_addr,
                                                 bool match_val,
                                                 uint8_t fault_val,
+                                                uint32_t skip_matches,
                                                 size_t expected_spi_ops,
                                                 bool simulate_txdone,
                                                 uint32_t expected_blocking_waits)
@@ -602,29 +664,34 @@ static void assert_tx_step_failure_and_recovery(spi_op_kind_t fault_kind,
     s_owner_blocking_notify_wait_count = 0U;
 
     const uint8_t payload[3] = {0xAAU, 0xBBU, 0xCCU};
-    spi_fault_inject(fault_kind, fault_addr, match_val, fault_val, 0U, ESP_FAIL);
+    spi_fault_inject(fault_kind, fault_addr, match_val, fault_val, skip_matches, ESP_FAIL);
 
-    assert(send_tx(payload, (uint8_t)sizeof(payload), pdMS_TO_TICKS(50)) == ESP_FAIL);
-    assert(s_spi_log_count == expected_spi_ops);
-    assert(s_spi_log[expected_spi_ops - 1U].result == ESP_FAIL);
-    assert(s_owner_blocking_notify_wait_count == expected_blocking_waits);
+    esp_err_t err = send_tx(payload, (uint8_t)sizeof(payload), pdMS_TO_TICKS(50));
+    TEST_CHECK(err == ESP_FAIL);
+    TEST_CHECK(s_spi_log_count == expected_spi_ops);
+    TEST_CHECK(s_spi_log[expected_spi_ops - 1U].result == ESP_FAIL);
+    TEST_CHECK(s_owner_blocking_notify_wait_count == expected_blocking_waits);
 
     sx1276_diagnostics_t diag;
-    assert(sx1276_owner_get_diagnostics(&diag) == ESP_OK);
-    assert(diag.spi_failures == 1U);
-    assert(diag.tx_packets_sent == 0U);
+    err = sx1276_owner_get_diagnostics(&diag);
+    TEST_CHECK(err == ESP_OK);
+    TEST_CHECK(diag.spi_failures == 1U);
+    TEST_CHECK(diag.tx_packets_sent == 0U);
 
     /* s_current_mode MUST NOT be RXCONT (nor TX) */
     int16_t rssi = 0;
     sx1276_channel_sample_context_t ctx = SX1276_CHANNEL_SAMPLE_IDLE;
-    assert(send_read_channel_rssi(&rssi, &ctx) == ESP_ERR_INVALID_STATE);
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_ERR_INVALID_STATE);
 
     /* Clearing fault and calling START_RX_CONT MUST fully reprogram RXCONT */
     spi_fault_clear();
     spi_log_clear();
-    assert(send_start_rx_cont() == ESP_OK);
+    err = send_start_rx_cont();
+    TEST_CHECK(err == ESP_OK);
     assert_rx_cont_reprogram_spi_sequence();
-    assert(send_read_channel_rssi(&rssi, &ctx) == ESP_OK);
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_OK);
 }
 
 static void test_tx_spi_failures_all_steps_from_rxcont(void)
@@ -637,6 +704,7 @@ static void test_tx_spi_failures_all_steps_from_rxcont(void)
         SX1276_REG_OP_MODE,
         true,
         (uint8_t)(SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_STANDBY),
+        0U,
         1U,
         false,
         0U);
@@ -647,6 +715,7 @@ static void test_tx_spi_failures_all_steps_from_rxcont(void)
         SX1276_REG_FIFO_ADDR_PTR,
         true,
         0x80U,
+        0U,
         2U,
         false,
         0U);
@@ -657,37 +726,52 @@ static void test_tx_spi_failures_all_steps_from_rxcont(void)
         SX1276_REG_PAYLOAD_LENGTH,
         false,
         0U,
+        0U,
         4U,
         false,
         0U);
 
-    /* Step 5: DIO_MAPPING_1 (TxDone) fails */
-    assert_tx_step_failure_and_recovery(
-        SPI_OP_RMW,
-        SX1276_REG_DIO_MAPPING_1,
-        true,
-        SX1276_DIOMAPPING1_DIO0_TXDONE,
-        5U,
-        false,
-        0U);
-
-    /* Step 7: OP_MODE = TX fails — MUST return immediately without waiting for TxDone */
-    assert_tx_step_failure_and_recovery(
-        SPI_OP_WRITE_REG,
-        SX1276_REG_OP_MODE,
-        true,
-        (uint8_t)(SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_TX),
-        6U,
-        true,
-        0U);
-
-    /* Step 9: IRQ_FLAGS = TXDONE clear fails after TxDone notification */
+    /* Step 5: IRQ_FLAGS = TXDONE pre-clear fails */
     assert_tx_step_failure_and_recovery(
         SPI_OP_WRITE_REG,
         SX1276_REG_IRQ_FLAGS,
         true,
         SX1276_IRQ_TXDONE,
+        0U,
+        5U,
+        false,
+        0U);
+
+    /* Step 6: DIO_MAPPING_1 (TxDone) fails */
+    assert_tx_step_failure_and_recovery(
+        SPI_OP_RMW,
+        SX1276_REG_DIO_MAPPING_1,
+        true,
+        SX1276_DIOMAPPING1_DIO0_TXDONE,
+        0U,
+        6U,
+        false,
+        0U);
+
+    /* Step 8: OP_MODE = TX fails — MUST return immediately without waiting for TxDone */
+    assert_tx_step_failure_and_recovery(
+        SPI_OP_WRITE_REG,
+        SX1276_REG_OP_MODE,
+        true,
+        (uint8_t)(SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_TX),
+        0U,
         7U,
+        true,
+        0U);
+
+    /* Step 10: IRQ_FLAGS = TXDONE post-TxDone clear fails (skip Step 5 pre-clear) */
+    assert_tx_step_failure_and_recovery(
+        SPI_OP_WRITE_REG,
+        SX1276_REG_IRQ_FLAGS,
+        true,
+        SX1276_IRQ_TXDONE,
+        1U,
+        8U,
         true,
         1U);
 
@@ -705,12 +789,14 @@ static void test_start_rx_cont_idempotent_when_in_rxcont(void)
     enter_rx_cont_and_verify();
 
     spi_log_clear();
-    assert(send_start_rx_cont() == ESP_OK);
-    assert(s_spi_log_count == 0U);
+    esp_err_t err = send_start_rx_cont();
+    TEST_CHECK(err == ESP_OK);
+    TEST_CHECK(s_spi_log_count == 0U);
 
     int16_t rssi = 0;
     sx1276_channel_sample_context_t ctx = SX1276_CHANNEL_SAMPLE_IDLE;
-    assert(send_read_channel_rssi(&rssi, &ctx) == ESP_OK);
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_OK);
     printf("PASSED\n");
 }
 
@@ -728,28 +814,34 @@ static void assert_start_rx_cont_failure_fail_closed(spi_op_kind_t fault_kind,
     /* Starting in STANDBY after init */
     int16_t rssi = 0;
     sx1276_channel_sample_context_t ctx = SX1276_CHANNEL_SAMPLE_IDLE;
-    assert(send_read_channel_rssi(&rssi, &ctx) == ESP_ERR_INVALID_STATE);
+    esp_err_t err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_ERR_INVALID_STATE);
 
     spi_log_clear();
     spi_fault_inject(fault_kind, fault_addr, true, fault_val, 0U, ESP_FAIL);
 
-    assert(send_start_rx_cont() == ESP_FAIL);
-    assert(s_spi_log_count == expected_spi_ops);
-    assert(s_spi_log[expected_spi_ops - 1U].result == ESP_FAIL);
+    err = send_start_rx_cont();
+    TEST_CHECK(err == ESP_FAIL);
+    TEST_CHECK(s_spi_log_count == expected_spi_ops);
+    TEST_CHECK(s_spi_log[expected_spi_ops - 1U].result == ESP_FAIL);
 
     sx1276_diagnostics_t diag;
-    assert(sx1276_owner_get_diagnostics(&diag) == ESP_OK);
-    assert(diag.spi_failures == 1U);
+    err = sx1276_owner_get_diagnostics(&diag);
+    TEST_CHECK(err == ESP_OK);
+    TEST_CHECK(diag.spi_failures == 1U);
 
     /* Mode MUST NOT have transitioned to RXCONT */
-    assert(send_read_channel_rssi(&rssi, &ctx) == ESP_ERR_INVALID_STATE);
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_ERR_INVALID_STATE);
 
     /* Retry after clearing fault succeeds and enters RXCONT */
     spi_fault_clear();
     spi_log_clear();
-    assert(send_start_rx_cont() == ESP_OK);
+    err = send_start_rx_cont();
+    TEST_CHECK(err == ESP_OK);
     assert_rx_cont_reprogram_spi_sequence();
-    assert(send_read_channel_rssi(&rssi, &ctx) == ESP_OK);
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_OK);
 }
 
 static void test_start_rx_cont_spi_failure_fail_closed(void)
@@ -791,58 +883,73 @@ static void test_tx_fail_closed_gates_preserve_rxcont(void)
     int16_t rssi = 0;
     sx1276_channel_sample_context_t ctx = SX1276_CHANNEL_SAMPLE_IDLE;
     sx1276_diagnostics_t diag;
+    esp_err_t err = ESP_OK;
 
     /* 5a. !rf_tx_enabled */
     owner_setup(false, SX1276_PA_PATH_BOOST);
     enter_rx_cont_and_verify();
 
-    assert(send_tx(payload, (uint8_t)sizeof(payload), pdMS_TO_TICKS(50)) == ESP_ERR_NOT_SUPPORTED);
-    assert(s_spi_log_count == 0U);
-    assert(sx1276_owner_get_diagnostics(&diag) == ESP_OK);
-    assert(diag.tx_fail_closed_blocked == 1U);
-    assert(diag.spi_failures == 0U);
-    assert(diag.tx_packets_sent == 0U);
-    assert(send_read_channel_rssi(&rssi, &ctx) == ESP_OK);
+    err = send_tx(payload, (uint8_t)sizeof(payload), pdMS_TO_TICKS(50));
+    TEST_CHECK(err == ESP_ERR_NOT_SUPPORTED);
+    TEST_CHECK(s_spi_log_count == 0U);
+    err = sx1276_owner_get_diagnostics(&diag);
+    TEST_CHECK(err == ESP_OK);
+    TEST_CHECK(diag.tx_fail_closed_blocked == 1U);
+    TEST_CHECK(diag.spi_failures == 0U);
+    TEST_CHECK(diag.tx_packets_sent == 0U);
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_OK);
 
     spi_log_clear();
-    assert(send_start_rx_cont() == ESP_OK);
-    assert(s_spi_log_count == 0U);
+    err = send_start_rx_cont();
+    TEST_CHECK(err == ESP_OK);
+    TEST_CHECK(s_spi_log_count == 0U);
 
     /* 5b. pa_path == SX1276_PA_PATH_UNKNOWN */
     owner_setup(true, SX1276_PA_PATH_UNKNOWN);
     enter_rx_cont_and_verify();
 
-    assert(send_tx(payload, (uint8_t)sizeof(payload), pdMS_TO_TICKS(50)) == ESP_ERR_NOT_SUPPORTED);
-    assert(s_spi_log_count == 0U);
-    assert(sx1276_owner_get_diagnostics(&diag) == ESP_OK);
-    assert(diag.tx_fail_closed_blocked == 1U);
-    assert(diag.spi_failures == 0U);
-    assert(diag.tx_packets_sent == 0U);
-    assert(send_read_channel_rssi(&rssi, &ctx) == ESP_OK);
+    err = send_tx(payload, (uint8_t)sizeof(payload), pdMS_TO_TICKS(50));
+    TEST_CHECK(err == ESP_ERR_NOT_SUPPORTED);
+    TEST_CHECK(s_spi_log_count == 0U);
+    err = sx1276_owner_get_diagnostics(&diag);
+    TEST_CHECK(err == ESP_OK);
+    TEST_CHECK(diag.tx_fail_closed_blocked == 1U);
+    TEST_CHECK(diag.spi_failures == 0U);
+    TEST_CHECK(diag.tx_packets_sent == 0U);
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_OK);
 
     spi_log_clear();
-    assert(send_start_rx_cont() == ESP_OK);
-    assert(s_spi_log_count == 0U);
+    err = send_start_rx_cont();
+    TEST_CHECK(err == ESP_OK);
+    TEST_CHECK(s_spi_log_count == 0U);
 
     /* 5c. payload == NULL or length == 0 */
     owner_setup(true, SX1276_PA_PATH_BOOST);
     enter_rx_cont_and_verify();
 
-    assert(send_tx(NULL, 4U, pdMS_TO_TICKS(50)) == ESP_ERR_INVALID_ARG);
-    assert(s_spi_log_count == 0U);
-    assert(send_read_channel_rssi(&rssi, &ctx) == ESP_OK);
+    err = send_tx(NULL, 4U, pdMS_TO_TICKS(50));
+    TEST_CHECK(err == ESP_ERR_INVALID_ARG);
+    TEST_CHECK(s_spi_log_count == 0U);
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_OK);
 
     spi_log_clear();
-    assert(send_tx(payload, 0U, pdMS_TO_TICKS(50)) == ESP_ERR_INVALID_ARG);
-    assert(s_spi_log_count == 0U);
-    assert(sx1276_owner_get_diagnostics(&diag) == ESP_OK);
-    assert(diag.tx_fail_closed_blocked == 0U);
-    assert(diag.spi_failures == 0U);
-    assert(send_read_channel_rssi(&rssi, &ctx) == ESP_OK);
+    err = send_tx(payload, 0U, pdMS_TO_TICKS(50));
+    TEST_CHECK(err == ESP_ERR_INVALID_ARG);
+    TEST_CHECK(s_spi_log_count == 0U);
+    err = sx1276_owner_get_diagnostics(&diag);
+    TEST_CHECK(err == ESP_OK);
+    TEST_CHECK(diag.tx_fail_closed_blocked == 0U);
+    TEST_CHECK(diag.spi_failures == 0U);
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_OK);
 
     spi_log_clear();
-    assert(send_start_rx_cont() == ESP_OK);
-    assert(s_spi_log_count == 0U);
+    err = send_start_rx_cont();
+    TEST_CHECK(err == ESP_OK);
+    TEST_CHECK(s_spi_log_count == 0U);
 
     printf("PASSED\n");
 }
@@ -858,6 +965,7 @@ static void test_tx_happy_path_and_timeout_recovery(void)
     int16_t rssi = 0;
     sx1276_channel_sample_context_t ctx = SX1276_CHANNEL_SAMPLE_IDLE;
     sx1276_diagnostics_t diag;
+    esp_err_t err = ESP_OK;
 
     /* 6a. Happy path TX from RXCONT */
     owner_setup(true, SX1276_PA_PATH_BOOST);
@@ -865,63 +973,90 @@ static void test_tx_happy_path_and_timeout_recovery(void)
 
     s_simulate_txdone_on_tx_start = true;
     s_owner_blocking_notify_wait_count = 0U;
-    assert(send_tx(payload, (uint8_t)sizeof(payload), pdMS_TO_TICKS(50)) == ESP_OK);
+    err = send_tx(payload, (uint8_t)sizeof(payload), pdMS_TO_TICKS(50));
+    TEST_CHECK(err == ESP_OK);
 
-    assert(s_owner_blocking_notify_wait_count == 1U);
-    assert(s_spi_log_count == 7U);
-    assert(s_spi_log[0].kind == SPI_OP_WRITE_REG && s_spi_log[0].addr == SX1276_REG_OP_MODE &&
-           s_spi_log[0].val == (SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_STANDBY));
-    assert(s_spi_log[1].kind == SPI_OP_WRITE_REG && s_spi_log[1].addr == SX1276_REG_FIFO_ADDR_PTR &&
-           s_spi_log[1].val == 0x80U);
-    assert(s_spi_log[2].kind == SPI_OP_BURST_WRITE && s_spi_log[2].addr == SX1276_REG_FIFO &&
-           s_spi_log[2].len == sizeof(payload) &&
-           memcmp(s_spi_log[2].data, payload, sizeof(payload)) == 0);
-    assert(s_spi_log[3].kind == SPI_OP_WRITE_REG && s_spi_log[3].addr == SX1276_REG_PAYLOAD_LENGTH &&
-           s_spi_log[3].val == (uint8_t)sizeof(payload));
-    assert(s_spi_log[4].kind == SPI_OP_RMW && s_spi_log[4].addr == SX1276_REG_DIO_MAPPING_1 &&
-           s_spi_log[4].mask == SX1276_DIOMAPPING1_DIO0_MASK &&
-           s_spi_log[4].val == SX1276_DIOMAPPING1_DIO0_TXDONE);
-    assert(s_spi_log[5].kind == SPI_OP_WRITE_REG && s_spi_log[5].addr == SX1276_REG_OP_MODE &&
-           s_spi_log[5].val == (SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_TX));
-    assert(s_spi_log[6].kind == SPI_OP_WRITE_REG && s_spi_log[6].addr == SX1276_REG_IRQ_FLAGS &&
-           s_spi_log[6].val == SX1276_IRQ_TXDONE);
+    TEST_CHECK(s_owner_blocking_notify_wait_count == 1U);
+    TEST_CHECK(s_spi_log_count == 8U);
+    TEST_CHECK(s_spi_log[0].kind == SPI_OP_WRITE_REG);
+    TEST_CHECK(s_spi_log[0].addr == SX1276_REG_OP_MODE);
+    TEST_CHECK(s_spi_log[0].val == (SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_STANDBY));
+    TEST_CHECK(s_spi_log[1].kind == SPI_OP_WRITE_REG);
+    TEST_CHECK(s_spi_log[1].addr == SX1276_REG_FIFO_ADDR_PTR);
+    TEST_CHECK(s_spi_log[1].val == 0x80U);
+    TEST_CHECK(s_spi_log[2].kind == SPI_OP_BURST_WRITE);
+    TEST_CHECK(s_spi_log[2].addr == SX1276_REG_FIFO);
+    TEST_CHECK(s_spi_log[2].len == sizeof(payload));
+    int payload_cmp = memcmp(s_spi_log[2].data, payload, sizeof(payload));
+    TEST_CHECK(payload_cmp == 0);
+    TEST_CHECK(s_spi_log[3].kind == SPI_OP_WRITE_REG);
+    TEST_CHECK(s_spi_log[3].addr == SX1276_REG_PAYLOAD_LENGTH);
+    TEST_CHECK(s_spi_log[3].val == (uint8_t)sizeof(payload));
+    TEST_CHECK(s_spi_log[4].kind == SPI_OP_WRITE_REG);
+    TEST_CHECK(s_spi_log[4].addr == SX1276_REG_IRQ_FLAGS);
+    TEST_CHECK(s_spi_log[4].val == SX1276_IRQ_TXDONE);
+    TEST_CHECK(s_spi_log[5].kind == SPI_OP_RMW);
+    TEST_CHECK(s_spi_log[5].addr == SX1276_REG_DIO_MAPPING_1);
+    TEST_CHECK(s_spi_log[5].mask == SX1276_DIOMAPPING1_DIO0_MASK);
+    TEST_CHECK(s_spi_log[5].val == SX1276_DIOMAPPING1_DIO0_TXDONE);
+    TEST_CHECK(s_spi_log[6].kind == SPI_OP_WRITE_REG);
+    TEST_CHECK(s_spi_log[6].addr == SX1276_REG_OP_MODE);
+    TEST_CHECK(s_spi_log[6].val == (SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_TX));
+    TEST_CHECK(s_spi_log[7].kind == SPI_OP_WRITE_REG);
+    TEST_CHECK(s_spi_log[7].addr == SX1276_REG_IRQ_FLAGS);
+    TEST_CHECK(s_spi_log[7].val == SX1276_IRQ_TXDONE);
 
-    assert(sx1276_owner_get_diagnostics(&diag) == ESP_OK);
-    assert(diag.tx_packets_sent == 1U);
-    assert(diag.spi_failures == 0U);
-    assert(send_read_channel_rssi(&rssi, &ctx) == ESP_ERR_INVALID_STATE);
+    err = sx1276_owner_get_diagnostics(&diag);
+    TEST_CHECK(err == ESP_OK);
+    TEST_CHECK(diag.tx_packets_sent == 1U);
+    TEST_CHECK(diag.spi_failures == 0U);
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_ERR_INVALID_STATE);
 
     spi_log_clear();
-    assert(send_start_rx_cont() == ESP_OK);
+    err = send_start_rx_cont();
+    TEST_CHECK(err == ESP_OK);
     assert_rx_cont_reprogram_spi_sequence();
-    assert(send_read_channel_rssi(&rssi, &ctx) == ESP_OK);
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_OK);
 
     /* 6b. TX timeout recovery (no DIO0 notification) */
     spi_log_clear();
     s_simulate_txdone_on_tx_start = false;
     s_owner_blocking_notify_wait_count = 0U;
-    assert(send_tx(payload, (uint8_t)sizeof(payload), pdMS_TO_TICKS(50)) == ESP_ERR_TIMEOUT);
+    err = send_tx(payload, (uint8_t)sizeof(payload), pdMS_TO_TICKS(50));
+    TEST_CHECK(err == ESP_ERR_TIMEOUT);
 
-    assert(s_owner_blocking_notify_wait_count == 1U);
-    assert(s_spi_log_count == 8U);
-    assert(s_spi_log[5].kind == SPI_OP_WRITE_REG && s_spi_log[5].addr == SX1276_REG_OP_MODE &&
-           s_spi_log[5].val == (SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_TX));
-    assert(s_spi_log[6].kind == SPI_OP_WRITE_REG && s_spi_log[6].addr == SX1276_REG_OP_MODE &&
-           s_spi_log[6].val == (SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_STANDBY));
-    assert(s_spi_log[7].kind == SPI_OP_WRITE_REG && s_spi_log[7].addr == SX1276_REG_IRQ_FLAGS &&
-           s_spi_log[7].val == SX1276_IRQ_TXDONE);
+    TEST_CHECK(s_owner_blocking_notify_wait_count == 1U);
+    TEST_CHECK(s_spi_log_count == 9U);
+    TEST_CHECK(s_spi_log[4].kind == SPI_OP_WRITE_REG);
+    TEST_CHECK(s_spi_log[4].addr == SX1276_REG_IRQ_FLAGS);
+    TEST_CHECK(s_spi_log[4].val == SX1276_IRQ_TXDONE);
+    TEST_CHECK(s_spi_log[6].kind == SPI_OP_WRITE_REG);
+    TEST_CHECK(s_spi_log[6].addr == SX1276_REG_OP_MODE);
+    TEST_CHECK(s_spi_log[6].val == (SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_TX));
+    TEST_CHECK(s_spi_log[7].kind == SPI_OP_WRITE_REG);
+    TEST_CHECK(s_spi_log[7].addr == SX1276_REG_OP_MODE);
+    TEST_CHECK(s_spi_log[7].val == (SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_STANDBY));
+    TEST_CHECK(s_spi_log[8].kind == SPI_OP_WRITE_REG);
+    TEST_CHECK(s_spi_log[8].addr == SX1276_REG_IRQ_FLAGS);
+    TEST_CHECK(s_spi_log[8].val == SX1276_IRQ_TXDONE);
 
-    assert(sx1276_owner_get_diagnostics(&diag) == ESP_OK);
-    assert(diag.tx_packets_sent == 1U);
-    assert(diag.spi_failures == 0U);
-    assert(send_read_channel_rssi(&rssi, &ctx) == ESP_ERR_INVALID_STATE);
+    err = sx1276_owner_get_diagnostics(&diag);
+    TEST_CHECK(err == ESP_OK);
+    TEST_CHECK(diag.tx_packets_sent == 1U);
+    TEST_CHECK(diag.spi_failures == 0U);
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_ERR_INVALID_STATE);
 
     spi_log_clear();
-    assert(send_start_rx_cont() == ESP_OK);
+    err = send_start_rx_cont();
+    TEST_CHECK(err == ESP_OK);
     assert_rx_cont_reprogram_spi_sequence();
-    assert(send_read_channel_rssi(&rssi, &ctx) == ESP_OK);
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_OK);
 
-    /* 6c. TX timeout recovery where recovery SPI write fails -> increments spi_failures */
+    /* 6c. TX timeout recovery where recovery OP_MODE = STANDBY fails -> increments spi_failures */
     spi_log_clear();
     s_simulate_txdone_on_tx_start = false;
     spi_fault_inject(SPI_OP_WRITE_REG,
@@ -930,16 +1065,191 @@ static void test_tx_happy_path_and_timeout_recovery(void)
                      (uint8_t)(SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_STANDBY),
                      1U, /* skip step 1 STANDBY; fail timeout recovery STANDBY */
                      ESP_FAIL);
-    assert(send_tx(payload, (uint8_t)sizeof(payload), pdMS_TO_TICKS(50)) == ESP_ERR_TIMEOUT);
-    assert(sx1276_owner_get_diagnostics(&diag) == ESP_OK);
-    assert(diag.spi_failures == 1U);
-    assert(send_read_channel_rssi(&rssi, &ctx) == ESP_ERR_INVALID_STATE);
+    err = send_tx(payload, (uint8_t)sizeof(payload), pdMS_TO_TICKS(50));
+    TEST_CHECK(err == ESP_ERR_TIMEOUT);
+    TEST_CHECK(s_spi_log_count == 9U);
+    TEST_CHECK(s_spi_log[7].result == ESP_FAIL);
+    TEST_CHECK(s_spi_log[8].result == ESP_OK);
+    err = sx1276_owner_get_diagnostics(&diag);
+    TEST_CHECK(err == ESP_OK);
+    TEST_CHECK(diag.spi_failures == 1U);
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_ERR_INVALID_STATE);
 
     spi_fault_clear();
     spi_log_clear();
-    assert(send_start_rx_cont() == ESP_OK);
+    err = send_start_rx_cont();
+    TEST_CHECK(err == ESP_OK);
     assert_rx_cont_reprogram_spi_sequence();
-    assert(send_read_channel_rssi(&rssi, &ctx) == ESP_OK);
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_OK);
+
+    /* 6d. TX timeout recovery where recovery IRQ_FLAGS = TXDONE fails -> increments spi_failures */
+    spi_log_clear();
+    s_simulate_txdone_on_tx_start = false;
+    spi_fault_inject(SPI_OP_WRITE_REG,
+                     SX1276_REG_IRQ_FLAGS,
+                     true,
+                     SX1276_IRQ_TXDONE,
+                     1U, /* skip step 5 pre-clear; fail timeout recovery IRQ_FLAGS clear */
+                     ESP_FAIL);
+    err = send_tx(payload, (uint8_t)sizeof(payload), pdMS_TO_TICKS(50));
+    TEST_CHECK(err == ESP_ERR_TIMEOUT);
+    TEST_CHECK(s_spi_log_count == 9U);
+    TEST_CHECK(s_spi_log[7].result == ESP_OK);
+    TEST_CHECK(s_spi_log[8].result == ESP_FAIL);
+    err = sx1276_owner_get_diagnostics(&diag);
+    TEST_CHECK(err == ESP_OK);
+    TEST_CHECK(diag.spi_failures == 2U);
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_ERR_INVALID_STATE);
+
+    spi_fault_clear();
+    spi_log_clear();
+    err = send_start_rx_cont();
+    TEST_CHECK(err == ESP_OK);
+    assert_rx_cont_reprogram_spi_sequence();
+    err = send_read_channel_rssi(&rssi, &ctx);
+    TEST_CHECK(err == ESP_OK);
+
+    printf("PASSED\n");
+}
+
+/* =========================================================================
+ * Test Scenario 7: Pre-clear sticky RegIrqFlags.TxDone recovery (RAD-004)
+ * ========================================================================= */
+
+static void test_tx_preclear_recovers_from_sticky_txdone_after_irq_clear_spi_failure(void)
+{
+    printf("Running %s ... ", __func__);
+    const uint8_t payload[4] = {0xCAU, 0xFEU, 0xBAU, 0xBEU};
+    sx1276_diagnostics_t diag;
+    esp_err_t err = ESP_OK;
+
+    /* 7a. Direct TX retry after Step 10 post-TxDone IRQ_FLAGS clear SPI failure */
+    owner_setup(true, SX1276_PA_PATH_BOOST);
+    enter_rx_cont_and_verify();
+
+    s_simulate_txdone_on_tx_start = true;
+    spi_fault_inject(SPI_OP_WRITE_REG,
+                     SX1276_REG_IRQ_FLAGS,
+                     true,
+                     SX1276_IRQ_TXDONE,
+                     1U, /* skip Step 5 pre-clear; fail Step 10 post-TxDone clear */
+                     ESP_FAIL);
+    err = send_tx(payload, (uint8_t)sizeof(payload), pdMS_TO_TICKS(50));
+    TEST_CHECK(err == ESP_FAIL);
+    TEST_CHECK((s_mock_irq_flags & SX1276_IRQ_TXDONE) != 0U);
+    err = sx1276_owner_get_diagnostics(&diag);
+    TEST_CHECK(err == ESP_OK);
+    TEST_CHECK(diag.spi_failures == 1U);
+    TEST_CHECK(diag.tx_packets_sent == 0U);
+
+    spi_fault_clear();
+    spi_log_clear();
+    err = send_tx(payload, (uint8_t)sizeof(payload), pdMS_TO_TICKS(50));
+    TEST_CHECK(err == ESP_OK);
+    TEST_CHECK(s_spi_log_count == 8U);
+    TEST_CHECK(s_spi_log[4].kind == SPI_OP_WRITE_REG);
+    TEST_CHECK(s_spi_log[4].addr == SX1276_REG_IRQ_FLAGS);
+    TEST_CHECK(s_spi_log[4].val == SX1276_IRQ_TXDONE);
+    TEST_CHECK(s_spi_log[5].kind == SPI_OP_RMW);
+    TEST_CHECK(s_spi_log[5].addr == SX1276_REG_DIO_MAPPING_1);
+    TEST_CHECK(s_spi_log[6].kind == SPI_OP_WRITE_REG);
+    TEST_CHECK(s_spi_log[6].addr == SX1276_REG_OP_MODE);
+    TEST_CHECK(s_spi_log[6].val == (SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_TX));
+    TEST_CHECK((s_mock_irq_flags & SX1276_IRQ_TXDONE) == 0U);
+    err = sx1276_owner_get_diagnostics(&diag);
+    TEST_CHECK(err == ESP_OK);
+    TEST_CHECK(diag.tx_packets_sent == 1U);
+    TEST_CHECK(diag.spi_failures == 1U);
+
+    /* 7b. ADR-0004 CAD -> TX retry after Step 10 post-TxDone IRQ_FLAGS clear SPI failure */
+    owner_setup(true, SX1276_PA_PATH_BOOST);
+    enter_rx_cont_and_verify();
+
+    s_simulate_txdone_on_tx_start = true;
+    s_simulate_caddone_on_cad_start = true;
+    s_simulate_cad_detected = false;
+    spi_fault_inject(SPI_OP_WRITE_REG,
+                     SX1276_REG_IRQ_FLAGS,
+                     true,
+                     SX1276_IRQ_TXDONE,
+                     1U,
+                     ESP_FAIL);
+    err = send_tx(payload, (uint8_t)sizeof(payload), pdMS_TO_TICKS(50));
+    TEST_CHECK(err == ESP_FAIL);
+    TEST_CHECK((s_mock_irq_flags & SX1276_IRQ_TXDONE) != 0U);
+
+    spi_fault_clear();
+    spi_log_clear();
+    bool cad_detected = true;
+    err = send_cad(&cad_detected, pdMS_TO_TICKS(50));
+    TEST_CHECK(err == ESP_OK);
+    TEST_CHECK(!cad_detected);
+    /* CAD only clears CadDone/CadDetected; sticky TxDone remains latched in silicon. */
+    TEST_CHECK((s_mock_irq_flags & SX1276_IRQ_TXDONE) != 0U);
+
+    spi_log_clear();
+    err = send_tx(payload, (uint8_t)sizeof(payload), pdMS_TO_TICKS(50));
+    TEST_CHECK(err == ESP_OK);
+    TEST_CHECK(s_spi_log_count == 8U);
+    TEST_CHECK(s_spi_log[4].kind == SPI_OP_WRITE_REG);
+    TEST_CHECK(s_spi_log[4].addr == SX1276_REG_IRQ_FLAGS);
+    TEST_CHECK(s_spi_log[4].val == SX1276_IRQ_TXDONE);
+    TEST_CHECK((s_mock_irq_flags & SX1276_IRQ_TXDONE) == 0U);
+    err = sx1276_owner_get_diagnostics(&diag);
+    TEST_CHECK(err == ESP_OK);
+    TEST_CHECK(diag.tx_packets_sent == 1U);
+    TEST_CHECK(diag.cad_clear_count == 1U);
+    TEST_CHECK(diag.spi_failures == 1U);
+
+    /* 7c. ADR-0004 CAD -> TX retry after timeout-recovery IRQ_FLAGS clear SPI failure */
+    owner_setup(true, SX1276_PA_PATH_BOOST);
+    enter_rx_cont_and_verify();
+
+    s_simulate_txdone_on_tx_start = false;
+    s_latch_txdone_without_isr_on_tx_start = true;
+    s_simulate_caddone_on_cad_start = true;
+    s_simulate_cad_detected = false;
+    spi_fault_inject(SPI_OP_WRITE_REG,
+                     SX1276_REG_IRQ_FLAGS,
+                     true,
+                     SX1276_IRQ_TXDONE,
+                     1U, /* skip Step 5 pre-clear; fail timeout-recovery IRQ_FLAGS clear */
+                     ESP_FAIL);
+    err = send_tx(payload, (uint8_t)sizeof(payload), pdMS_TO_TICKS(50));
+    TEST_CHECK(err == ESP_ERR_TIMEOUT);
+    TEST_CHECK((s_mock_irq_flags & SX1276_IRQ_TXDONE) != 0U);
+    err = sx1276_owner_get_diagnostics(&diag);
+    TEST_CHECK(err == ESP_OK);
+    TEST_CHECK(diag.spi_failures == 1U);
+    TEST_CHECK(diag.tx_packets_sent == 0U);
+
+    spi_fault_clear();
+    spi_log_clear();
+    s_latch_txdone_without_isr_on_tx_start = false;
+    s_simulate_txdone_on_tx_start = true;
+
+    cad_detected = true;
+    err = send_cad(&cad_detected, pdMS_TO_TICKS(50));
+    TEST_CHECK(err == ESP_OK);
+    TEST_CHECK(!cad_detected);
+    TEST_CHECK((s_mock_irq_flags & SX1276_IRQ_TXDONE) != 0U);
+
+    spi_log_clear();
+    err = send_tx(payload, (uint8_t)sizeof(payload), pdMS_TO_TICKS(50));
+    TEST_CHECK(err == ESP_OK);
+    TEST_CHECK(s_spi_log_count == 8U);
+    TEST_CHECK(s_spi_log[4].kind == SPI_OP_WRITE_REG);
+    TEST_CHECK(s_spi_log[4].addr == SX1276_REG_IRQ_FLAGS);
+    TEST_CHECK(s_spi_log[4].val == SX1276_IRQ_TXDONE);
+    TEST_CHECK((s_mock_irq_flags & SX1276_IRQ_TXDONE) == 0U);
+    err = sx1276_owner_get_diagnostics(&diag);
+    TEST_CHECK(err == ESP_OK);
+    TEST_CHECK(diag.tx_packets_sent == 1U);
+    TEST_CHECK(diag.cad_clear_count == 1U);
+    TEST_CHECK(diag.spi_failures == 1U);
 
     printf("PASSED\n");
 }
@@ -953,6 +1263,7 @@ int main(void)
     test_start_rx_cont_spi_failure_fail_closed();
     test_tx_fail_closed_gates_preserve_rxcont();
     test_tx_happy_path_and_timeout_recovery();
+    test_tx_preclear_recovers_from_sticky_txdone_after_irq_clear_spi_failure();
     (void)sx1276_owner_deinit();
     printf("=== ALL SX1276 Radio Owner Unit Tests PASSED ===\n");
     return 0;
