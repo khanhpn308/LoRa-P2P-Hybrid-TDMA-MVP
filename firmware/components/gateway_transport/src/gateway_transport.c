@@ -172,23 +172,34 @@ static void on_mqtt_status(bool connected)
     }
 }
 
-static bool has_topic_suffix(const char *topic, size_t topic_len,
-                             const char *suffix, size_t suffix_len)
+static bool is_canonical_downlink_topic(const char *topic, size_t topic_len,
+                                        const char *suffix)
 {
-    if (topic == NULL || suffix == NULL || topic_len < suffix_len) {
+    if (topic == NULL || suffix == NULL || !s_initialized ||
+        s_config.gateway_id[0] == '\0') {
         return false;
     }
-    if (topic_len == suffix_len) {
-        return memcmp(topic, suffix, suffix_len) == 0;
+
+    char expected_topic[GATEWAY_MQTT_TOPIC_MAX_LEN];
+    if (gateway_mqtt_build_topic(expected_topic, sizeof(expected_topic),
+                                 s_config.gateway_id, suffix) != ESP_OK) {
+        return false;
     }
-    return (topic[topic_len - suffix_len - 1U] == '/') &&
-           (memcmp(topic + (topic_len - suffix_len), suffix, suffix_len) == 0);
+
+    size_t expected_len = strlen(expected_topic);
+    return (topic_len == expected_len) &&
+           (memcmp(topic, expected_topic, expected_len) == 0);
 }
 
 static void on_mqtt_downlink(const char *topic, size_t topic_len,
                              const uint8_t *data, size_t data_len)
 {
     if (topic == NULL || topic_len == 0 || data == NULL) {
+        return;
+    }
+
+    if (memchr(topic, '\0', topic_len) != NULL) {
+        ESP_LOGW(TAG, "Rejecting downlink topic containing embedded NUL byte (len=%zu)", topic_len);
         return;
     }
 
@@ -226,9 +237,7 @@ static void on_mqtt_downlink(const char *topic, size_t topic_len,
         if (s_node_revoke_cb) {
             s_node_revoke_cb(data, data_len);
         }
-    } else if (has_topic_suffix(topic_buf, topic_len,
-                                "downlink/test-mode",
-                                sizeof("downlink/test-mode") - 1U)) {
+    } else if (is_canonical_downlink_topic(topic_buf, topic_len, "downlink/test-mode")) {
         gateway_downlink_test_mode_cb_t cb = NULL;
 #ifdef ESP_PLATFORM
         if (s_state_mutex != NULL) {
@@ -720,6 +729,7 @@ esp_err_t gateway_transport_deinit(void)
     s_node_revoke_cb = NULL;
     s_test_mode_cb = NULL;
     s_transport_status_cb = NULL;
+    memset(&s_config, 0, sizeof(s_config));
     s_initialized = false;
     return ESP_OK;
 }
