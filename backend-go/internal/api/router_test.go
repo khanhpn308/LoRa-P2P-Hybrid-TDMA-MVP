@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/api"
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/auth"
+	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/testmode"
 )
 
 func TestCORSMiddleware_HeadersAndPreflight(t *testing.T) {
@@ -118,5 +120,86 @@ func TestBuildServeMux_JWTAuthenticatorExtraction(t *testing.T) {
 	mux.ServeHTTP(recPreflight, reqPreflight)
 	if recPreflight.Code != http.StatusNoContent {
 		t.Errorf("expected 204 for OPTIONS, got %d", recPreflight.Code)
+	}
+}
+
+func TestBuildServeMuxWithTestMode_AuthMiddlewareAndRBAC(t *testing.T) {
+	jwtService, err := auth.NewJWTService([]byte("test-secret-key-minimum-32-bytes!!"))
+	if err != nil {
+		t.Fatalf("failed to create JWT service: %v", err)
+	}
+	jwtAuth := api.NewJWTAuthenticator(jwtService)
+	tracker := testmode.NewSessionTracker()
+	pub := &stubTestModePublisher{}
+	testModeHandler := api.NewTestModeHandler(tracker, pub, jwtAuth)
+
+	mux := api.BuildServeMuxWithTestMode(nil, 5*time.Minute, nil, nil, nil, nil, nil, nil, nil, nil, testModeHandler, jwtService, jwtAuth)
+
+	adminToken, err := jwtService.GenerateToken(&auth.User{ID: "u-admin", Username: "admin", Role: auth.RoleAdmin}, time.Hour)
+	if err != nil {
+		t.Fatalf("generate admin token: %v", err)
+	}
+	operatorToken, err := jwtService.GenerateToken(&auth.User{ID: "u-op", Username: "operator01", Role: auth.RoleOperator}, time.Hour)
+	if err != nil {
+		t.Fatalf("generate operator token: %v", err)
+	}
+	viewerToken, err := jwtService.GenerateToken(&auth.User{ID: "u-view", Username: "viewer01", Role: auth.RoleViewer}, time.Hour)
+	if err != nil {
+		t.Fatalf("generate viewer token: %v", err)
+	}
+
+	// 1. No JWT -> 401 on status and start
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/api/v1/admin/test-mode/status", ""},
+		{http.MethodPost, "/api/v1/admin/test-mode/start", `{"nodes":[{"gateway_id":"gw01","node_id":1}]}`},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, bytes.NewBufferString(tc.body))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s %s without token: expected 401, got %d", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	// 2. OPERATOR & VIEWER -> 403 on status and start
+	for _, tok := range []string{operatorToken, viewerToken} {
+		reqStatus := httptest.NewRequest(http.MethodGet, "/api/v1/admin/test-mode/status", nil)
+		reqStatus.Header.Set("Authorization", "Bearer "+tok)
+		recStatus := httptest.NewRecorder()
+		mux.ServeHTTP(recStatus, reqStatus)
+		if recStatus.Code != http.StatusForbidden {
+			t.Errorf("GET status non-admin: expected 403, got %d", recStatus.Code)
+		}
+
+		reqStart := httptest.NewRequest(http.MethodPost, "/api/v1/admin/test-mode/start",
+			bytes.NewBufferString(`{"nodes":[{"gateway_id":"gw01","node_id":1}]}`))
+		reqStart.Header.Set("Authorization", "Bearer "+tok)
+		recStart := httptest.NewRecorder()
+		mux.ServeHTTP(recStart, reqStart)
+		if recStart.Code != http.StatusForbidden {
+			t.Errorf("POST start non-admin: expected 403, got %d", recStart.Code)
+		}
+	}
+
+	// 3. ADMIN -> 200 on status (IDLE) and 200 on start (RUNNING)
+	reqAdminStatus := httptest.NewRequest(http.MethodGet, "/api/v1/admin/test-mode/status", nil)
+	reqAdminStatus.Header.Set("Authorization", "Bearer "+adminToken)
+	recAdminStatus := httptest.NewRecorder()
+	mux.ServeHTTP(recAdminStatus, reqAdminStatus)
+	if recAdminStatus.Code != http.StatusOK {
+		t.Fatalf("ADMIN GET status: expected 200, got %d (%s)", recAdminStatus.Code, recAdminStatus.Body.String())
+	}
+
+	reqAdminStart := httptest.NewRequest(http.MethodPost, "/api/v1/admin/test-mode/start",
+		bytes.NewBufferString(`{"nodes":[{"gateway_id":"gw01","node_id":1}]}`))
+	reqAdminStart.Header.Set("Authorization", "Bearer "+adminToken)
+	recAdminStart := httptest.NewRecorder()
+	mux.ServeHTTP(recAdminStart, reqAdminStart)
+	if recAdminStart.Code != http.StatusOK {
+		t.Fatalf("ADMIN POST start: expected 200, got %d (%s)", recAdminStart.Code, recAdminStart.Body.String())
 	}
 }

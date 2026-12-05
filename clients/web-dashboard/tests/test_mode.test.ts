@@ -1,0 +1,331 @@
+import { test, describe, beforeEach, mock } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { resolve, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { ApiClientError } from "../src/lib/api/client.ts";
+import {
+  startTestMode,
+  getTestModeStatus,
+  computeTestDurationSeconds,
+  filterTestNodes,
+  formatSignal,
+  formatCompletionRate,
+  escapeCsvCell,
+  buildTestResultsCsv,
+} from "../src/lib/api/test_mode.ts";
+import type {
+  NodeSummary,
+  TestModeNodeStats,
+  TestModeStatusResponse,
+} from "../src/types/api.ts";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
+
+describe("ADMIN RF Test Mode API & Helpers (#491)", () => {
+  beforeEach(() => {
+    mock.restoreAll();
+    (globalThis as unknown as { window: unknown }).window = {
+      location: { pathname: "/test", href: "/test" },
+      dispatchEvent: () => true,
+    };
+    (globalThis as unknown as { localStorage: unknown }).localStorage = {
+      getItem: (key: string) => (key === "access_token" ? "mock-admin-jwt" : null),
+      setItem: () => {},
+      removeItem: () => {},
+    };
+  });
+
+  describe("1. API Client Endpoints & Error Handling", () => {
+    test("startTestMode sends POST /api/v1/admin/test-mode/start with Bearer token and nodes payload", async () => {
+      let capturedUrl = "";
+      let capturedMethod = "";
+      let capturedBody = "";
+      let capturedAuth: string | null = null;
+
+      const mockSnapshot: TestModeStatusResponse = {
+        session_id: "sess-1234",
+        status: "RUNNING",
+        duration_seconds: 10,
+        remaining_seconds: 10,
+        expected_packets_per_node: 100,
+        started_at: "2026-12-04T20:00:00Z",
+        ends_at: "2026-12-04T20:00:10Z",
+        nodes: [
+          {
+            gateway_id: "gw01",
+            node_id: 1,
+            received_packets: 0,
+            expected_packets: 100,
+            avg_rssi_dbm: null,
+            avg_snr_db: null,
+            completion_rate: null,
+          },
+          {
+            gateway_id: "gw01",
+            node_id: 2,
+            received_packets: 0,
+            expected_packets: 100,
+            avg_rssi_dbm: null,
+            avg_snr_db: null,
+            completion_rate: null,
+          },
+        ],
+      };
+
+      globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+        capturedUrl = String(input);
+        capturedMethod = init?.method ?? "";
+        capturedBody = String(init?.body ?? "");
+        capturedAuth = new Headers(init?.headers).get("Authorization");
+        return new Response(JSON.stringify(mockSnapshot), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      };
+
+      const res = await startTestMode([
+        { gateway_id: "gw01", node_id: 1 },
+        { gateway_id: "gw01", node_id: 2 },
+      ]);
+
+      assert.ok(capturedUrl.endsWith("/api/v1/admin/test-mode/start"));
+      assert.strictEqual(capturedMethod, "POST");
+      assert.strictEqual(capturedAuth, "Bearer mock-admin-jwt");
+      assert.deepStrictEqual(JSON.parse(capturedBody), {
+        nodes: [
+          { gateway_id: "gw01", node_id: 1 },
+          { gateway_id: "gw01", node_id: 2 },
+        ],
+      });
+      assert.strictEqual(res.status, "RUNNING");
+      assert.strictEqual(res.duration_seconds, 10);
+    });
+
+    test("getTestModeStatus calls GET /api/v1/admin/test-mode/status", async () => {
+      let capturedUrl = "";
+      let capturedMethod = "";
+
+      globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+        capturedUrl = String(input);
+        capturedMethod = init?.method ?? "";
+        return new Response(
+          JSON.stringify({
+            session_id: null,
+            status: "IDLE",
+            duration_seconds: 0,
+            remaining_seconds: 0,
+            expected_packets_per_node: 100,
+            started_at: null,
+            ends_at: null,
+            nodes: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      };
+
+      const res = await getTestModeStatus();
+      assert.ok(capturedUrl.endsWith("/api/v1/admin/test-mode/status"));
+      assert.strictEqual(capturedMethod, "GET");
+      assert.strictEqual(res.status, "IDLE");
+    });
+
+    test("propagates 401, 403, 409, and 503 via ApiClientError", async () => {
+      for (const status of [401, 403, 409, 503]) {
+        globalThis.fetch = async () =>
+          new Response(
+            JSON.stringify({ code: `ERR_${status}`, message: `Error ${status}` }),
+            { status, headers: { "Content-Type": "application/json" } }
+          );
+
+        await assert.rejects(
+          async () => {
+            await startTestMode([{ gateway_id: "gw01", node_id: 1 }]);
+          },
+          (err: unknown) => {
+            assert.ok(err instanceof ApiClientError);
+            assert.strictEqual(err.status, status);
+            return true;
+          }
+        );
+      }
+    });
+  });
+
+  describe("2. Pure UI Helpers", () => {
+    test("computeTestDurationSeconds returns N * 5 and clamps non-positive values to 0", () => {
+      assert.strictEqual(computeTestDurationSeconds(0), 0);
+      assert.strictEqual(computeTestDurationSeconds(-3), 0);
+      assert.strictEqual(computeTestDurationSeconds(Number.NaN), 0);
+      assert.strictEqual(computeTestDurationSeconds(1), 5);
+      assert.strictEqual(computeTestDurationSeconds(4), 20);
+      assert.strictEqual(computeTestDurationSeconds(10), 50);
+    });
+
+    test("filterTestNodes filters by node_id, name, and gateway_id", () => {
+      const sample: NodeSummary[] = [
+        {
+          node_id: 1,
+          gateway_id: "gw-north",
+          name: "Temp Sensor A",
+          last_seen_at: null,
+          last_rssi_dbm: null,
+          last_snr_db: null,
+          battery_mv: null,
+          status: "ONLINE",
+        },
+        {
+          node_id: 12,
+          gateway_id: "gw-south",
+          name: "Pump Monitor",
+          last_seen_at: null,
+          last_rssi_dbm: null,
+          last_snr_db: null,
+          battery_mv: null,
+          status: "OFFLINE",
+        },
+      ];
+
+      assert.strictEqual(filterTestNodes(sample, "").length, 2);
+      assert.strictEqual(filterTestNodes(sample, "gw-south").length, 1);
+      assert.strictEqual(filterTestNodes(sample, "gw-south")[0].node_id, 12);
+      assert.strictEqual(filterTestNodes(sample, "temp").length, 1);
+      assert.strictEqual(filterTestNodes(sample, "temp")[0].node_id, 1);
+      assert.strictEqual(filterTestNodes(sample, "12").length, 1);
+      assert.strictEqual(filterTestNodes(sample, "unknown").length, 0);
+    });
+
+    test("formatSignal formats average RSSI/SNR or returns em-dash when absent", () => {
+      assert.strictEqual(formatSignal(null, null), "—");
+      assert.strictEqual(formatSignal(-82.5, 9.25), "-82.5 dBm / +9.25 dB");
+      assert.strictEqual(formatSignal(-95, -4.5), "-95.0 dBm / -4.50 dB");
+      assert.strictEqual(formatSignal(-70, null), "-70.0 dBm / —");
+      assert.strictEqual(formatSignal(null, 0), "— / +0.00 dB");
+    });
+
+    test("formatCompletionRate hides rate while RUNNING and displays percentage + received/100 when COMPLETED", () => {
+      // Even if a non-null rate is passed while RUNNING, MUST display em-dash
+      assert.strictEqual(formatCompletionRate("RUNNING", 42, 100, 0.42), "—");
+      assert.strictEqual(formatCompletionRate("IDLE", 0, 100, null), "—");
+      assert.strictEqual(formatCompletionRate("COMPLETED", 85, 100, null), "—");
+      assert.strictEqual(
+        formatCompletionRate("COMPLETED", 85, 100, 0.85),
+        "85.0% (85/100)"
+      );
+      assert.strictEqual(
+        formatCompletionRate("COMPLETED", 0, 100, 0),
+        "0.0% (0/100)"
+      );
+    });
+  });
+
+  describe("3. RFC 4180 CSV Escaping & Formula Injection Neutralization", () => {
+    test("escapeCsvCell neutralizes leading =, +, -, @, tab, CR, and leading-whitespace bypasses", () => {
+      assert.strictEqual(escapeCsvCell("=SUM(A1:A2)"), "'=SUM(A1:A2)");
+      assert.strictEqual(escapeCsvCell("+1+1"), "'+1+1");
+      assert.strictEqual(escapeCsvCell("-2+3"), "'-2+3");
+      assert.strictEqual(escapeCsvCell("@HYPERLINK(1)"), "'@HYPERLINK(1)");
+      assert.strictEqual(escapeCsvCell("\t=cmd"), "'\t=cmd");
+      assert.strictEqual(escapeCsvCell("\r=cmd"), "\"'\r=cmd\"");
+      assert.strictEqual(escapeCsvCell(" =1+1"), "' =1+1");
+      assert.strictEqual(escapeCsvCell("   +cmd|' /C calc'!A0"), "'   +cmd|' /C calc'!A0");
+
+      // RFC 4180 quoting for commas, double quotes, and newlines
+      assert.strictEqual(escapeCsvCell('gw,"01"'), '"gw,""01"""');
+      assert.strictEqual(escapeCsvCell("line1\nline2"), '"line1\nline2"');
+
+      // Safe numeric values remain clean numbers
+      assert.strictEqual(escapeCsvCell(-82.5), "-82.5");
+      assert.strictEqual(escapeCsvCell(100), "100");
+      assert.strictEqual(escapeCsvCell(null), "");
+    });
+
+    test("buildTestResultsCsv formats header and rows safely for RUNNING and COMPLETED", () => {
+      const rows: TestModeNodeStats[] = [
+        {
+          gateway_id: "=gw01",
+          node_id: 3,
+          received_packets: 92,
+          expected_packets: 100,
+          avg_rssi_dbm: -78.25,
+          avg_snr_db: 9.5,
+          completion_rate: 0.92,
+        },
+      ];
+
+      const completedCsv = buildTestResultsCsv(rows, "COMPLETED");
+      const lines = completedCsv.trimEnd().split("\r\n");
+      assert.strictEqual(lines.length, 2);
+      assert.ok(lines[0].includes("Node ID,Gateway ID,Gói đã nhận được"));
+      assert.strictEqual(lines[1], "3,'=gw01,92,100,-78.3,9.5,92.0% (92/100)");
+
+      const runningCsv = buildTestResultsCsv(rows, "RUNNING");
+      const runLines = runningCsv.trimEnd().split("\r\n");
+      assert.ok(runLines[1].endsWith(",—"));
+    });
+  });
+
+  describe("4. Source-level ADMIN RBAC Gate Verification", () => {
+    test("Sidebar.tsx gates the Test navigation tab strictly under role === ADMIN", () => {
+      const sidebarPath = resolve(__dirname, "../src/components/layout/Sidebar.tsx");
+      const src = readFileSync(sidebarPath, "utf-8");
+
+      assert.ok(src.includes('| "test"'), "NavItemKey must include 'test'");
+      assert.ok(src.includes('pathname === "/test"'), "Sidebar must detect /test pathname");
+      assert.match(
+        src,
+        /role === "ADMIN"[\s\S]{0,200}handleNavigate\("test",\s*"\/test"\)/,
+        "Test navigation entry must be gated behind role === 'ADMIN'"
+      );
+    });
+
+    test("src/app/test/page.tsx gates non-ADMIN users with 403 view and avoids API calls", () => {
+      const pagePath = resolve(__dirname, "../src/app/test/page.tsx");
+      const src = readFileSync(pagePath, "utf-8");
+
+      assert.ok(src.includes('role !== "ADMIN"'), "Test page must guard non-ADMIN users");
+      assert.ok(src.includes("403"), "Test page must render 403 Forbidden view for non-ADMIN");
+      assert.ok(src.includes("Quay về Trang chủ"), "Test page must provide return home button");
+      assert.ok(src.includes("Bắt đầu test"), "Test page must include start test action");
+      assert.ok(src.includes("Xuất CSV"), "Test page must include CSV export action");
+    });
+
+    test("src/app/test/page.tsx uses clock-skew-safe local deadline anchor and stable polling deps", () => {
+      const pagePath = resolve(__dirname, "../src/app/test/page.tsx");
+      const src = readFileSync(pagePath, "utf-8");
+
+      assert.ok(src.includes("deadlineMsRef"), "Test page must anchor countdown in deadlineMsRef");
+      assert.ok(
+        !src.includes("Date.parse("),
+        "Test page must not subtract Date.now() from raw server ends_at timestamp"
+      );
+      assert.ok(
+        src.includes("[isLoading, role, isRunning, session?.session_id, session?.ends_at, syncStatus]"),
+        "Polling useEffect must depend on stable session_id/ends_at and exclude session?.remaining_seconds"
+      );
+    });
+
+    test("src/app/test/page.tsx guards status polling with monotonic sequence, in-flight lock, forced final sync, and error clearing", () => {
+      const pagePath = resolve(__dirname, "../src/app/test/page.tsx");
+      const src = readFileSync(pagePath, "utf-8");
+
+      assert.ok(src.includes("syncSeqRef"), "Test page must track monotonic sync sequence in syncSeqRef");
+      assert.ok(src.includes("syncInFlightRef"), "Test page must prevent overlapping polls with syncInFlightRef");
+      assert.ok(
+        src.includes("seq !== syncSeqRef.current"),
+        "Test page must discard stale out-of-order status responses"
+      );
+      assert.ok(
+        src.includes("void syncStatus(controller.signal, { force: true })"),
+        "Final sync at countdown zero must bypass in-flight guard with { force: true }"
+      );
+      assert.match(
+        src,
+        /const syncStatus = useCallback\([\s\S]*?applySessionSnapshot\(snap\);\s*setErrorMessage\(null\);/,
+        "syncStatus must clear transient poll errorMessage on successful status sync"
+      );
+    });
+  });
+});

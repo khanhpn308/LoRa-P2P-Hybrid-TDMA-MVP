@@ -85,6 +85,7 @@ typedef void (*gateway_downlink_join_grant_cb_t)(const uint8_t *data, size_t len
 typedef void (*gateway_downlink_join_wait_cb_t)(const uint8_t *data, size_t len);
 typedef void (*gateway_downlink_join_reject_cb_t)(const uint8_t *data, size_t len);
 typedef void (*gateway_downlink_node_revoke_cb_t)(const uint8_t *data, size_t len);
+typedef void (*gateway_downlink_test_mode_cb_t)(const uint8_t *data, size_t len);
 typedef void (*gateway_transport_status_cb_t)(bool connected);
 
 /**
@@ -166,6 +167,20 @@ esp_err_t gateway_transport_register_join_reject_callback(gateway_downlink_join_
  * @return ESP_OK on success.
  */
 esp_err_t gateway_transport_register_node_revoke_callback(gateway_downlink_node_revoke_cb_t cb);
+
+/**
+ * @brief Register callback for lab-only downlink test-mode broadcast triggers from Backend.
+ *
+ * The registered callback receives a borrowed read-only pointer `data` (valid only for the
+ * duration of the callback invocation) and payload byte length `len`. Pass NULL to unregister.
+ * Invoked from MQTT client task context without holding the internal transport state mutex.
+ *
+ * @param[in] cb Callback function pointer (static/long-lived lifetime), or NULL to clear.
+ * @return ESP_OK on success, or ESP_ERR_TIMEOUT if internal state mutex could not be acquired
+ *         within 100 ms.
+ * @note Task context only (must not be called from ISR).
+ */
+esp_err_t gateway_transport_register_test_mode_callback(gateway_downlink_test_mode_cb_t cb);
 
 /**
  * @brief Register callback for transport connection status changes (WiFi + MQTT).
@@ -274,6 +289,40 @@ int8_t gateway_transport_get_wifi_rssi(void);
  * @return ESP_OK on success.
  */
 esp_err_t gateway_transport_deinit(void);
+
+#ifndef ESP_PLATFORM
+/**
+ * @brief Host-unit-test-only dispatch hook for synthetic MQTT downlink messages.
+ *
+ * Not compiled into ESP-IDF firmware targets. Invokes internal downlink topic routing
+ * using caller-owned borrowed buffers.
+ *
+ * @param[in] topic     Topic byte sequence (not required to be NUL-terminated).
+ * @param[in] topic_len Length of topic in bytes (must be > 0 and < GATEWAY_MQTT_TOPIC_MAX_LEN).
+ * @param[in] data      Payload byte buffer (borrowed for callback duration).
+ * @param[in] data_len  Length of payload in bytes.
+ */
+void gateway_transport_test_dispatch_downlink(const char *topic, size_t topic_len,
+                                              const uint8_t *data, size_t data_len);
+
+/**
+ * @brief Host-unit-test-only predicate hook for MQTT 5.0 downlink retain/fragment filtering.
+ *
+ * Not compiled into ESP-IDF firmware targets.
+ *
+ * @param[in] retain              MQTT retain flag on incoming message.
+ * @param[in] topic_len           Topic byte length.
+ * @param[in] data_len            Payload chunk byte length.
+ * @param[in] current_data_offset Byte offset of this chunk within total message.
+ * @param[in] total_data_len      Total payload length in bytes.
+ * @return true if the message is non-retained, unfragmented, and has valid lengths; false otherwise.
+ */
+bool gateway_transport_test_mqtt_accepts_downlink(bool retain,
+                                                  int topic_len,
+                                                  int data_len,
+                                                  int current_data_offset,
+                                                  int total_data_len);
+#endif /* !ESP_PLATFORM */
 
 #ifdef __cplusplus
 }

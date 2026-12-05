@@ -13,7 +13,7 @@ Automates the provisioning workflow for ESP32 Sensor Nodes:
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import logging
 import os
@@ -21,6 +21,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -32,7 +33,9 @@ import urllib.request
 try:
     from tools.provisioning.nvs_generator import (
         DEFAULT_PARTITION_SIZE,
+        NVSSecInspectionResult,
         generate_nvs_csv,
+        inspect_nvs_sec_partition,
         synthesize_nvs_partition,
         validate_key,
         validate_mac,
@@ -45,7 +48,9 @@ except ImportError:
         sys.path.insert(0, str(repo_root))
     from tools.provisioning.nvs_generator import (
         DEFAULT_PARTITION_SIZE,
+        NVSSecInspectionResult,
         generate_nvs_csv,
+        inspect_nvs_sec_partition,
         synthesize_nvs_partition,
         validate_key,
         validate_mac,
@@ -74,6 +79,430 @@ class DeviceAlreadyProvisionedError(ProvisioningError):
     """Raised when Backend returns 409 Conflict."""
 
 
+ALLOWED_FLASH_MODES = frozenset({"qio", "qout", "dio", "dout", "keep"})
+ALLOWED_FLASH_FREQS = frozenset({"40m", "26m", "20m", "80m", "keep"})
+FLASH_SIZE_PATTERN = re.compile(r"^(?:detect|keep|\d+(?:KB|MB))$")
+ALLOWED_CHIPS = frozenset({"esp32", "esp32s2", "esp32s3", "esp32c3", "esp32c6", "esp32h2"})
+ALLOWED_BEFORE_MODES = frozenset(
+    {"default_reset", "default-reset", "usb_reset", "no_reset", "no_reset_no_sync"}
+)
+ALLOWED_AFTER_MODES = frozenset({"hard_reset", "hard-reset", "soft_reset", "no_reset", "no_reset_stub"})
+
+
+@dataclass(frozen=True)
+class FlashImageSpec:
+    """Validated prebuilt firmware flash image layout (never invokes `idf.py build`)."""
+
+    segments: list[tuple[int, Path]]
+    write_flash_args: list[str]
+    chip: str = "esp32"
+    before: Optional[str] = None
+    after: Optional[str] = None
+    core_offsets: dict[str, int] = field(default_factory=dict)
+
+
+def validate_nvs_partition_bounds(nvs_offset: int, nvs_size: int) -> tuple[int, int]:
+    """Validate NVS partition flash offset and size fail-closed before side effects."""
+    if not isinstance(nvs_offset, int) or isinstance(nvs_offset, bool) or nvs_offset < 0:
+        raise ProvisioningError(
+            f"Invalid NVS partition offset {nvs_offset!r}: must be a non-negative integer."
+        )
+    min_nvs_size = 3 * 4096
+    if (
+        not isinstance(nvs_size, int)
+        or isinstance(nvs_size, bool)
+        or nvs_size < min_nvs_size
+        or (nvs_size % 4096) != 0
+    ):
+        raise ProvisioningError(
+            f"Invalid NVS partition size {nvs_size!r}: must be a multiple of 0x1000 (>= 0x{min_nvs_size:x})."
+        )
+    return nvs_offset, nvs_size
+
+
+def validate_safe_output_path(path: Path, label: str) -> Path:
+    """Validate a host output file or directory path fail-closed against option injection and symlinks."""
+    raw = str(path)
+    if not raw or not raw.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ProvisioningError(f"Invalid {label} path: empty or contains forbidden control characters.")
+    if raw.startswith("-"):
+        raise ProvisioningError(f"Invalid {label} path '{raw}': leading '-' is not allowed.")
+    if ".." in path.parts:
+        raise ProvisioningError(f"Invalid {label} path '{raw}': parent traversal '..' is not allowed.")
+    if path.is_symlink():
+        raise ProvisioningError(f"Invalid {label} path '{raw}': symlinks are not allowed.")
+    resolved = path.resolve()
+    if resolved.is_symlink():
+        raise ProvisioningError(f"Invalid {label} path '{resolved}': symlinks are not allowed.")
+    return resolved
+
+
+def validate_serial_port(port: Optional[str]) -> str:
+    """Validate serial port identifier against option injection and control characters."""
+    if port is None or not isinstance(port, str):
+        raise ProvisioningError("Serial --port is required for hardware flashing/inspection.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in port):
+        raise ProvisioningError("Invalid serial --port: control characters are not allowed.")
+    clean_port = port.strip()
+    if not clean_port:
+        raise ProvisioningError("Serial --port cannot be empty.")
+    if clean_port.startswith("-"):
+        raise ProvisioningError(f"Invalid serial --port '{clean_port}': must not start with '-'.")
+    return clean_port
+
+
+def validate_safe_binary_path(
+    path: Path,
+    label: str,
+    base_dir: Optional[Path] = None,
+    reject_symlink: bool = False,
+) -> Path:
+    """Validate a prebuilt firmware/NVS binary path fail-closed against traversal/injection."""
+    raw = str(path)
+    if not raw or not raw.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ProvisioningError(f"Invalid {label} path: empty or contains forbidden control characters.")
+    if raw.startswith("-"):
+        raise ProvisioningError(f"Invalid {label} path '{raw}': leading '-' is not allowed.")
+    if ".." in path.parts:
+        raise ProvisioningError(f"Invalid {label} path '{raw}': parent traversal '..' is not allowed.")
+    if reject_symlink and path.is_symlink():
+        raise ProvisioningError(f"Invalid {label} path '{raw}': symlinks are not allowed.")
+
+    if base_dir is not None:
+        if path.is_absolute():
+            raise ProvisioningError(
+                f"Invalid {label} path '{raw}': absolute paths are not allowed inside flasher_args.json."
+            )
+        base_root = base_dir.resolve()
+        candidate = (base_root / path).resolve()
+        if not candidate.is_relative_to(base_root):
+            raise ProvisioningError(
+                f"Invalid {label} path '{raw}': resolved path escapes build directory '{base_root}'."
+            )
+    else:
+        candidate = path.resolve()
+
+    if reject_symlink and candidate.is_symlink():
+        raise ProvisioningError(f"Invalid {label} path '{candidate}': symlinks are not allowed.")
+    if not candidate.is_file():
+        raise ProvisioningError(
+            f"Prebuilt {label} binary not found at '{candidate}'. "
+            "Build firmware separately first (this tool does not invoke 'idf.py build')."
+        )
+    return candidate
+
+
+def validate_no_segment_overlaps(
+    segments: list[tuple[int, Path]],
+    reserved_ranges: Optional[list[tuple[int, int, str]]] = None,
+) -> list[tuple[int, Path]]:
+    """Verify flash segments do not overlap each other or reserved regions; return sorted."""
+    enriched: list[tuple[int, int, Path]] = []
+    for offset, path in segments:
+        if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+            raise ProvisioningError(f"Invalid flash offset {offset!r} for '{path}': must be non-negative integer.")
+        if not path.is_file():
+            raise ProvisioningError(
+                f"Flash binary not found at '{path}'. Build firmware first (this tool does not invoke 'idf.py build')."
+            )
+        size = path.stat().st_size
+        end = offset + size
+        enriched.append((offset, end, path))
+
+    enriched.sort(key=lambda item: (item[0], item[1]))
+
+    for idx in range(len(enriched) - 1):
+        cur_start, cur_end, cur_path = enriched[idx]
+        nxt_start, nxt_end, nxt_path = enriched[idx + 1]
+        if cur_start == nxt_start or cur_end > nxt_start:
+            raise ProvisioningError(
+                f"Flash segment overlap detected: '{cur_path.name}' [0x{cur_start:x}, 0x{cur_end:x}) "
+                f"overlaps '{nxt_path.name}' [0x{nxt_start:x}, 0x{nxt_end:x})."
+            )
+
+    if reserved_ranges:
+        for res_start, res_size, res_label in reserved_ranges:
+            if (
+                not isinstance(res_start, int)
+                or isinstance(res_start, bool)
+                or res_start < 0
+                or not isinstance(res_size, int)
+                or isinstance(res_size, bool)
+                or res_size <= 0
+            ):
+                raise ProvisioningError(
+                    f"Invalid reserved range for {res_label}: start={res_start!r}, size={res_size!r}."
+                )
+            res_end = res_start + res_size
+            for seg_start, seg_end, seg_path in enriched:
+                overlaps_empty = (seg_start == seg_end) and (res_start <= seg_start < res_end)
+                overlaps_nonempty = (seg_start < res_end) and (res_start < seg_end)
+                if overlaps_empty or overlaps_nonempty:
+                    raise ProvisioningError(
+                        f"Flash segment '{seg_path.name}' [0x{seg_start:x}, 0x{seg_end:x}) "
+                        f"overlaps reserved {res_label} [0x{res_start:x}, 0x{res_end:x})."
+                    )
+
+    return [(start, path) for start, _end, path in enriched]
+
+
+def _validate_write_flash_args(raw_args: Any) -> list[str]:
+    """Validate esptool write_flash arguments from flasher_args.json against strict allowlist."""
+    if raw_args is None:
+        return []
+    if not isinstance(raw_args, list) or not all(isinstance(tok, str) for tok in raw_args):
+        raise ProvisioningError("flasher_args.json 'write_flash_args' must be a list of strings.")
+
+    validated: list[str] = []
+    i = 0
+    while i < len(raw_args):
+        flag = raw_args[i]
+        if i + 1 >= len(raw_args):
+            raise ProvisioningError(f"Unsupported or incomplete write_flash_args flag '{flag}' in flasher_args.json.")
+        val = raw_args[i + 1]
+        if flag in ("--flash_mode", "--flash-mode"):
+            if val not in ALLOWED_FLASH_MODES:
+                raise ProvisioningError(f"Disallowed flash mode '{val}' in flasher_args.json.")
+        elif flag in ("--flash_size", "--flash-size"):
+            if not FLASH_SIZE_PATTERN.fullmatch(val):
+                raise ProvisioningError(f"Disallowed flash size '{val}' in flasher_args.json.")
+        elif flag in ("--flash_freq", "--flash-freq"):
+            if val not in ALLOWED_FLASH_FREQS:
+                raise ProvisioningError(f"Disallowed flash freq '{val}' in flasher_args.json.")
+        else:
+            raise ProvisioningError(f"Disallowed write_flash_args flag '{flag}' in flasher_args.json.")
+        validated.extend([flag, val])
+        i += 2
+    return validated
+
+
+def _parse_flash_offset(raw_offset: Any, label: str) -> int:
+    if isinstance(raw_offset, int) and not isinstance(raw_offset, bool):
+        offset = raw_offset
+    elif isinstance(raw_offset, str) and raw_offset.strip():
+        try:
+            offset = int(raw_offset.strip(), 0)
+        except ValueError as exc:
+            raise ProvisioningError(f"Invalid flash offset '{raw_offset}' for {label}.") from exc
+    else:
+        raise ProvisioningError(f"Invalid flash offset {raw_offset!r} for {label}.")
+    if offset < 0:
+        raise ProvisioningError(f"Negative flash offset 0x{offset:x} for {label}.")
+    return offset
+
+
+def parse_flasher_args(build_dir: Path) -> FlashImageSpec:
+    """Parse and strictly validate ESP-IDF prebuilt `build/flasher_args.json`."""
+    raw_dir = str(build_dir)
+    if not raw_dir or not raw_dir.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_dir):
+        raise ProvisioningError("Invalid --build-dir: empty or contains forbidden control characters.")
+    if raw_dir.startswith("-"):
+        raise ProvisioningError(f"Invalid --build-dir '{raw_dir}': leading '-' is not allowed.")
+    if ".." in build_dir.parts:
+        raise ProvisioningError(f"Invalid --build-dir '{raw_dir}': parent traversal '..' is not allowed.")
+    if not build_dir.is_dir():
+        raise ProvisioningError(
+            f"Prebuilt firmware build directory not found at '{build_dir}'. "
+            "Build firmware separately first (this tool does not invoke 'idf.py build')."
+        )
+
+    build_root = build_dir.resolve()
+    flasher_args_path = (build_dir / "flasher_args.json").resolve()
+    if not flasher_args_path.is_relative_to(build_root) or not flasher_args_path.is_file():
+        raise ProvisioningError(
+            f"Missing prebuilt 'flasher_args.json' in '{build_root}'. "
+            "Build firmware separately first (this tool does not invoke 'idf.py build')."
+        )
+
+    try:
+        data = json.loads(flasher_args_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ProvisioningError(f"Failed to parse '{flasher_args_path}': {exc}") from exc
+
+    if not isinstance(data, dict):
+        raise ProvisioningError(f"Invalid flasher_args.json in '{build_root}': root must be a JSON object.")
+
+    flash_files = data.get("flash_files")
+    if not isinstance(flash_files, dict) or not flash_files:
+        raise ProvisioningError(f"Invalid flasher_args.json in '{build_root}': 'flash_files' must be a non-empty map.")
+
+    write_flash_args = _validate_write_flash_args(data.get("write_flash_args"))
+
+    chip = "esp32"
+    before: Optional[str] = None
+    after: Optional[str] = None
+    extra_args = data.get("extra_esptool_args")
+    if extra_args is not None:
+        if not isinstance(extra_args, dict):
+            raise ProvisioningError("flasher_args.json 'extra_esptool_args' must be a JSON object.")
+        if "chip" in extra_args and extra_args["chip"] is not None:
+            raw_chip = extra_args["chip"]
+            if not isinstance(raw_chip, str) or raw_chip not in ALLOWED_CHIPS:
+                raise ProvisioningError(f"Disallowed chip '{raw_chip}' in flasher_args.json.")
+            chip = raw_chip
+        if "before" in extra_args and extra_args["before"] is not None:
+            raw_before = extra_args["before"]
+            if not isinstance(raw_before, str) or raw_before not in ALLOWED_BEFORE_MODES:
+                raise ProvisioningError(f"Disallowed before mode '{raw_before}' in flasher_args.json.")
+            before = raw_before
+        if "after" in extra_args and extra_args["after"] is not None:
+            raw_after = extra_args["after"]
+            if not isinstance(raw_after, str) or raw_after not in ALLOWED_AFTER_MODES:
+                raise ProvisioningError(f"Disallowed after mode '{raw_after}' in flasher_args.json.")
+            after = raw_after
+
+    resolved_map: dict[int, Path] = {}
+    rel_map: dict[int, str] = {}
+    for offset_str, rel_file in flash_files.items():
+        if not isinstance(rel_file, str):
+            raise ProvisioningError(f"flasher_args.json 'flash_files[{offset_str}]' path must be a string.")
+        offset = _parse_flash_offset(offset_str, f"flash_files[{offset_str}]")
+        if offset in resolved_map:
+            raise ProvisioningError(f"Duplicate flash offset 0x{offset:x} in flasher_args.json.")
+        resolved_path = validate_safe_binary_path(
+            Path(rel_file),
+            label=f"flash_files[{offset_str}]",
+            base_dir=build_root,
+        )
+        resolved_map[offset] = resolved_path
+        rel_map[offset] = rel_file
+
+    # Verify all 3 core ESP-IDF sections: bootloader, partition-table, app
+    core_sections = ("bootloader", "partition-table", "app")
+    core_offsets: dict[str, int] = {}
+    if any(section in data for section in core_sections):
+        for section in core_sections:
+            sec_obj = data.get(section)
+            if not isinstance(sec_obj, dict):
+                raise ProvisioningError(
+                    f"Missing required core section '{section}' in '{flasher_args_path}'. "
+                    "Full-flash requires prebuilt bootloader, partition-table, and app binaries."
+                )
+            sec_offset_raw = sec_obj.get("offset")
+            sec_file_raw = sec_obj.get("file")
+            if not isinstance(sec_file_raw, str):
+                raise ProvisioningError(f"Invalid 'file' in flasher_args.json section '{section}'.")
+            sec_offset = _parse_flash_offset(sec_offset_raw, section)
+            sec_path = validate_safe_binary_path(Path(sec_file_raw), label=section, base_dir=build_root)
+            if sec_offset not in resolved_map or resolved_map[sec_offset] != sec_path:
+                raise ProvisioningError(
+                    f"flasher_args.json section '{section}' (offset=0x{sec_offset:x}, file='{sec_file_raw}') "
+                    "is missing from or inconsistent with 'flash_files'."
+                )
+            core_offsets[section] = sec_offset
+    else:
+        bootloader_offs = [
+            off for off, rel in rel_map.items() if off == 0x1000 or "bootloader" in Path(rel).name.lower()
+        ]
+        part_offs = [
+            off for off, rel in rel_map.items() if off == 0x8000 or "partition" in Path(rel).name.lower()
+        ]
+        app_offs = [
+            off
+            for off in rel_map
+            if off not in set(bootloader_offs) and off not in set(part_offs) and off >= 0x10000
+        ]
+        if not bootloader_offs or not part_offs or not app_offs:
+            raise ProvisioningError(
+                f"Incomplete flash_files in '{flasher_args_path}': full-flash requires prebuilt "
+                "bootloader, partition-table, and app binaries."
+            )
+        core_offsets["bootloader"] = bootloader_offs[0]
+        core_offsets["partition-table"] = part_offs[0]
+        core_offsets["app"] = app_offs[0]
+
+    if len(set(core_offsets.values())) != len(core_sections):
+        raise ProvisioningError(
+            f"flasher_args.json core sections {list(core_sections)} must have distinct flash offsets; "
+            f"got {', '.join(f'{k}=0x{v:x}' for k, v in core_offsets.items())}."
+        )
+
+    sorted_segments = validate_no_segment_overlaps(list(resolved_map.items()))
+    return FlashImageSpec(
+        segments=sorted_segments,
+        write_flash_args=write_flash_args,
+        chip=chip,
+        before=before,
+        after=after,
+        core_offsets=core_offsets,
+    )
+
+
+def resolve_full_flash_images(
+    build_dir: Optional[Path] = None,
+    bootloader_bin: Optional[Path] = None,
+    bootloader_offset: int = 0x1000,
+    partition_table_bin: Optional[Path] = None,
+    partition_table_offset: int = 0x8000,
+    firmware_bin: Optional[Path] = None,
+    firmware_offset: int = 0x10000,
+    nvs_offset: int = 0x9000,
+    nvs_size: int = DEFAULT_PARTITION_SIZE,
+) -> FlashImageSpec:
+    """Resolve and validate prebuilt firmware binaries and offsets without invoking `idf.py build`."""
+    validate_nvs_partition_bounds(nvs_offset, nvs_size)
+
+    if build_dir is not None:
+        base_spec = parse_flasher_args(build_dir)
+        override_specs = [
+            ("bootloader", bootloader_bin, bootloader_offset),
+            ("partition-table", partition_table_bin, partition_table_offset),
+            ("app", firmware_bin, firmware_offset),
+        ]
+        removed_base_offsets = {
+            base_spec.core_offsets[section_name]
+            for section_name, override_path, _override_offset in override_specs
+            if override_path is not None and section_name in base_spec.core_offsets
+        }
+        segments: list[tuple[int, Path]] = [
+            (off, p) for off, p in base_spec.segments if off not in removed_base_offsets
+        ]
+        for section_name, override_path, override_offset in override_specs:
+            if override_path is None:
+                continue
+            label = "firmware" if section_name == "app" else section_name
+            segments.append((override_offset, validate_safe_binary_path(override_path, label)))
+        write_flash_args = list(base_spec.write_flash_args)
+        chip = base_spec.chip
+        before = base_spec.before
+        after = base_spec.after
+    elif bootloader_bin is not None or partition_table_bin is not None:
+        if bootloader_bin is None or partition_table_bin is None or firmware_bin is None:
+            raise ProvisioningError(
+                "Full-flash mode without --build-dir requires all three of "
+                "--bootloader-bin, --partition-table-bin, and --firmware-bin."
+            )
+        segments = [
+            (bootloader_offset, validate_safe_binary_path(bootloader_bin, "bootloader")),
+            (partition_table_offset, validate_safe_binary_path(partition_table_bin, "partition-table")),
+            (firmware_offset, validate_safe_binary_path(firmware_bin, "firmware")),
+        ]
+        write_flash_args = []
+        chip = "esp32"
+        before = None
+        after = None
+    elif firmware_bin is not None:
+        segments = [(firmware_offset, validate_safe_binary_path(firmware_bin, "firmware"))]
+        write_flash_args = []
+        chip = "esp32"
+        before = None
+        after = None
+    else:
+        return FlashImageSpec(segments=[], write_flash_args=[])
+
+    sorted_segments = validate_no_segment_overlaps(
+        segments,
+        reserved_ranges=[(nvs_offset, nvs_size, "NVS partition")],
+    )
+    return FlashImageSpec(
+        segments=sorted_segments,
+        write_flash_args=write_flash_args,
+        chip=chip,
+        before=before,
+        after=after,
+    )
+
+
 def mask_secret(secret_hex: str) -> str:
     """Mask key material for safe logging without secret leakage."""
     if not secret_hex or len(secret_hex) < 8:
@@ -89,15 +518,44 @@ def zeroize_memory(buf: bytearray | memoryview) -> None:
 
 
 def secure_wipe_file(file_path: Path) -> None:
-    """Securely overwrite file data with zeroes before deletion."""
+    """Securely overwrite regular file data with zeroes before deletion without following symlinks."""
     try:
-        if file_path.is_file():
-            size = file_path.stat().st_size
-            with open(file_path, "wb") as f:
-                f.write(b"\x00" * size)
-                f.flush()
-                os.fsync(f.fileno())
-            file_path.unlink()
+        if file_path.is_symlink():
+            logger.warning("Refusing to securely wipe symlink path %s", file_path)
+            return
+
+        flags = os.O_WRONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            fd = os.open(str(file_path), flags)
+        except FileNotFoundError:
+            return
+
+        is_regular = False
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                logger.warning("Refusing to securely wipe non-regular file %s", file_path)
+                return
+            is_regular = True
+            remaining = st.st_size
+            zero_chunk = b"\x00" * 65536
+            while remaining > 0:
+                to_write = zero_chunk if remaining >= len(zero_chunk) else zero_chunk[:remaining]
+                written = os.write(fd, to_write)
+                if written <= 0:
+                    raise OSError(f"Short write while wiping {file_path}")
+                remaining -= written
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+        if is_regular and not file_path.is_symlink():
+            try:
+                file_path.unlink()
+            except FileNotFoundError:
+                pass
     except OSError as exc:
         logger.warning("Failed secure wipe of file %s: %s", file_path, exc)
 
@@ -299,16 +757,43 @@ class ProvisioningConfig:
     keep_artifacts: bool = False
     nvs_gen_tool: Optional[str] = None
     esptool_path: Optional[str] = None
+    build_dir: Optional[Path] = None
+    bootloader_bin: Optional[Path] = None
+    bootloader_offset: int = 0x1000
+    partition_table_bin: Optional[Path] = None
+    partition_table_offset: int = 0x8000
+    force_reprovision: bool = False
+
+
+def format_esptool_cmd(tool: str) -> list[str]:
+    """Construct base argv prefix for an already-located esptool executable/script."""
+    if tool.endswith(".py"):
+        py_bin = Path(tool).parent / "python"
+        py_exec = str(py_bin) if py_bin.is_file() else sys.executable
+        return [py_exec, tool]
+    return [tool]
+
+
+def build_esptool_base_cmd(esptool_path: Optional[str] = None) -> list[str]:
+    """Locate esptool and construct base argv prefix without shell interpolation."""
+    return format_esptool_cmd(find_esptool_path(esptool_path))
 
 
 def read_chip_mac(port: str, baud: int, esptool_path: Optional[str] = None) -> str:
     """Read factory eFuse MAC from ESP32 using esptool.py."""
-    tool = find_esptool_path(esptool_path)
-    py_bin = Path(tool).parent / "python"
-    py_exec = str(py_bin) if py_bin.is_file() else sys.executable
-    cmd = [py_exec, tool, "--port", port, "--baud", str(baud), "read_mac"]
-    logger.info("Reading ESP32 eFuse MAC from port %s via esptool...", port)
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
+    clean_port = validate_serial_port(port)
+    cmd = build_esptool_base_cmd(esptool_path) + [
+        "--port",
+        clean_port,
+        "--baud",
+        str(baud),
+        "read_mac",
+    ]
+    logger.info("Reading ESP32 eFuse MAC from port %s via esptool...", clean_port)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
+    except subprocess.SubprocessError as exc:
+        raise ProvisioningError(f"esptool read_mac execution error: {exc}") from exc
     if proc.returncode != 0:
         raise ProvisioningError(
             f"esptool read_mac failed (exit code {proc.returncode}):\n{proc.stderr}\n{proc.stdout}"
@@ -316,38 +801,165 @@ def read_chip_mac(port: str, baud: int, esptool_path: Optional[str] = None) -> s
     return parse_mac_from_esptool_output(proc.stdout)
 
 
-def flash_device(
+def read_nvs_partition(
     port: str,
     baud: int,
     nvs_offset: int,
-    nvs_bin: Path,
+    nvs_size: int,
+    output_path: Path,
+    esptool_path: Optional[str] = None,
+    chip: str = "esp32",
+) -> None:
+    """Read raw NVS partition image from ESP32 flash via `esptool read_flash`."""
+    clean_port = validate_serial_port(port)
+    if chip not in ALLOWED_CHIPS:
+        raise ProvisioningError(f"Disallowed chip '{chip}' for esptool read_flash.")
+    if nvs_offset < 0 or nvs_size <= 0:
+        raise ProvisioningError(f"Invalid NVS read_flash range: offset=0x{nvs_offset:x}, size=0x{nvs_size:x}")
+    resolved_output = validate_safe_output_path(output_path, "read_flash output")
+
+    cmd = build_esptool_base_cmd(esptool_path) + [
+        "--chip",
+        chip,
+        "--port",
+        clean_port,
+        "--baud",
+        str(baud),
+        "read_flash",
+        hex(nvs_offset),
+        hex(nvs_size),
+        str(resolved_output),
+    ]
+    logger.info(
+        "Inspecting existing NVS partition on %s (offset=0x%x, size=0x%x)...",
+        clean_port,
+        nvs_offset,
+        nvs_size,
+    )
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+    except subprocess.SubprocessError as exc:
+        raise ProvisioningError(f"esptool read_flash execution error: {exc}") from exc
+    if proc.returncode != 0:
+        raise ProvisioningError(
+            f"esptool read_flash failed (exit code {proc.returncode}):\n{proc.stderr}\n{proc.stdout}"
+        )
+    if not resolved_output.is_file() or resolved_output.stat().st_size != nvs_size:
+        actual = resolved_output.stat().st_size if resolved_output.is_file() else 0
+        raise ProvisioningError(
+            f"esptool read_flash produced incomplete NVS dump: expected {nvs_size} bytes, got {actual}."
+        )
+    os.chmod(resolved_output, 0o600)
+
+
+def inspect_device_nvs_sec(
+    port: str,
+    baud: int,
+    nvs_offset: int,
+    nvs_size: int,
+    esptool_path: Optional[str] = None,
+    chip: str = "esp32",
+) -> NVSSecInspectionResult:
+    """Read back and inspect the device NVS partition while zeroizing and wiping temporary data."""
+    tmp_dir_obj = tempfile.TemporaryDirectory(prefix="nvs_readback_")
+    os.chmod(tmp_dir_obj.name, 0o700)
+    dump_path = Path(tmp_dir_obj.name) / "nvs_readback.bin"
+    raw_buf: Optional[bytearray] = None
+    try:
+        read_nvs_partition(
+            port=port,
+            baud=baud,
+            nvs_offset=nvs_offset,
+            nvs_size=nvs_size,
+            output_path=dump_path,
+            esptool_path=esptool_path,
+            chip=chip,
+        )
+        raw_buf = bytearray(nvs_size)
+        with open(dump_path, "rb") as dump_file:
+            bytes_read = dump_file.readinto(raw_buf)
+            trailing = dump_file.read(1)
+        if bytes_read != nvs_size or trailing:
+            raise ProvisioningError(
+                f"Unexpected NVS readback size for '{dump_path.name}': expected {nvs_size} bytes, got {bytes_read}"
+                + (" (plus trailing bytes)" if trailing else "")
+                + "."
+            )
+        return inspect_nvs_sec_partition(raw_buf)
+    finally:
+        if raw_buf is not None:
+            zeroize_memory(raw_buf)
+        secure_wipe_file(dump_path)
+        try:
+            tmp_dir_obj.cleanup()
+        except OSError:
+            pass
+
+
+def flash_device(
+    port: str,
+    baud: int,
+    nvs_offset: Optional[int] = None,
+    nvs_bin: Optional[Path] = None,
     firmware_offset: Optional[int] = None,
     firmware_bin: Optional[Path] = None,
     esptool_path: Optional[str] = None,
+    flash_segments: Optional[list[tuple[int, Path]]] = None,
+    write_flash_args: Optional[list[str]] = None,
+    chip: str = "esp32",
+    before: Optional[str] = None,
+    after: Optional[str] = None,
 ) -> None:
-    """Flash credentials NVS partition and optional firmware binary via esptool.py."""
-    tool = find_esptool_path(esptool_path)
-    py_bin = Path(tool).parent / "python"
-    py_exec = str(py_bin) if py_bin.is_file() else sys.executable
-    cmd = [
-        py_exec,
-        tool,
-        "--port",
-        port,
-        "--baud",
-        str(baud),
-        "write_flash",
-        hex(nvs_offset),
-        str(nvs_bin),
-    ]
+    """Flash NVS partition and/or prebuilt firmware segments in a single `esptool write_flash` call."""
+    clean_port = validate_serial_port(port)
+    if chip not in ALLOWED_CHIPS:
+        raise ProvisioningError(f"Disallowed chip '{chip}' for esptool write_flash.")
+    if before is not None and before not in ALLOWED_BEFORE_MODES:
+        raise ProvisioningError(f"Disallowed before mode '{before}' for esptool write_flash.")
+    if after is not None and after not in ALLOWED_AFTER_MODES:
+        raise ProvisioningError(f"Disallowed after mode '{after}' for esptool write_flash.")
 
-    if firmware_bin:
-        if not firmware_bin.is_file():
-            raise ProvisioningError(f"Firmware binary not found: {firmware_bin}")
-        cmd.extend([hex(firmware_offset or 0x10000), str(firmware_bin)])
+    validated_wf_args = _validate_write_flash_args(write_flash_args) if write_flash_args else []
+
+    segments: list[tuple[int, Path]] = []
+    if flash_segments:
+        for seg_off, seg_path in flash_segments:
+            segments.append((seg_off, validate_safe_binary_path(seg_path, "flash segment")))
+    if nvs_bin is not None:
+        if nvs_offset is None:
+            raise ProvisioningError("nvs_offset is required when nvs_bin is provided.")
+        resolved_nvs = validate_safe_binary_path(nvs_bin, "NVS", reject_symlink=True)
+        segments.append((nvs_offset, resolved_nvs))
+
+    if firmware_bin is not None:
+        resolved_fw = validate_safe_binary_path(firmware_bin, "firmware")
+        fw_off = firmware_offset if firmware_offset is not None else 0x10000
+        already_present = any(off == fw_off and p.resolve() == resolved_fw for off, p in segments)
+        if not already_present:
+            segments.append((fw_off, resolved_fw))
+
+    if not segments:
+        raise ProvisioningError("No flash segments specified for esptool write_flash.")
+
+    sorted_segments = validate_no_segment_overlaps(segments)
+
+    cmd = build_esptool_base_cmd(esptool_path)
+    cmd.extend(["--chip", chip, "--port", clean_port, "--baud", str(baud)])
+    if before:
+        cmd.extend(["--before", before])
+    if after:
+        cmd.extend(["--after", after])
+    cmd.append("write_flash")
+    if validated_wf_args:
+        cmd.extend(validated_wf_args)
+    for off, seg_path in sorted_segments:
+        cmd.extend([hex(off), str(seg_path.resolve())])
 
     logger.info("Executing esptool flashing command: %s", " ".join(cmd))
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
+    except subprocess.SubprocessError as exc:
+        raise ProvisioningError(f"esptool write_flash execution error: {exc}") from exc
     if proc.returncode != 0:
         raise ProvisioningError(
             f"esptool write_flash failed (exit code {proc.returncode}):\n{proc.stderr}\n{proc.stdout}"
@@ -356,14 +968,94 @@ def flash_device(
 
 
 def run_provisioning(config: ProvisioningConfig) -> int:
-    """Execute complete provisioning and flashing lifecycle."""
+    """Execute complete provisioning and flashing lifecycle with DEC-SEC-06 protection."""
     temp_dir_obj: Optional[tempfile.TemporaryDirectory] = None
     created_files: list[Path] = []
     k_join_raw: Optional[bytearray] = None
     k_beacon_raw: Optional[bytearray] = None
 
     try:
-        # 1. Acquire Target MAC Address
+        # 0. Resolve and validate prebuilt full-flash images and --outdir fail-closed first
+        validated_outdir: Optional[Path] = None
+        if config.outdir is not None:
+            validated_outdir = validate_safe_output_path(Path(config.outdir), "--outdir")
+            if validated_outdir.exists() and not validated_outdir.is_dir():
+                raise ProvisioningError(f"Invalid --outdir '{validated_outdir}': path exists and is not a directory.")
+
+        flash_spec = resolve_full_flash_images(
+            build_dir=config.build_dir,
+            bootloader_bin=config.bootloader_bin,
+            bootloader_offset=config.bootloader_offset,
+            partition_table_bin=config.partition_table_bin,
+            partition_table_offset=config.partition_table_offset,
+            firmware_bin=config.firmware_bin,
+            firmware_offset=config.firmware_offset,
+            nvs_offset=config.nvs_partition_offset,
+            nvs_size=config.nvs_partition_size,
+        )
+
+        # 1. Hardware Protection Gate (DEC-SEC-06): never overwrite existing nvs_sec unless forced
+        clean_port: Optional[str] = None
+        if not config.dry_run:
+            clean_port = validate_serial_port(config.port)
+            if not config.force_reprovision:
+                inspection = inspect_device_nvs_sec(
+                    port=clean_port,
+                    baud=config.baud,
+                    nvs_offset=config.nvs_partition_offset,
+                    nvs_size=config.nvs_partition_size,
+                    esptool_path=config.esptool_path,
+                    chip=flash_spec.chip,
+                )
+                if inspection.corrupt_or_unrecognized:
+                    raise ProvisioningError(
+                        "NVS partition contains non-empty unrecognized/corrupt data; "
+                        "refusing to overwrite without --force-reprovision."
+                    )
+                if inspection.has_nvs_sec_namespace and not inspection.has_valid_k_join:
+                    raise ProvisioningError(
+                        "Existing 'nvs_sec' namespace detected without a valid non-zero K_JOIN; "
+                        "refusing to overwrite potential monotonic JOIN_COUNTER without --force-reprovision (DEC-SEC-06)."
+                    )
+                if inspection.has_node_join_counter and not inspection.is_provisioned:
+                    raise ProvisioningError(
+                        f"Existing monotonic 'node_join:join_ctr' ({inspection.node_join_counter}) detected "
+                        "without valid 'nvs_sec'; refusing to overwrite without --force-reprovision (DEC-SEC-06)."
+                    )
+                if inspection.is_provisioned:
+                    logger.info(
+                        "Existing valid nvs_sec detected on %s (device_mac=%s, join_counter=%s, k_beacon_present=%s). "
+                        "Preserving K_JOIN and monotonic JOIN_COUNTER (DEC-SEC-06); skipping re-provisioning.",
+                        clean_port,
+                        inspection.device_mac or "unknown",
+                        inspection.join_counter if inspection.join_counter is not None else "unknown",
+                        inspection.has_k_beacon,
+                    )
+                    if flash_spec.segments:
+                        flash_device(
+                            port=clean_port,
+                            baud=config.baud,
+                            nvs_offset=None,
+                            nvs_bin=None,
+                            esptool_path=config.esptool_path,
+                            flash_segments=flash_spec.segments,
+                            write_flash_args=flash_spec.write_flash_args,
+                            chip=flash_spec.chip,
+                            before=flash_spec.before,
+                            after=flash_spec.after,
+                        )
+                        logger.info("Firmware-only full flash completed while preserving existing nvs_sec.")
+                    else:
+                        logger.info("Existing nvs_sec preserved; no firmware binaries requested to flash.")
+                    return EXIT_SUCCESS
+            else:
+                logger.warning(
+                    "--force-reprovision enabled: existing nvs_sec credentials and monotonic JOIN_COUNTER "
+                    "will be overwritten on %s.",
+                    clean_port,
+                )
+
+        # 2. Acquire Target MAC Address
         if config.mac:
             target_mac = validate_mac(config.mac)
             logger.info("Using user-specified target MAC: %s", target_mac)
@@ -371,12 +1063,11 @@ def run_provisioning(config: ProvisioningConfig) -> int:
             target_mac = generate_synthetic_mac()
             logger.info("[DRY-RUN] Generated simulated test MAC: %s", target_mac)
         else:
-            if not config.port:
-                raise ProvisioningError("Serial --port is required when --mac is omitted in hardware flashing mode.")
-            target_mac = read_chip_mac(config.port, config.baud, config.esptool_path)
+            assert clean_port is not None
+            target_mac = read_chip_mac(clean_port, config.baud, config.esptool_path)
             logger.info("Successfully read chip eFuse MAC: %s", target_mac)
 
-        # 2. Generate CSPRNG Cryptographic Keys
+        # 3. Generate CSPRNG Cryptographic Keys
         k_join_raw = generate_csprng_key_bytes()
         k_join_hex = bytes(k_join_raw).hex()
 
@@ -395,7 +1086,7 @@ def run_provisioning(config: ProvisioningConfig) -> int:
             mask_secret(k_beacon_hex),
         )
 
-        # 3. Register Identity and K_JOIN with Backend
+        # 4. Register Identity and K_JOIN with Backend
         if not config.skip_backend:
             register_device_with_backend(
                 backend_url=config.backend_url,
@@ -411,19 +1102,25 @@ def run_provisioning(config: ProvisioningConfig) -> int:
         else:
             logger.info("[DRY-RUN] Backend registration skipped (--skip-backend).")
 
-        # 4. Prepare Workspace Directory for NVS Synthesis
-        if config.outdir:
-            work_dir = Path(config.outdir)
-            work_dir.mkdir(parents=True, exist_ok=True)
+        # 5. Prepare Workspace Directory for NVS Synthesis
+        if validated_outdir is not None:
+            work_dir = validated_outdir
+            work_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(work_dir, 0o700)
         else:
             temp_dir_obj = tempfile.TemporaryDirectory(prefix="nvs_prov_")
+            os.chmod(temp_dir_obj.name, 0o700)
             work_dir = Path(temp_dir_obj.name)
 
         nvs_csv_path = work_dir / f"nvs_sec_{target_mac}.csv"
         nvs_bin_path = work_dir / f"nvs_credentials_{target_mac}.bin"
+        if nvs_csv_path.is_symlink() or nvs_bin_path.is_symlink():
+            raise ProvisioningError(
+                f"Refusing to overwrite pre-existing symlink artifact path in '{work_dir}'."
+            )
         created_files.extend([nvs_csv_path, nvs_bin_path])
 
-        # 5. Synthesize NVS Partition Binary (ESP-IDF v6.1 Format)
+        # 6. Synthesize NVS Partition Binary (ESP-IDF v6.1 Format)
         logger.info(
             "Synthesizing NVS partition (size=0x%x) to %s...",
             config.nvs_partition_size,
@@ -440,33 +1137,44 @@ def run_provisioning(config: ProvisioningConfig) -> int:
             use_external_tool=bool(config.nvs_gen_tool),
             nvs_tool_path=config.nvs_gen_tool,
         )
+        if nvs_bin_path.is_file():
+            os.chmod(nvs_bin_path, 0o600)
+        if nvs_csv_path.is_file():
+            os.chmod(nvs_csv_path, 0o600)
         logger.info("NVS credentials binary partition created (%d bytes).", nvs_bin_path.stat().st_size)
 
-        # 6. Flash Device or Simulate Flash
+        # 7. Flash Device or Simulate Flash
         if config.dry_run:
             logger.info(
                 "[DRY-RUN] Flashing simulated: NVS partition (offset=0x%x, size=0x%x)",
                 config.nvs_partition_offset,
                 config.nvs_partition_size,
             )
-            if config.firmware_bin:
+            for seg_offset, seg_path in flash_spec.segments:
                 logger.info(
                     "[DRY-RUN] Flashing simulated: Firmware binary %s at offset 0x%x",
-                    config.firmware_bin,
-                    config.firmware_offset,
+                    seg_path,
+                    seg_offset,
+                )
+            if flash_spec.write_flash_args:
+                logger.info(
+                    "[DRY-RUN] Validated esptool write_flash_args: %s",
+                    " ".join(flash_spec.write_flash_args),
                 )
             logger.info("[DRY-RUN] Provisioning cycle completed successfully.")
         else:
-            if not config.port:
-                raise ProvisioningError("Serial --port is required for hardware flashing.")
+            assert clean_port is not None
             flash_device(
-                port=config.port,
+                port=clean_port,
                 baud=config.baud,
                 nvs_offset=config.nvs_partition_offset,
                 nvs_bin=nvs_bin_path,
-                firmware_offset=config.firmware_offset,
-                firmware_bin=config.firmware_bin,
                 esptool_path=config.esptool_path,
+                flash_segments=flash_spec.segments,
+                write_flash_args=flash_spec.write_flash_args,
+                chip=flash_spec.chip,
+                before=flash_spec.before,
+                after=flash_spec.after,
             )
             logger.info("Hardware provisioning and flashing completed successfully for MAC=%s.", target_mac)
 
@@ -481,13 +1189,13 @@ def run_provisioning(config: ProvisioningConfig) -> int:
         return EXIT_ERROR
 
     finally:
-        # 7. Secure Memory Zeroization
+        # 8. Secure Memory Zeroization
         if k_join_raw is not None:
             zeroize_memory(k_join_raw)
         if k_beacon_raw is not None:
             zeroize_memory(k_beacon_raw)
 
-        # 8. Secure Disk Cleanup
+        # 9. Secure Disk Cleanup
         if not config.keep_artifacts:
             for file_path in created_files:
                 secure_wipe_file(file_path)
@@ -500,12 +1208,8 @@ def run_provisioning(config: ProvisioningConfig) -> int:
             logger.info("Retaining generated provisioning artifacts in: %s", created_files)
 
 
-def build_parser() -> argparse.ArgumentParser:
-    """Construct command-line argument parser."""
-    parser = argparse.ArgumentParser(
-        description="Factory Flashing & NVS K_JOIN Provisioning CLI Tool for LoRa TDMA Nodes",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
-    )
+def add_node_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    """Register Sensor Node flashing and NVS K_JOIN provisioning CLI arguments."""
     # Target Hardware Flashing
     parser.add_argument("--port", type=str, default=None, help="Serial port path (e.g. /dev/ttyUSB0 or COM3)")
     parser.add_argument("--baud", type=int, default=460800, help="Serial flashing baud rate")
@@ -514,6 +1218,36 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Target 12-hex MAC address (if omitted, read from chip eFuse via esptool)",
+    )
+    parser.add_argument(
+        "--build-dir",
+        type=Path,
+        default=None,
+        help="Path to prebuilt ESP-IDF build/ directory containing flasher_args.json (never runs idf.py build)",
+    )
+    parser.add_argument(
+        "--bootloader-bin",
+        type=Path,
+        default=None,
+        help="Optional path to prebuilt bootloader.bin for full-flash",
+    )
+    parser.add_argument(
+        "--bootloader-offset",
+        type=lambda x: int(x, 0),
+        default=0x1000,
+        help="Flash offset for bootloader.bin",
+    )
+    parser.add_argument(
+        "--partition-table-bin",
+        type=Path,
+        default=None,
+        help="Optional path to prebuilt partition-table.bin for full-flash",
+    )
+    parser.add_argument(
+        "--partition-table-offset",
+        type=lambda x: int(x, 0),
+        default=0x8000,
+        help="Flash offset for partition-table.bin",
     )
     parser.add_argument(
         "--firmware-bin",
@@ -538,6 +1272,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=lambda x: int(x, 0),
         default=DEFAULT_PARTITION_SIZE,
         help="Size of NVS credentials partition in bytes (multiple of 4096)",
+    )
+    parser.add_argument(
+        "--force-reprovision",
+        action="store_true",
+        help="Explicitly overwrite existing nvs_sec K_JOIN and monotonic JOIN_COUNTER (DEC-SEC-06 override)",
     )
 
     # Backend REST API Parameters
@@ -610,15 +1349,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional path to custom esptool.py executable",
     )
-
     return parser
 
 
-def main(argv: Optional[list[str]] = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
+def build_parser() -> argparse.ArgumentParser:
+    """Construct command-line argument parser."""
+    parser = argparse.ArgumentParser(
+        description="Factory Flashing & NVS K_JOIN Provisioning CLI Tool for LoRa Sensor Nodes",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    return add_node_arguments(parser)
 
-    config = ProvisioningConfig(
+
+def config_from_args(args: argparse.Namespace) -> ProvisioningConfig:
+    """Convert parsed CLI namespace into ProvisioningConfig."""
+    return ProvisioningConfig(
         port=args.port,
         baud=args.baud,
         backend_url=args.backend_url,
@@ -640,9 +1385,19 @@ def main(argv: Optional[list[str]] = None) -> int:
         keep_artifacts=args.keep_artifacts,
         nvs_gen_tool=args.nvs_gen_tool,
         esptool_path=args.esptool_path,
+        build_dir=args.build_dir,
+        bootloader_bin=args.bootloader_bin,
+        bootloader_offset=args.bootloader_offset,
+        partition_table_bin=args.partition_table_bin,
+        partition_table_offset=args.partition_table_offset,
+        force_reprovision=args.force_reprovision,
     )
 
-    return run_provisioning(config)
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return run_provisioning(config_from_args(args))
 
 
 if __name__ == "__main__":

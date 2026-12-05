@@ -1,6 +1,7 @@
 #include "gateway_liveness.h"
 
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <string.h>
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -18,19 +19,21 @@ static esp_timer_handle_t s_nodes_liveness_timer = NULL;
 
 static bool s_node_alive[MAX_LORA_TRACKED_NODES + 1] = {false};
 static uint32_t s_node_last_seen_s[MAX_LORA_TRACKED_NODES + 1] = {0};
-static uint32_t s_rx_events_total = 0;
+static _Atomic uint32_t s_rx_events_total = 0U;
+static _Atomic bool s_radio_faulted = false;
 
 esp_err_t gateway_liveness_init(void)
 {
     memset(s_node_alive, 0, sizeof(s_node_alive));
     memset(s_node_last_seen_s, 0, sizeof(s_node_last_seen_s));
-    s_rx_events_total = 0;
+    atomic_store_explicit(&s_rx_events_total, 0U, memory_order_release);
+    atomic_store_explicit(&s_radio_faulted, false, memory_order_release);
     return ESP_OK;
 }
 
 void gateway_liveness_record_event(uint8_t node_id)
 {
-    s_rx_events_total++;
+    (void)atomic_fetch_add_explicit(&s_rx_events_total, 1U, memory_order_relaxed);
     gateway_liveness_record_node_alive(node_id);
 }
 
@@ -44,7 +47,28 @@ void gateway_liveness_record_node_alive(uint8_t node_id)
 
 uint32_t gateway_liveness_get_rx_events_total(void)
 {
-    return s_rx_events_total;
+    return atomic_load_explicit(&s_rx_events_total, memory_order_acquire);
+}
+
+bool gateway_liveness_is_radio_ok(void)
+{
+    return !atomic_load_explicit(&s_radio_faulted, memory_order_acquire);
+}
+
+void gateway_liveness_set_radio_fault(bool faulted)
+{
+    bool prev_faulted = atomic_exchange_explicit(&s_radio_faulted, faulted, memory_order_acq_rel);
+    if (faulted) {
+        ESP_LOGE(TAG, "[LIVENESS] Gateway LoRa radio fault asserted (lora_ok=0)");
+        if (gateway_transport_is_connected()) {
+            gateway_heartbeat_timer_cb(NULL);
+        }
+    } else if (prev_faulted) {
+        ESP_LOGI(TAG, "[LIVENESS] Gateway LoRa radio fault cleared (lora_ok=1)");
+        if (gateway_transport_is_connected()) {
+            gateway_heartbeat_timer_cb(NULL);
+        }
+    }
 }
 
 void gateway_heartbeat_timer_cb(void *arg)
@@ -54,18 +78,19 @@ void gateway_heartbeat_timer_cb(void *arg)
         return;
     }
 
+    uint8_t flags = (uint8_t)(0x02U | (gateway_liveness_is_radio_ok() ? 0x01U : 0x00U));
     gateway_heartbeat_pkt_t hb = {
         .type = HEARTBEAT_TYPE_GATEWAY,
-        .flags = 0x01 | 0x02, /* bit 0: lora_ok, bit 1: is_active */
+        .flags = flags, /* bit 0: lora_ok, bit 1: is_active */
         .wifi_rssi = gateway_transport_get_wifi_rssi(),
         .reserved = 0x00,
         .uptime_s = (uint32_t)(esp_timer_get_time() / 1000000ULL),
         .free_heap_bytes = (uint32_t)esp_get_free_heap_size(),
-        .rx_events_count = s_rx_events_total,
+        .rx_events_count = atomic_load_explicit(&s_rx_events_total, memory_order_acquire),
     };
     (void)gateway_transport_publish_heartbeat((const uint8_t *)&hb, sizeof(hb));
-    ESP_LOGD(TAG, "[HEARTBEAT] Published Gateway Heartbeat (uptime=%" PRIu32 "s, heap=%" PRIu32 "B, rssi=%d)",
-             hb.uptime_s, hb.free_heap_bytes, hb.wifi_rssi);
+    ESP_LOGD(TAG, "[HEARTBEAT] Published Gateway Heartbeat (flags=0x%02X, uptime=%" PRIu32 "s, heap=%" PRIu32 "B, rssi=%d)",
+             hb.flags, hb.uptime_s, hb.free_heap_bytes, hb.wifi_rssi);
 }
 
 void gateway_liveness_on_transport_connection_status(bool connected)

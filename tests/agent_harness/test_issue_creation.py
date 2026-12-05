@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -442,6 +443,88 @@ class IssueCreationConformanceTests(unittest.TestCase):
                     )
                     self.assertEqual(res["status"], "BLOCKED_CODEGRAPH")
                     self.assertEqual(res["sync_calls"], 0)
+
+    def test_pre_proposal_placement_verification_gate_markers_and_links(self):
+        required_markers = (
+            "Pre-Proposal Placement Verification Gate",
+            "Placement Verification Table",
+            "CPL-001..008",
+            "CPL-008",
+            "GPL-001..008",
+            "GPL-005",
+            "AR-003..004",
+            "GGS-003",
+            "NEW_FILES: NONE",
+            "EXCEPTION_REQUIRES_OWNER_APPROVAL",
+            "clients/web-dashboard/package.json",
+            "tests/*.test.ts",
+        )
+        link_re = re.compile(r"\[[^\]]+\]\(([^)#\s]+)(?:#[^)\s]+)?\)")
+        target_docs = (
+            ".agents/agents/harness-issue-creator.md",
+            "docs/agent_harness/workflows/harness-issue-creation.md",
+        )
+        for rel in target_docs:
+            doc_path = REPO_ROOT / rel
+            content = doc_path.read_text(encoding="utf-8")
+            with self.subTest(doc=rel):
+                for marker in required_markers:
+                    self.assertIn(marker, content)
+                for target in link_re.findall(content):
+                    if target.startswith(("http://", "https://", "mailto:")):
+                        continue
+                    resolved = (doc_path.parent / target).resolve()
+                    self.assertTrue(
+                        resolved.exists(),
+                        f"Broken relative link in {rel}: {target} -> {resolved}",
+                    )
+
+        # Preserve frontmatter allowlist and 3-command separation in agent spec.
+        agent_text = (REPO_ROOT / ".agents/agents/harness-issue-creator.md").read_text(encoding="utf-8")
+        frontmatter = load_agent_frontmatter(agent_text)
+        self.assertEqual(frontmatter.get("tools"), ["run_command", "view_file"])
+        self.assertEqual(validate_tool_allowlist(frontmatter), {"run_command", "view_file"})
+        for cmd in ("Tạo Issue, yêu cầu: ...", "Chạy Issue #N", "Nghiệm thu PR #N"):
+            self.assertIn(cmd, agent_text)
+
+    def test_issue_creation_sop_placement_table_examples_and_honesty_matrix(self):
+        sop_text = (REPO_ROOT / "docs/agent_harness/workflows/harness-issue-creation.md").read_text(
+            encoding="utf-8"
+        )
+        for expected in (
+            "Proposed Path",
+            "Existing Owner Checked",
+            "Companion Test Location",
+            "tests/unit/test_<new>.c (NEW)",
+            "firmware/<app>/components/<owner>/test/test_<owner>.c (NEW)",
+            "firmware/components/<owner>/test/test_<owner>.c (NEW)",
+            "backend-go/internal/utils/helpers.go (NEW)",
+            "backend-go/internal/<owner>/",
+            "Deterministic offline unit check",
+            "SUPERVISED_ONLY",
+            "not OS-sandboxed or mechanically enforced by `scope.py`",
+        ):
+            self.assertIn(expected, sop_text)
+
+    def test_scope_py_accepts_cpl008_gpl005_and_legacy_test_paths(self):
+        issue_body = (
+            "## Target Directories (allowed paths)\n"
+            "- `firmware/node/components/sx1276_driver/test/test_sx1276_driver.c` (NEW)\n"
+            "- `firmware/components/lora_codec/test/test_lora_codec.c` (NEW)\n"
+            "- `backend-go/internal/ingest/parser_test.go` (NEW)\n"
+            "- `tests/unit/test_legacy_mac.c`\n\n"
+            "## Acceptance Criteria\n"
+            "- [ ] Verified offline.\n"
+        )
+        self.assertEqual(
+            parse_allowed_paths(issue_body),
+            (
+                "firmware/node/components/sx1276_driver/test/test_sx1276_driver.c",
+                "firmware/components/lora_codec/test/test_lora_codec.c",
+                "backend-go/internal/ingest/parser_test.go",
+                "tests/unit/test_legacy_mac.c",
+            ),
+        )
 
 
 if __name__ == "__main__":

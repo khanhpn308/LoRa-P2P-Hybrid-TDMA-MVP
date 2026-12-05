@@ -302,3 +302,39 @@ export interface PageResponse<T> {
   items: T[];
   next_cursor: string | null;
 }
+
+// ==========================================
+// 10. ADMIN RF Test-Mode Contracts (Issue #491)
+// ==========================================
+
+export type TestModeStatus = "IDLE" | "RUNNING" | "COMPLETED";
+
+export interface TestModeNodeTarget {
+  gateway_id: string;
+  node_id: number;
+}
+
+export interface TestModeStartRequest {
+  nodes: TestModeNodeTarget[];
+}
+
+export interface TestModeNodeStats {
+  gateway_id: string;
+  node_id: number;
+  received_packets: number;
+  expected_packets: number;
+  avg_rssi_dbm: number | null;
+  avg_snr_db: number | null;
+  completion_rate: number | null;
+}
+
+export interface TestModeStatusResponse {
+  session_id: string | null;
+  status: TestModeStatus;
+  duration_seconds: number;
+  remaining_seconds: number;
+  expected_packets_per_node: number;
+  started_at: string | null;
+  ends_at: string | null;
+  nodes: TestModeNodeStats[];
+}

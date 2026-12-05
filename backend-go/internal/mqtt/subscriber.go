@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -20,7 +21,11 @@ import (
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/presence"
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/realtime"
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/storage"
+	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/testmode"
 )
+
+// ErrMQTTNotConnected indicates the MQTT client is uninitialized or disconnected from the broker.
+var ErrMQTTNotConnected = errors.New("MQTT client is not connected")
 
 var (
 	statusTopicPattern    = regexp.MustCompile(`^iot/v1/gw/([A-Za-z0-9_-]{1,32})/uplink/status$`)
@@ -102,6 +107,8 @@ type GatewayStatusSubscriber struct {
 	joinReqStore    storage.JoinRequestStorage
 	presenceTracker *presence.Tracker
 	rfTracker       *presence.RFTracker
+	testModeTracker *testmode.SessionTracker
+	clock           func() time.Time
 	rfLogLimiter    RateLimiter
 	hub             RealtimeBroadcaster
 	brokerURI       string
@@ -148,6 +155,29 @@ func NewGatewayStatusSubscriber(
 		}
 	}
 	return sub
+}
+
+// WithTestModeTracker attaches a shared testmode.SessionTracker to record uplink test packets.
+func WithTestModeTracker(tracker *testmode.SessionTracker) SubscriberOption {
+	return func(s *GatewayStatusSubscriber) {
+		s.testModeTracker = tracker
+	}
+}
+
+// WithClock overrides the wall clock used when timestamping incoming uplink packets (for deterministic tests).
+func WithClock(clock func() time.Time) SubscriberOption {
+	return func(s *GatewayStatusSubscriber) {
+		if clock != nil {
+			s.clock = clock
+		}
+	}
+}
+
+func (s *GatewayStatusSubscriber) nowUTC() time.Time {
+	if s.clock != nil {
+		return s.clock().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // RFTracker returns the active RFTracker instance.
@@ -395,10 +425,12 @@ func (s *GatewayStatusSubscriber) handleAlertMessage(client paho.Client, msg pah
 		return
 	}
 
-	now := time.Now().UTC()
+	now := s.nowUTC()
 	seqStr := fmt.Sprintf("%d", now.UnixNano())
+	hasExplicitEventSeq := false
 	if es, ok := wire["event_seq"].(string); ok && es != "" {
 		seqStr = es
+		hasExplicitEventSeq = true
 	}
 	epochStr := "00000000-0000-0000-0000-000000000001"
 	if ep, ok := wire["gateway_epoch"].(string); ok && ep != "" {
@@ -477,8 +509,19 @@ func (s *GatewayStatusSubscriber) handleAlertMessage(client paho.Client, msg pah
 	}
 
 	// Ingest optional RF metrics from alert envelope (Issue #392 / #393)
+	var testRSSI *float64
+	var testSNR *float64
 	if rfRaw, ok := wire["rf"].(map[string]interface{}); ok && rfRaw != nil {
 		s.ingestAlertRF(gwID, nodeID, rfRaw, epochStr, seqStr)
+		testRSSI, testSNR = extractAlertRFValues(rfRaw)
+	}
+	isBuffered, _ := wire["buffered"].(bool)
+	if s.testModeTracker != nil && !isBuffered {
+		if hasExplicitEventSeq {
+			s.testModeTracker.RecordPacketWithKey(gwID, nodeID, eventID, testRSSI, testSNR, now)
+		} else if !msg.Duplicate() {
+			s.testModeTracker.RecordPacket(gwID, nodeID, testRSSI, testSNR, now)
+		}
 	}
 
 	if s.eventStore != nil {
@@ -774,6 +817,56 @@ func (s *GatewayStatusSubscriber) PublishNodeRevoke(ctx context.Context, gateway
 
 	log.Printf("[MQTT Downlink] Successfully published node revoke to %s: %s", topic, string(payloadBytes))
 	return nil
+}
+
+// PublishTestMode publishes the exact 1-byte raw binary [0x53] test-mode downlink command
+// to iot/v1/gw/{gateway_id}/downlink/test-mode with QoS 1 and Retain=false.
+func (s *GatewayStatusSubscriber) PublishTestMode(ctx context.Context, gatewayID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	topic, err := BuildDownlinkTestModeTopic(gatewayID)
+	if err != nil {
+		return err
+	}
+
+	if s.client == nil || !s.client.IsConnected() {
+		return ErrMQTTNotConnected
+	}
+
+	payload := []byte{TestModePayloadByte}
+	token := s.client.Publish(topic, 1, false, payload)
+	select {
+	case <-token.Done():
+		if err := token.Error(); err != nil {
+			return fmt.Errorf("publish test mode to %s: %w", gatewayID, err)
+		}
+		log.Printf("[MQTT Downlink] Successfully published test-mode [0x%02X] to %s", TestModePayloadByte, topic)
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func extractAlertRFValues(rfMap map[string]interface{}) (*float64, *float64) {
+	var rssiPtr *float64
+	if raw, ok := rfMap["rssi_dbm"]; ok {
+		if v, ok := raw.(float64); ok && !math.IsNaN(v) && !math.IsInf(v, 0) {
+			val := v
+			rssiPtr = &val
+		}
+	}
+
+	var snrPtr *float64
+	if raw, ok := rfMap["snr_db"]; ok {
+		if v, ok := raw.(float64); ok && !math.IsNaN(v) && !math.IsInf(v, 0) {
+			val := v
+			snrPtr = &val
+		}
+	}
+
+	return rssiPtr, snrPtr
 }
 
 // Stop closes the subscriber connection.

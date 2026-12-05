@@ -27,6 +27,8 @@ tags:
     name: "audit"
   -
     name: "provisioning"
+  -
+    name: "test-mode"
 paths:
   "/healthz":
     get:
@@ -483,6 +485,60 @@ paths:
           "$ref": "#/components/responses/NotFound"
         "409":
           "$ref": "#/components/responses/Conflict"
+  "/api/v1/admin/test-mode/start":
+    post:
+      operationId: "admin_test_mode_start"
+      summary: "Start an ADMIN RF test-mode session for selected nodes"
+      description: "Starts a single active in-memory test-mode session (duration = N * 5 seconds, expected = 100 packets per node) and publishes exact 1-byte raw binary [0x53] downlink to each unique target gateway. Restricted to ADMIN."
+      tags:
+        - "test-mode"
+      x-roles:
+        - "ADMIN"
+      requestBody:
+        required: true
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/TestModeStartRequest"
+      responses:
+        "200":
+          description: "Test-mode session started"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/TestModeStatusResponse"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "409":
+          "$ref": "#/components/responses/Conflict"
+        "502":
+          "$ref": "#/components/responses/BadGateway"
+        "503":
+          "$ref": "#/components/responses/Unavailable"
+  "/api/v1/admin/test-mode/status":
+    get:
+      operationId: "admin_test_mode_status"
+      summary: "Get current or last completed ADMIN test-mode session status"
+      description: "Returns IDLE, RUNNING (completion_rate null), or COMPLETED (completion_rate = received_packets / 100.0) snapshot. Restricted to ADMIN."
+      tags:
+        - "test-mode"
+      x-roles:
+        - "ADMIN"
+      responses:
+        "200":
+          description: "Current test-mode session snapshot"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/TestModeStatusResponse"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
 components:
   securitySchemes:
     bearerAuth:
@@ -1352,7 +1408,122 @@ components:
           type: "string"
           format: "date-time"
           example: "2026-11-08T00:00:00Z"
+    TestModeNodeTarget:
+      type: "object"
+      additionalProperties: false
+      required:
+        - "gateway_id"
+        - "node_id"
+      properties:
+        gateway_id:
+          type: "string"
+          pattern: "^[A-Za-z0-9_-]{1,32}$"
+        node_id:
+          type: "integer"
+          minimum: 1
+          maximum: 254
+    TestModeStartRequest:
+      type: "object"
+      additionalProperties: false
+      required:
+        - "nodes"
+      properties:
+        nodes:
+          type: "array"
+          minItems: 1
+          maxItems: 254
+          items:
+            "$ref": "#/components/schemas/TestModeNodeTarget"
+    TestModeNodeStats:
+      type: "object"
+      additionalProperties: false
+      required:
+        - "gateway_id"
+        - "node_id"
+        - "received_packets"
+        - "expected_packets"
+        - "avg_rssi_dbm"
+        - "avg_snr_db"
+        - "completion_rate"
+      properties:
+        gateway_id:
+          type: "string"
+          pattern: "^[A-Za-z0-9_-]{1,32}$"
+        node_id:
+          type: "integer"
+          minimum: 1
+          maximum: 254
+        received_packets:
+          type: "integer"
+          minimum: 0
+        expected_packets:
+          type: "integer"
+          minimum: 1
+        avg_rssi_dbm:
+          type: "number"
+          nullable: true
+        avg_snr_db:
+          type: "number"
+          nullable: true
+        completion_rate:
+          type: "number"
+          nullable: true
+    TestModeStatusResponse:
+      type: "object"
+      additionalProperties: false
+      required:
+        - "session_id"
+        - "status"
+        - "duration_seconds"
+        - "remaining_seconds"
+        - "expected_packets_per_node"
+        - "started_at"
+        - "ends_at"
+        - "nodes"
+      properties:
+        session_id:
+          type: "string"
+          nullable: true
+        status:
+          type: "string"
+          enum:
+            - "IDLE"
+            - "RUNNING"
+            - "COMPLETED"
+        duration_seconds:
+          type: "integer"
+          minimum: 0
+        remaining_seconds:
+          type: "integer"
+          minimum: 0
+        expected_packets_per_node:
+          type: "integer"
+          minimum: 1
+        started_at:
+          type: "string"
+          format: "date-time"
+          nullable: true
+        ends_at:
+          type: "string"
+          format: "date-time"
+          nullable: true
+        nodes:
+          type: "array"
+          items:
+            "$ref": "#/components/schemas/TestModeNodeStats"
   responses:
+    BadRequest:
+      description: "Invalid request payload or parameters"
+      content:
+        "application/json":
+          schema:
+            "$ref": "#/components/schemas/Error"
+    BadGateway:
+      description: "Failed to publish downlink command to MQTT broker"
+      content:
+        "application/json":
+          schema:
+            "$ref": "#/components/schemas/Error"
     Unauthorized:
       description: "Authentication required"
       headers:
