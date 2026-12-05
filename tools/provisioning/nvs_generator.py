@@ -13,6 +13,7 @@ Supports both built-in pure-Python synthesis and invoking external
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
@@ -33,13 +34,21 @@ PAGE_SIZE = 4096
 DEFAULT_PARTITION_SIZE = 0x6000  # 24KB (6 pages)
 
 # NVS v2 Constants (per ESP-IDF nvs_partition_gen.py)
+PAGE_STATE_EMPTY = 0xFFFFFFFF
 PAGE_STATE_ACTIVE = 0xFFFFFFFE
 PAGE_STATE_FULL = 0xFFFFFFFC
+PAGE_STATE_FREEING = 0xFFFFFFF8
+PAGE_STATE_CORRUPT = 0xFFFFFFF0
 NVS_VERSION_V2 = 0xFE
 HEADER_SIZE = 32
 BITMAP_SIZE = 32
 ENTRY_SIZE = 32
 MAX_ENTRIES_PER_PAGE = 126
+
+# NVS Entry State Bitmap (2 bits per entry slot)
+ENTRY_STATE_EMPTY = 0b11
+ENTRY_STATE_WRITTEN = 0b10
+ENTRY_STATE_ERASED = 0b00
 
 # NVS Data Types
 ITEM_TYPE_U8 = 0x01
@@ -723,3 +732,236 @@ def synthesize_gateway_tls_partition(
         os.chmod(output_bin, 0o600)
 
     return bin_data
+
+
+@dataclass(frozen=True)
+class NVSSecInspectionResult:
+    """Sanitized inspection summary of an ESP-IDF v6.1 NVS partition for `nvs_sec`.
+
+    Never retains or exposes raw `k_join` or `k_beacon` key material.
+    """
+
+    is_erased: bool
+    valid_nvs_pages: int
+    has_nvs_sec_namespace: bool
+    has_valid_k_join: bool
+    device_mac: Optional[str]
+    join_counter: Optional[int]
+    has_k_beacon: bool
+    corrupt_or_unrecognized: bool
+
+    @property
+    def is_provisioned(self) -> bool:
+        """True when a valid `nvs_sec` namespace with non-zero 32B `k_join` is present."""
+        return self.has_nvs_sec_namespace and self.has_valid_k_join
+
+
+def inspect_nvs_sec_partition(image: bytes | bytearray | memoryview) -> NVSSecInspectionResult:
+    """Inspect an NVS v2 partition image for Sensor Node `nvs_sec` provisioning state.
+
+    Supports multi-page wear-leveling layouts (sorts readable pages by ascending
+    `(seq_num, page_idx)` so newer entries supersede older ones) and both V2
+    chunked blobs (`BLOB_DATA` + `BLOB_IDX`) and legacy V1 `BLOB` entries.
+
+    All temporary mutable buffers holding key bytes are zeroized before return.
+    """
+    if not isinstance(image, (bytes, bytearray, memoryview)):
+        raise ValueError("NVS partition image must be bytes, bytearray, or memoryview")
+
+    mv = memoryview(image)
+    total_len = len(mv)
+    if total_len < PAGE_SIZE or (total_len % PAGE_SIZE) != 0:
+        raise ValueError(
+            f"NVS partition image length must be a positive multiple of {PAGE_SIZE} bytes, got {total_len}"
+        )
+
+    num_pages = total_len // PAGE_SIZE
+    erased_page = b"\xff" * PAGE_SIZE
+    is_erased = all(mv[p * PAGE_SIZE : (p + 1) * PAGE_SIZE] == erased_page for p in range(num_pages))
+    if is_erased:
+        return NVSSecInspectionResult(
+            is_erased=True,
+            valid_nvs_pages=0,
+            has_nvs_sec_namespace=False,
+            has_valid_k_join=False,
+            device_mac=None,
+            join_counter=None,
+            has_k_beacon=False,
+            corrupt_or_unrecognized=False,
+        )
+
+    readable_states = {PAGE_STATE_ACTIVE, PAGE_STATE_FULL, PAGE_STATE_FREEING}
+    valid_versions = {NVS_VERSION_V2, 0xFF}
+    valid_pages: list[tuple[int, int, memoryview]] = []
+    has_corrupt_or_unrecognized_page = False
+
+    for page_idx in range(num_pages):
+        page_mv = mv[page_idx * PAGE_SIZE : (page_idx + 1) * PAGE_SIZE]
+        if page_mv == erased_page:
+            continue
+
+        state, seq_num = struct.unpack_from("<II", page_mv, 0)
+        version = page_mv[8]
+        stored_crc = struct.unpack_from("<I", page_mv, 28)[0]
+
+        if state not in readable_states or version not in valid_versions:
+            has_corrupt_or_unrecognized_page = True
+            continue
+        computed_crc = NVSV2PartitionWriter._crc32(bytes(page_mv[4:28]))
+        if stored_crc != computed_crc:
+            has_corrupt_or_unrecognized_page = True
+            continue
+        valid_pages.append((seq_num, page_idx, page_mv))
+
+    corrupt_or_unrecognized = has_corrupt_or_unrecognized_page or ((not is_erased) and len(valid_pages) == 0)
+
+    if not valid_pages:
+        return NVSSecInspectionResult(
+            is_erased=False,
+            valid_nvs_pages=0,
+            has_nvs_sec_namespace=False,
+            has_valid_k_join=False,
+            device_mac=None,
+            join_counter=None,
+            has_k_beacon=False,
+            corrupt_or_unrecognized=corrupt_or_unrecognized,
+        )
+
+    valid_pages.sort(key=lambda item: (item[0], item[1]))
+
+    namespaces: dict[str, int] = {}
+    u32_values: dict[tuple[int, str], int] = {}
+    blob_chunks: dict[tuple[int, str], dict[int, bytearray]] = {}
+    blob_indices: dict[tuple[int, str], tuple[int, int, int]] = {}
+    v1_blobs: dict[tuple[int, str], bytearray] = {}
+    mutable_buffers: list[bytearray] = []
+
+    try:
+        for _seq_num, _page_idx, page_mv in valid_pages:
+            bitmap = page_mv[HEADER_SIZE : HEADER_SIZE + BITMAP_SIZE]
+            slot = 0
+            while slot < MAX_ENTRIES_PER_PAGE:
+                state_bits = (bitmap[slot // 4] >> ((slot % 4) * 2)) & 0x03
+                if state_bits != ENTRY_STATE_WRITTEN:
+                    slot += 1
+                    continue
+
+                entry_off = HEADER_SIZE + BITMAP_SIZE + slot * ENTRY_SIZE
+                entry = page_mv[entry_off : entry_off + ENTRY_SIZE]
+                ns_index = entry[0]
+                entry_type = entry[1]
+                span = entry[2]
+                chunk_index = entry[3]
+                stored_entry_crc = struct.unpack_from("<I", entry, 4)[0]
+
+                if span < 1 or span > (MAX_ENTRIES_PER_PAGE - slot):
+                    slot += 1
+                    continue
+
+                entry_crc = zlib.crc32(entry[8:32], zlib.crc32(entry[0:4], 0xFFFFFFFF)) & 0xFFFFFFFF
+                if stored_entry_crc != entry_crc:
+                    slot += 1
+                    continue
+
+                raw_key = bytes(entry[8:24])
+                nul_idx = raw_key.find(0)
+                if nul_idx >= 0:
+                    raw_key = raw_key[:nul_idx]
+                try:
+                    key = raw_key.decode("utf-8")
+                except UnicodeDecodeError:
+                    slot += span
+                    continue
+
+                if ns_index == 0 and entry_type == ITEM_TYPE_U8 and span == 1:
+                    namespaces[key] = entry[24]
+                elif entry_type == ITEM_TYPE_U32 and span == 1:
+                    u32_values[(ns_index, key)] = struct.unpack_from("<I", entry, 24)[0]
+                elif entry_type == ITEM_TYPE_BLOB_DATA and span >= 2:
+                    chunk_size = struct.unpack_from("<H", entry, 24)[0]
+                    expected_data_crc = struct.unpack_from("<I", entry, 28)[0]
+                    max_chunk_bytes = (span - 1) * ENTRY_SIZE
+                    if chunk_size <= max_chunk_bytes:
+                        data_start = entry_off + ENTRY_SIZE
+                        chunk_mv = page_mv[data_start : data_start + chunk_size]
+                        actual_crc = zlib.crc32(chunk_mv, 0xFFFFFFFF) & 0xFFFFFFFF
+                        if actual_crc == expected_data_crc:
+                            chunk_buf = bytearray(chunk_mv)
+                            mutable_buffers.append(chunk_buf)
+                            blob_chunks.setdefault((ns_index, key), {})[chunk_index] = chunk_buf
+                elif entry_type == ITEM_TYPE_BLOB_IDX and span == 1:
+                    total_size = struct.unpack_from("<I", entry, 24)[0]
+                    chunk_count = entry[28]
+                    chunk_start = entry[29]
+                    blob_indices[(ns_index, key)] = (total_size, chunk_count, chunk_start)
+                elif entry_type == ITEM_TYPE_BLOB and span >= 2:
+                    blob_size = struct.unpack_from("<H", entry, 24)[0]
+                    expected_data_crc = struct.unpack_from("<I", entry, 28)[0]
+                    max_blob_bytes = (span - 1) * ENTRY_SIZE
+                    if blob_size <= max_blob_bytes:
+                        data_start = entry_off + ENTRY_SIZE
+                        blob_mv = page_mv[data_start : data_start + blob_size]
+                        actual_crc = zlib.crc32(blob_mv, 0xFFFFFFFF) & 0xFFFFFFFF
+                        if actual_crc == expected_data_crc:
+                            blob_buf = bytearray(blob_mv)
+                            mutable_buffers.append(blob_buf)
+                            v1_blobs[(ns_index, key)] = blob_buf
+
+                slot += span
+
+        has_nvs_sec_namespace = "nvs_sec" in namespaces
+        has_valid_k_join = False
+        has_k_beacon = False
+        device_mac: Optional[str] = None
+        join_counter: Optional[int] = None
+
+        if has_nvs_sec_namespace:
+            ns_id = namespaces["nvs_sec"]
+
+            def assemble_blob(key_name: str) -> Optional[bytearray]:
+                idx_info = blob_indices.get((ns_id, key_name))
+                if idx_info is not None:
+                    total_size, chunk_count, chunk_start = idx_info
+                    chunks_map = blob_chunks.get((ns_id, key_name), {})
+                    assembled = bytearray()
+                    mutable_buffers.append(assembled)
+                    complete = True
+                    for i in range(chunk_count):
+                        chunk_key = (chunk_start + i) & 0xFF
+                        chunk_data = chunks_map.get(chunk_key)
+                        if chunk_data is None:
+                            complete = False
+                            break
+                        assembled.extend(chunk_data)
+                    if complete and len(assembled) == total_size:
+                        return assembled
+                return v1_blobs.get((ns_id, key_name))
+
+            k_join_buf = assemble_blob("k_join")
+            if k_join_buf is not None and len(k_join_buf) == 32 and any(b != 0 for b in k_join_buf):
+                has_valid_k_join = True
+
+            k_beacon_buf = assemble_blob("k_beacon")
+            if k_beacon_buf is not None and len(k_beacon_buf) == 32 and any(b != 0 for b in k_beacon_buf):
+                has_k_beacon = True
+
+            mac_buf = assemble_blob("device_mac")
+            if mac_buf is not None and len(mac_buf) == 6 and any(b != 0 for b in mac_buf):
+                device_mac = mac_buf.hex().lower()
+
+            join_counter = u32_values.get((ns_id, "join_counter"))
+
+        return NVSSecInspectionResult(
+            is_erased=False,
+            valid_nvs_pages=len(valid_pages),
+            has_nvs_sec_namespace=has_nvs_sec_namespace,
+            has_valid_k_join=has_valid_k_join,
+            device_mac=device_mac,
+            join_counter=join_counter,
+            has_k_beacon=has_k_beacon,
+            corrupt_or_unrecognized=corrupt_or_unrecognized,
+        )
+    finally:
+        for buf in mutable_buffers:
+            for i in range(len(buf)):
+                buf[i] = 0

@@ -16,8 +16,10 @@ import json
 import logging
 import math
 from pathlib import Path
+import os
 import re
 import shutil
+import stat
 import struct
 import tempfile
 import unittest
@@ -26,7 +28,6 @@ import urllib.error
 import urllib.request
 import zlib
 import sys
-from pathlib import Path
 
 # Ensure repo root is in sys.path
 _repo_root = Path(__file__).resolve().parent.parent.parent
@@ -34,7 +35,10 @@ if str(_repo_root) not in sys.path:
     sys.path.insert(0, str(_repo_root))
 
 from tools.provisioning.nvs_generator import (
+    CHUNK_ANY,
     DEFAULT_PARTITION_SIZE,
+    ENTRY_SIZE,
+    ITEM_TYPE_BLOB,
     ITEM_TYPE_BLOB_DATA,
     ITEM_TYPE_BLOB_IDX,
     ITEM_TYPE_U8,
@@ -42,8 +46,13 @@ from tools.provisioning.nvs_generator import (
     NVS_VERSION_V2,
     PAGE_SIZE,
     PAGE_STATE_ACTIVE,
+    PAGE_STATE_CORRUPT,
+    PAGE_STATE_FULL,
+    NVSSecInspectionResult,
     NVSV2PartitionWriter,
     generate_nvs_csv,
+    inspect_nvs_sec_partition,
+    synthesize_gateway_tls_partition,
     synthesize_nvs_partition,
     validate_key,
     validate_mac,
@@ -53,17 +62,25 @@ from tools.provisioning.provision_node import (
     EXIT_ERROR,
     EXIT_SUCCESS,
     DeviceAlreadyProvisionedError,
+    FlashImageSpec,
     ProvisioningConfig,
     ProvisioningError,
     build_parser,
+    config_from_args,
     find_esptool_path,
+    flash_device,
     generate_csprng_key_bytes,
     generate_synthetic_mac,
+    inspect_device_nvs_sec,
     mask_secret,
+    parse_flasher_args,
     parse_mac_from_esptool_output,
     register_device_with_backend,
+    resolve_full_flash_images,
     run_provisioning,
     secure_wipe_file,
+    validate_no_segment_overlaps,
+    validate_safe_binary_path,
     zeroize_memory,
 )
 
@@ -500,6 +517,560 @@ class TestSecurityAndMasking(unittest.TestCase):
                 # Any 64-hex string in log is a leak violation
                 matches = k_join_pattern.findall(msg)
                 self.assertEqual(matches, [], f"Raw 256-bit key leaked in log: {msg}")
+
+
+def _create_prebuilt_build_dir(
+    root: Path,
+    app_name: str = "sensor_node.bin",
+    app_size: int = 1024,
+    write_flash_args: list[str] | None = None,
+    extra_esptool_args: dict | None = None,
+    include_core_sections: bool = True,
+) -> Path:
+    build_dir = root / "build"
+    (build_dir / "bootloader").mkdir(parents=True, exist_ok=True)
+    (build_dir / "partition_table").mkdir(parents=True, exist_ok=True)
+    (build_dir / "bootloader" / "bootloader.bin").write_bytes(b"\xe9" * 512)
+    (build_dir / "partition_table" / "partition-table.bin").write_bytes(b"\xaa\x50" * 128)
+    (build_dir / app_name).write_bytes(b"\x55" * app_size)
+
+    manifest: dict = {
+        "write_flash_args": (
+            write_flash_args
+            if write_flash_args is not None
+            else ["--flash_mode", "dio", "--flash_size", "4MB", "--flash_freq", "40m"]
+        ),
+        "flash_files": {
+            "0x1000": "bootloader/bootloader.bin",
+            "0x8000": "partition_table/partition-table.bin",
+            "0x10000": app_name,
+        },
+        "extra_esptool_args": (
+            extra_esptool_args
+            if extra_esptool_args is not None
+            else {"after": "hard_reset", "before": "default_reset", "stub": True, "chip": "esp32"}
+        ),
+    }
+    if include_core_sections:
+        manifest["bootloader"] = {"offset": "0x1000", "file": "bootloader/bootloader.bin"}
+        manifest["partition-table"] = {"offset": "0x8000", "file": "partition_table/partition-table.bin"}
+        manifest["app"] = {"offset": "0x10000", "file": app_name}
+
+    (build_dir / "flasher_args.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return build_dir
+
+
+class TestNVSSecPartitionInspector(unittest.TestCase):
+    """Test NVS v2 partition reader/inspector for DEC-SEC-06 protection."""
+
+    def setUp(self):
+        self.mac = "aabbccddeeff"
+        self.k_join = "11" * 32
+        self.k_beacon = "22" * 32
+
+    def test_erased_partition_detected(self):
+        img = b"\xff" * DEFAULT_PARTITION_SIZE
+        res = inspect_nvs_sec_partition(img)
+        self.assertTrue(res.is_erased)
+        self.assertEqual(res.valid_nvs_pages, 0)
+        self.assertFalse(res.is_provisioned)
+        self.assertFalse(res.corrupt_or_unrecognized)
+
+    def test_synthesized_nvs_sec_detected_without_exposing_keys(self):
+        img = synthesize_nvs_partition(
+            device_mac=self.mac,
+            k_join_hex=self.k_join,
+            join_counter=42,
+            k_beacon_hex=self.k_beacon,
+        )
+        res = inspect_nvs_sec_partition(img)
+        self.assertFalse(res.is_erased)
+        self.assertEqual(res.valid_nvs_pages, 1)
+        self.assertTrue(res.has_nvs_sec_namespace)
+        self.assertTrue(res.has_valid_k_join)
+        self.assertTrue(res.is_provisioned)
+        self.assertEqual(res.device_mac, self.mac)
+        self.assertEqual(res.join_counter, 42)
+        self.assertTrue(res.has_k_beacon)
+        self.assertFalse(res.corrupt_or_unrecognized)
+        # Ensure raw keys are never stored or represented
+        self.assertNotIn(self.k_join, repr(res))
+        self.assertNotIn(self.k_beacon, repr(res))
+
+    def test_all_zero_k_join_not_considered_provisioned(self):
+        img = synthesize_nvs_partition(
+            device_mac=self.mac,
+            k_join_hex="00" * 32,
+            join_counter=0,
+            k_beacon_hex="00" * 32,
+        )
+        res = inspect_nvs_sec_partition(img)
+        self.assertTrue(res.has_nvs_sec_namespace)
+        self.assertFalse(res.has_valid_k_join)
+        self.assertFalse(res.is_provisioned)
+        self.assertFalse(res.has_k_beacon)
+
+    def test_non_nvs_sec_partition_not_marked_corrupt_or_provisioned(self):
+        cert_pem = ("-----BEGIN " + "CERTIFICATE-----\nQUJDREVGRw==\n-----END " + "CERTIFICATE-----\n").encode()
+        key_pem = (
+            "-----BEGIN " + "PRIVATE " + "KEY-----\nQUJDREVGRw==\n-----END " + "PRIVATE " + "KEY-----\n"
+        ).encode()
+        img = synthesize_gateway_tls_partition("gw-a", cert_pem, cert_pem, key_pem)
+        res = inspect_nvs_sec_partition(img)
+        self.assertFalse(res.is_erased)
+        self.assertGreaterEqual(res.valid_nvs_pages, 1)
+        self.assertFalse(res.has_nvs_sec_namespace)
+        self.assertFalse(res.is_provisioned)
+        self.assertFalse(res.corrupt_or_unrecognized)
+
+    def test_corrupt_non_erased_partition_flagged(self):
+        img = b"\xde\xad\xbe\xef" * (DEFAULT_PARTITION_SIZE // 4)
+        res = inspect_nvs_sec_partition(img)
+        self.assertFalse(res.is_erased)
+        self.assertEqual(res.valid_nvs_pages, 0)
+        self.assertTrue(res.corrupt_or_unrecognized)
+        self.assertFalse(res.is_provisioned)
+
+    def test_mixed_valid_non_nvs_sec_page_and_corrupt_page_flagged(self):
+        cert_pem = ("-----BEGIN " + "CERTIFICATE-----\nQUJDREVGRw==\n-----END " + "CERTIFICATE-----\n").encode()
+        key_pem = (
+            "-----BEGIN " + "PRIVATE " + "KEY-----\nQUJDREVGRw==\n-----END " + "PRIVATE " + "KEY-----\n"
+        ).encode()
+        base_img = synthesize_gateway_tls_partition("gw-a", cert_pem, cert_pem, key_pem)
+        # Ensure base_img uses Page 0 and leaves Page 1 erased
+        self.assertEqual(base_img[PAGE_SIZE : 2 * PAGE_SIZE], b"\xff" * PAGE_SIZE)
+
+        writer = NVSV2PartitionWriter(partition_size=DEFAULT_PARTITION_SIZE)
+
+        # Case A: Page 1 has PAGE_STATE_CORRUPT header
+        img_corrupt_state = bytearray(base_img)
+        img_corrupt_state[PAGE_SIZE : PAGE_SIZE + 32] = writer._build_page_header(1, state=PAGE_STATE_CORRUPT)
+        res_a = inspect_nvs_sec_partition(img_corrupt_state)
+        self.assertEqual(res_a.valid_nvs_pages, 1)
+        self.assertFalse(res_a.is_provisioned)
+        self.assertTrue(res_a.corrupt_or_unrecognized)
+
+        # Case B: Page 1 has PAGE_STATE_ACTIVE but bad header CRC32
+        img_bad_crc = bytearray(base_img)
+        bad_hdr = bytearray(writer._build_page_header(1, state=PAGE_STATE_ACTIVE))
+        bad_hdr[28] ^= 0xFF
+        img_bad_crc[PAGE_SIZE : PAGE_SIZE + 32] = bad_hdr
+        res_b = inspect_nvs_sec_partition(img_bad_crc)
+        self.assertEqual(res_b.valid_nvs_pages, 1)
+        self.assertFalse(res_b.is_provisioned)
+        self.assertTrue(res_b.corrupt_or_unrecognized)
+
+        # Case C: Page 1 has random non-0xFF bytes
+        img_random = bytearray(base_img)
+        img_random[PAGE_SIZE : 2 * PAGE_SIZE] = b"\xde\xad\xbe\xef" * (PAGE_SIZE // 4)
+        res_c = inspect_nvs_sec_partition(img_random)
+        self.assertEqual(res_c.valid_nvs_pages, 1)
+        self.assertFalse(res_c.is_provisioned)
+        self.assertTrue(res_c.corrupt_or_unrecognized)
+
+    def test_multipage_wear_leveling_newer_seq_wins(self):
+        writer = NVSV2PartitionWriter(partition_size=DEFAULT_PARTITION_SIZE)
+        # Page 0: seq_num=0 (FULL) with join_counter=5
+        page0_part = bytearray(
+            writer.synthesize_credentials_partition(
+                device_mac=self.mac,
+                k_join_hex=self.k_join,
+                join_counter=5,
+                k_beacon_hex=self.k_beacon,
+            )
+        )
+        page0 = bytearray(page0_part[0:PAGE_SIZE])
+        struct.pack_into("<I", page0, 0, PAGE_STATE_FULL)
+        page0[0:32] = writer._build_page_header(seq_num=0, state=PAGE_STATE_FULL)
+
+        # Page 1: seq_num=1 (ACTIVE) with updated join_counter=17
+        jc_data = bytearray(b"\xff" * 8)
+        struct.pack_into("<I", jc_data, 0, 17)
+        e_jc = writer._pack_entry_header(1, ITEM_TYPE_U32, 1, CHUNK_ANY, "join_counter", bytes(jc_data))
+        page1 = writer._finalize_page(1, [e_jc], writer._build_page_header(seq_num=1, state=PAGE_STATE_ACTIVE))
+
+        # Place newer page first in flash to confirm seq_num ordering (not physical page order)
+        combined = bytearray(b"\xff" * DEFAULT_PARTITION_SIZE)
+        combined[0:PAGE_SIZE] = page1
+        combined[PAGE_SIZE : 2 * PAGE_SIZE] = page0
+
+        res = inspect_nvs_sec_partition(combined)
+        self.assertEqual(res.valid_nvs_pages, 2)
+        self.assertTrue(res.is_provisioned)
+        self.assertEqual(res.join_counter, 17)
+        self.assertEqual(res.device_mac, self.mac)
+
+    def test_v1_blob_k_join_supported(self):
+        writer = NVSV2PartitionWriter(partition_size=DEFAULT_PARTITION_SIZE)
+        k_join_bytes = bytes.fromhex(self.k_join)
+        entries = [
+            writer._pack_entry_header(0, ITEM_TYPE_U8, 1, CHUNK_ANY, "nvs_sec", bytes([1]) + b"\xff" * 7),
+        ]
+        hdr_data = bytearray(b"\xff" * 8)
+        struct.pack_into("<H", hdr_data, 0, len(k_join_bytes))
+        struct.pack_into("<I", hdr_data, 4, writer._crc32(k_join_bytes))
+        entries.append(writer._pack_entry_header(1, ITEM_TYPE_BLOB, 2, CHUNK_ANY, "k_join", bytes(hdr_data)))
+        entries.append(k_join_bytes)
+        page0 = writer._finalize_page(0, entries, writer._build_page_header(0, PAGE_STATE_ACTIVE))
+        img = page0 + b"\xff" * (DEFAULT_PARTITION_SIZE - PAGE_SIZE)
+
+        res = inspect_nvs_sec_partition(img)
+        self.assertTrue(res.is_provisioned)
+        self.assertTrue(res.has_valid_k_join)
+
+    def test_invalid_partition_length_raises(self):
+        with self.assertRaises(ValueError):
+            inspect_nvs_sec_partition(b"\xff" * 100)
+        with self.assertRaises(ValueError):
+            inspect_nvs_sec_partition(b"")
+
+
+class TestFullFlashImageResolver(unittest.TestCase):
+    """Test prebuilt full-flash resolution, path safety, and overlap checks."""
+
+    def test_parse_valid_flasher_args(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            build_dir = _create_prebuilt_build_dir(Path(tmpdir))
+            spec = resolve_full_flash_images(build_dir=build_dir)
+            self.assertEqual([off for off, _ in spec.segments], [0x1000, 0x8000, 0x10000])
+            self.assertEqual(spec.write_flash_args, ["--flash_mode", "dio", "--flash_size", "4MB", "--flash_freq", "40m"])
+            self.assertEqual(spec.chip, "esp32")
+            self.assertEqual(spec.before, "default_reset")
+            self.assertEqual(spec.after, "hard_reset")
+
+    def test_missing_prebuilt_binary_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            build_dir = _create_prebuilt_build_dir(Path(tmpdir))
+            (build_dir / "bootloader" / "bootloader.bin").unlink()
+            with self.assertRaises(ProvisioningError) as ctx:
+                parse_flasher_args(build_dir)
+            self.assertIn("idf.py build", str(ctx.exception))
+
+    def test_missing_core_section_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            build_dir = _create_prebuilt_build_dir(Path(tmpdir))
+            fa_path = build_dir / "flasher_args.json"
+            data = json.loads(fa_path.read_text(encoding="utf-8"))
+            del data["bootloader"]
+            fa_path.write_text(json.dumps(data), encoding="utf-8")
+            with self.assertRaises(ProvisioningError):
+                parse_flasher_args(build_dir)
+
+    def test_path_traversal_and_symlink_escape_rejected(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            outside = root / "outside.bin"
+            outside.write_bytes(b"\x01" * 64)
+            build_dir = _create_prebuilt_build_dir(root)
+
+            # 1) Relative .. traversal inside flasher_args.json
+            fa_path = build_dir / "flasher_args.json"
+            data = json.loads(fa_path.read_text(encoding="utf-8"))
+            data["flash_files"]["0x10000"] = "../outside.bin"
+            data["app"]["file"] = "../outside.bin"
+            fa_path.write_text(json.dumps(data), encoding="utf-8")
+            with self.assertRaises(ProvisioningError):
+                parse_flasher_args(build_dir)
+
+            # 2) Symlink escaping build_dir
+            build_dir2 = _create_prebuilt_build_dir(root / "case2")
+            app_link = build_dir2 / "sensor_node.bin"
+            app_link.unlink()
+            app_link.symlink_to(outside)
+            with self.assertRaises(ProvisioningError):
+                parse_flasher_args(build_dir2)
+
+            # 3) Leading '-' option injection in path
+            with self.assertRaises(ProvisioningError):
+                validate_safe_binary_path(Path("-malicious.bin"), "firmware")
+
+    def test_disallowed_write_flash_args_rejected(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            build_dir = _create_prebuilt_build_dir(
+                Path(tmpdir),
+                write_flash_args=["--erase-all", "true"],
+            )
+            with self.assertRaises(ProvisioningError):
+                parse_flasher_args(build_dir)
+
+    def test_explicit_three_binaries_and_partial_rejected(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            bl = root / "bootloader.bin"
+            pt = root / "partition-table.bin"
+            app = root / "sensor_node.bin"
+            bl.write_bytes(b"\x01" * 256)
+            pt.write_bytes(b"\x02" * 256)
+            app.write_bytes(b"\x03" * 256)
+
+            spec = resolve_full_flash_images(
+                bootloader_bin=bl,
+                partition_table_bin=pt,
+                firmware_bin=app,
+            )
+            self.assertEqual([off for off, _ in spec.segments], [0x1000, 0x8000, 0x10000])
+
+            # Omitting firmware_bin fails closed
+            with self.assertRaises(ProvisioningError):
+                resolve_full_flash_images(bootloader_bin=bl, partition_table_bin=pt)
+
+    def test_overlap_with_nvs_or_sibling_segment_rejected(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            bl = root / "bootloader.bin"
+            pt = root / "partition-table.bin"
+            app = root / "sensor_node.bin"
+            bl.write_bytes(b"\x01" * 256)
+            # partition-table at 0x8000 with size 0x2000 overlaps NVS [0x9000, 0xF000)
+            pt.write_bytes(b"\x02" * 0x2000)
+            app.write_bytes(b"\x03" * 256)
+
+            with self.assertRaises(ProvisioningError) as ctx:
+                resolve_full_flash_images(
+                    bootloader_bin=bl,
+                    partition_table_bin=pt,
+                    firmware_bin=app,
+                )
+            self.assertIn("overlaps", str(ctx.exception))
+
+
+class TestNodeHardwareLifecycleAndDECSec06(unittest.TestCase):
+    """Test DEC-SEC-06 NVS readback protection, full-flash execution, and fail-closed errors."""
+
+    def test_already_provisioned_node_skips_nvs_and_backend_flashes_firmware_only(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            build_dir = _create_prebuilt_build_dir(root)
+            existing_nvs = synthesize_nvs_partition(
+                device_mac="112233445566",
+                k_join_hex="aa" * 32,
+                join_counter=9,
+                k_beacon_hex="bb" * 32,
+            )
+            esptool_calls: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                esptool_calls.append(cmd)
+                if "read_flash" in cmd:
+                    out_file = Path(cmd[-1])
+                    out_file.write_bytes(existing_nvs)
+                    return MagicMock(returncode=0, stdout="Read OK", stderr="")
+                if "write_flash" in cmd:
+                    return MagicMock(returncode=0, stdout="Wrote OK", stderr="")
+                raise AssertionError(f"Unexpected esptool command: {cmd}")
+
+            with (
+                patch("tools.provisioning.provision_node.find_esptool_path", return_value="/usr/bin/esptool.py"),
+                patch("tools.provisioning.provision_node.subprocess.run", side_effect=fake_run),
+                patch("tools.provisioning.provision_node.register_device_with_backend") as mock_backend,
+                self.assertLogs("provision_node", level="INFO") as logs,
+            ):
+                config = ProvisioningConfig(
+                    port="/dev/ttyUSB0",
+                    build_dir=build_dir,
+                    dry_run=False,
+                )
+                rc = run_provisioning(config)
+
+            self.assertEqual(rc, EXIT_SUCCESS)
+            mock_backend.assert_not_called()
+            self.assertEqual(len(esptool_calls), 2)
+            self.assertIn("read_flash", esptool_calls[0])
+            write_cmd = esptool_calls[1]
+            self.assertIn("write_flash", write_cmd)
+            self.assertIn("0x1000", write_cmd)
+            self.assertIn("0x8000", write_cmd)
+            self.assertIn("0x10000", write_cmd)
+            self.assertNotIn("0x9000", write_cmd)
+            joined = "\n".join(logs.output)
+            self.assertIn("112233445566", joined)
+            self.assertIn("join_counter=9", joined)
+            self.assertNotIn("aa" * 32, joined)
+
+    def test_erased_node_provisions_nvs_and_full_flashes_in_one_write_flash(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            build_dir = _create_prebuilt_build_dir(root)
+            esptool_calls: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                esptool_calls.append(cmd)
+                if "read_flash" in cmd:
+                    Path(cmd[-1]).write_bytes(b"\xff" * DEFAULT_PARTITION_SIZE)
+                    return MagicMock(returncode=0, stdout="Read OK", stderr="")
+                if "read_mac" in cmd:
+                    return MagicMock(returncode=0, stdout="MAC: 24:0a:c4:01:02:03\n", stderr="")
+                if "write_flash" in cmd:
+                    # Verify temporary NVS file is 0600
+                    nvs_idx = cmd.index("0x9000") + 1
+                    nvs_path = Path(cmd[nvs_idx])
+                    self.assertEqual(stat.S_IMODE(nvs_path.stat().st_mode), 0o600)
+                    self.assertEqual(stat.S_IMODE(nvs_path.parent.stat().st_mode), 0o700)
+                    return MagicMock(returncode=0, stdout="Wrote OK", stderr="")
+                raise AssertionError(f"Unexpected esptool command: {cmd}")
+
+            with (
+                patch("tools.provisioning.provision_node.find_esptool_path", return_value="/usr/bin/esptool.py"),
+                patch("tools.provisioning.provision_node.subprocess.run", side_effect=fake_run),
+                patch("tools.provisioning.provision_node.register_device_with_backend") as mock_backend,
+            ):
+                config = ProvisioningConfig(
+                    port="/dev/ttyUSB0",
+                    build_dir=build_dir,
+                    dry_run=False,
+                )
+                rc = run_provisioning(config)
+
+            self.assertEqual(rc, EXIT_SUCCESS)
+            mock_backend.assert_called_once()
+            self.assertEqual(len(esptool_calls), 3)
+            write_cmd = esptool_calls[2]
+            # Verify sorted offsets in a single write_flash call
+            idx_bl = write_cmd.index("0x1000")
+            idx_pt = write_cmd.index("0x8000")
+            idx_nvs = write_cmd.index("0x9000")
+            idx_app = write_cmd.index("0x10000")
+            self.assertTrue(idx_bl < idx_pt < idx_nvs < idx_app)
+
+    def test_force_reprovision_overwrites_nvs(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            build_dir = _create_prebuilt_build_dir(root)
+            esptool_calls: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                esptool_calls.append(cmd)
+                if "read_mac" in cmd:
+                    return MagicMock(returncode=0, stdout="MAC: 24:0a:c4:99:88:77\n", stderr="")
+                if "write_flash" in cmd:
+                    return MagicMock(returncode=0, stdout="Wrote OK", stderr="")
+                raise AssertionError(f"Unexpected esptool command: {cmd}")
+
+            with (
+                patch("tools.provisioning.provision_node.find_esptool_path", return_value="/usr/bin/esptool.py"),
+                patch("tools.provisioning.provision_node.subprocess.run", side_effect=fake_run),
+                patch("tools.provisioning.provision_node.register_device_with_backend") as mock_backend,
+            ):
+                config = ProvisioningConfig(
+                    port="/dev/ttyUSB0",
+                    build_dir=build_dir,
+                    force_reprovision=True,
+                    dry_run=False,
+                )
+                rc = run_provisioning(config)
+
+            self.assertEqual(rc, EXIT_SUCCESS)
+            mock_backend.assert_called_once()
+            self.assertEqual(len(esptool_calls), 2)
+            self.assertIn("0x9000", esptool_calls[1])
+
+    def test_read_flash_failure_fails_closed_before_backend_and_write(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            build_dir = _create_prebuilt_build_dir(Path(tmpdir))
+
+            def fake_run(cmd, **kwargs):
+                if "read_flash" in cmd:
+                    return MagicMock(returncode=2, stdout="", stderr="serial timeout")
+                raise AssertionError(f"Should not execute {cmd} after read_flash failure")
+
+            with (
+                patch("tools.provisioning.provision_node.find_esptool_path", return_value="/usr/bin/esptool.py"),
+                patch("tools.provisioning.provision_node.subprocess.run", side_effect=fake_run),
+                patch("tools.provisioning.provision_node.register_device_with_backend") as mock_backend,
+            ):
+                config = ProvisioningConfig(port="/dev/ttyUSB0", build_dir=build_dir, dry_run=False)
+                rc = run_provisioning(config)
+
+            self.assertEqual(rc, EXIT_ERROR)
+            mock_backend.assert_not_called()
+
+    def test_corrupt_nvs_fails_closed_without_force_reprovision(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            build_dir = _create_prebuilt_build_dir(Path(tmpdir))
+
+            def fake_run(cmd, **kwargs):
+                if "read_flash" in cmd:
+                    Path(cmd[-1]).write_bytes(b"\x12\x34\x56\x78" * (DEFAULT_PARTITION_SIZE // 4))
+                    return MagicMock(returncode=0, stdout="Read OK", stderr="")
+                raise AssertionError(f"Should not execute {cmd} when NVS is corrupt")
+
+            with (
+                patch("tools.provisioning.provision_node.find_esptool_path", return_value="/usr/bin/esptool.py"),
+                patch("tools.provisioning.provision_node.subprocess.run", side_effect=fake_run),
+                patch("tools.provisioning.provision_node.register_device_with_backend") as mock_backend,
+            ):
+                config = ProvisioningConfig(port="/dev/ttyUSB0", build_dir=build_dir, dry_run=False)
+                rc = run_provisioning(config)
+
+            self.assertEqual(rc, EXIT_ERROR)
+            mock_backend.assert_not_called()
+
+    def test_mixed_valid_and_corrupt_nvs_fails_closed_without_force_reprovision(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            build_dir = _create_prebuilt_build_dir(Path(tmpdir))
+            cert_pem = ("-----BEGIN " + "CERTIFICATE-----\nQUJDREVGRw==\n-----END " + "CERTIFICATE-----\n").encode()
+            key_pem = (
+                "-----BEGIN " + "PRIVATE " + "KEY-----\nQUJDREVGRw==\n-----END " + "PRIVATE " + "KEY-----\n"
+            ).encode()
+            mixed_img = bytearray(synthesize_gateway_tls_partition("gw-a", cert_pem, cert_pem, key_pem))
+            mixed_img[PAGE_SIZE : 2 * PAGE_SIZE] = b"\xde\xad\xbe\xef" * (PAGE_SIZE // 4)
+
+            def fake_run(cmd, **kwargs):
+                if "read_flash" in cmd:
+                    Path(cmd[-1]).write_bytes(mixed_img)
+                    return MagicMock(returncode=0, stdout="Read OK", stderr="")
+                raise AssertionError(f"Should not execute {cmd} when NVS contains a corrupt page")
+
+            with (
+                patch("tools.provisioning.provision_node.find_esptool_path", return_value="/usr/bin/esptool.py"),
+                patch("tools.provisioning.provision_node.subprocess.run", side_effect=fake_run),
+                patch("tools.provisioning.provision_node.register_device_with_backend") as mock_backend,
+            ):
+                config = ProvisioningConfig(port="/dev/ttyUSB0", build_dir=build_dir, dry_run=False)
+                rc = run_provisioning(config)
+
+            self.assertEqual(rc, EXIT_ERROR)
+            mock_backend.assert_not_called()
+
+    def test_inspect_device_nvs_sec_zeroizes_readinto_buffer_and_rejects_mismatched_size(self):
+        captured_bufs: list[bytearray] = []
+        real_zeroize = zeroize_memory
+
+        def spy_zeroize(buf):
+            captured_bufs.append(buf)
+            real_zeroize(buf)
+
+        def fake_short_read(port, baud, nvs_offset, nvs_size, output_path, esptool_path=None, chip="esp32"):
+            output_path.write_bytes(b"\xaa" * (nvs_size - 1))
+
+        with (
+            patch("tools.provisioning.provision_node.read_nvs_partition", side_effect=fake_short_read),
+            patch("tools.provisioning.provision_node.zeroize_memory", side_effect=spy_zeroize),
+        ):
+            with self.assertRaises(ProvisioningError):
+                inspect_device_nvs_sec("/dev/ttyUSB0", 460800, 0x9000, DEFAULT_PARTITION_SIZE)
+
+        self.assertEqual(len(captured_bufs), 1)
+        self.assertEqual(bytes(captured_bufs[0]), b"\x00" * DEFAULT_PARTITION_SIZE)
+
+    def test_invalid_serial_port_option_injection_rejected(self):
+        config = ProvisioningConfig(port="--erase-all", dry_run=False)
+        self.assertEqual(run_provisioning(config), EXIT_ERROR)
+
+    def test_dry_run_with_build_dir_logs_full_flash_plan(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            build_dir = _create_prebuilt_build_dir(Path(tmpdir))
+            parser = build_parser()
+            args = parser.parse_args(
+                ["--dry-run", "--mock-backend", "--mac", "001122334455", "--build-dir", str(build_dir)]
+            )
+            with self.assertLogs("provision_node", level="INFO") as logs:
+                rc = run_provisioning(config_from_args(args))
+            self.assertEqual(rc, EXIT_SUCCESS)
+            joined = "\n".join(logs.output)
+            self.assertIn("0x1000", joined)
+            self.assertIn("0x8000", joined)
+            self.assertIn("0x10000", joined)
 
 
 if __name__ == "__main__":
