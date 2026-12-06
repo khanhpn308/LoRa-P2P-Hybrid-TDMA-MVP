@@ -7,6 +7,9 @@ import { AppShell } from "@/components/layout/AppShell";
 import { getNode, deleteNode } from "@/lib/api/nodes";
 import {
   getAlerts,
+  getAllAlerts,
+  DEFAULT_ALERT_PAGE_LIMIT,
+  DEFAULT_MAX_FETCHED_ALERTS,
   resolveAlertTimeRangeFrom,
   isAlertTimestampInRange,
   formatAlertCountLabel,
@@ -29,6 +32,7 @@ import {
 } from "@/components/nodes/nodeStatus";
 import {
   ArrowLeft,
+  ChevronLeft,
   ChevronRight,
   ChevronDown,
   Calendar,
@@ -55,8 +59,17 @@ interface NodeDetailView extends NodeSummary {
   firmware_version: string;
 }
 
-const MAX_DISPLAYED_EVENTS = 50;
-const MAX_SEEN_ALERT_IDS = 500;
+interface AlertsSnapshot {
+  gatewayId: string;
+  timeRange: AlertTimeRange;
+  totalCount: number | null;
+  latestAlertId: string | null;
+  loadedCount: number;
+}
+
+const MAX_CLIENT_ALERTS = DEFAULT_MAX_FETCHED_ALERTS;
+const LOG_PAGE_SIZE = 50;
+const MAX_SEEN_ALERT_IDS = 2500;
 
 function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
   const unwrappedParams = use(params);
@@ -94,6 +107,7 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
   const [events, setEvents] = useState<Alert[]>([]);
   const [totalEvents, setTotalEvents] = useState<number>(0);
   const [selectedTimeRange, setSelectedTimeRange] = useState<AlertTimeRange>("all");
+  const [logPage, setLogPage] = useState<number>(1);
 
   const nodeRef = useRef<NodeDetailView>(initialNode);
   useEffect(() => {
@@ -103,6 +117,7 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
   const selectedTimeRangeRef = useRef<AlertTimeRange>("all");
   const prevTimeRangeRef = useRef<AlertTimeRange>("all");
   const seenAlertIdsRef = useRef<Set<string>>(new Set());
+  const alertsSnapshotRef = useRef<AlertsSnapshot | null>(null);
   const alertsAbortControllerRef = useRef<AbortController | null>(null);
   const alertsRequestSeqRef = useRef<number>(0);
 
@@ -125,21 +140,22 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
       const reqSeq = ++alertsRequestSeqRef.current;
 
       const numId = parseInt(rawId.replace(/\D/g, "") || "1", 10);
-      const alertsParams: ListAlertsParams = {
+      const baseParams: Omit<ListAlertsParams, "cursor"> = {
         node_id: numId,
-        limit: MAX_DISPLAYED_EVENTS,
+        limit: DEFAULT_ALERT_PAGE_LIMIT,
       };
       const trimmedGwId = resolvedGwId?.trim();
-      if (trimmedGwId && trimmedGwId !== "--") {
-        alertsParams.gateway_id = trimmedGwId;
+      const normalizedGwId = trimmedGwId && trimmedGwId !== "--" ? trimmedGwId : "";
+      if (normalizedGwId) {
+        baseParams.gateway_id = normalizedGwId;
       }
       const fromIso = resolveAlertTimeRangeFrom(timeRange);
       if (fromIso) {
-        alertsParams.from = fromIso;
+        baseParams.from = fromIso;
       }
 
       try {
-        const alertsResp = await getAlerts(alertsParams, { signal: ac.signal });
+        const firstPage = await getAlerts(baseParams, { signal: ac.signal });
         if (
           !isMountedRef.current ||
           ac.signal.aborted ||
@@ -148,18 +164,56 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
           return;
         }
 
-        const items = Array.isArray(alertsResp?.items)
-          ? alertsResp.items.slice(0, MAX_DISPLAYED_EVENTS)
-          : [];
-        const nextTotal =
-          typeof alertsResp?.total_count === "number" &&
-          alertsResp.total_count >= 0
-            ? Math.max(alertsResp.total_count, items.length)
-            : items.length;
+        const firstItems = Array.isArray(firstPage?.items) ? firstPage.items : [];
+        const backendTotal =
+          typeof firstPage?.total_count === "number" &&
+          Number.isFinite(firstPage.total_count) &&
+          firstPage.total_count >= 0
+            ? Math.floor(firstPage.total_count)
+            : null;
+        const firstLatestAlertId = firstItems[0]?.alert_id ?? null;
+
+        const snap = alertsSnapshotRef.current;
+        if (
+          silent &&
+          snap !== null &&
+          backendTotal !== null &&
+          snap.gatewayId === normalizedGwId &&
+          snap.timeRange === timeRange &&
+          snap.totalCount === backendTotal &&
+          snap.latestAlertId === firstLatestAlertId &&
+          snap.loadedCount >= Math.min(backendTotal, MAX_CLIENT_ALERTS)
+        ) {
+          return;
+        }
+
+        const collection = await getAllAlerts(baseParams, {
+          signal: ac.signal,
+          pageSize: DEFAULT_ALERT_PAGE_LIMIT,
+          maxItems: MAX_CLIENT_ALERTS,
+          firstPage,
+        });
+        if (
+          !isMountedRef.current ||
+          ac.signal.aborted ||
+          reqSeq !== alertsRequestSeqRef.current
+        ) {
+          return;
+        }
+
+        const items = collection.items;
+        const nextTotal = collection.total_count;
 
         seenAlertIdsRef.current = new Set(
           items.slice(0, MAX_SEEN_ALERT_IDS).map((e) => e.alert_id)
         );
+        alertsSnapshotRef.current = {
+          gatewayId: normalizedGwId,
+          timeRange,
+          totalCount: backendTotal,
+          latestAlertId: items[0]?.alert_id ?? null,
+          loadedCount: items.length,
+        };
         setEvents(items);
         setTotalEvents(nextTotal);
       } catch {
@@ -171,6 +225,7 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
           return;
         }
         if (!silent) {
+          alertsSnapshotRef.current = null;
           seenAlertIdsRef.current = new Set();
           setEvents([]);
           setTotalEvents(0);
@@ -385,8 +440,21 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
               received_at: effectiveTimestamp,
               acked_at: null,
             };
-            setEvents((prev) => [newAlert, ...prev].slice(0, MAX_DISPLAYED_EVENTS));
+            setEvents((prev) => [newAlert, ...prev].slice(0, MAX_CLIENT_ALERTS));
             setTotalEvents((prev) => prev + 1);
+            if (
+              alertsSnapshotRef.current &&
+              alertsSnapshotRef.current.timeRange === selectedTimeRangeRef.current
+            ) {
+              const prevSnap = alertsSnapshotRef.current;
+              alertsSnapshotRef.current = {
+                ...prevSnap,
+                totalCount:
+                  prevSnap.totalCount !== null ? prevSnap.totalCount + 1 : null,
+                latestAlertId: alertId,
+                loadedCount: Math.min(prevSnap.loadedCount + 1, MAX_CLIENT_ALERTS),
+              };
+            }
           }
           setNode((prev) => ({
             ...prev,
@@ -429,6 +497,14 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
       severity: ev.severity,
     }));
   }, [events]);
+
+  const totalLogPages = Math.max(1, Math.ceil(events.length / LOG_PAGE_SIZE));
+  const effectiveLogPage = Math.min(logPage, totalLogPages);
+  const logStartIndex = (effectiveLogPage - 1) * LOG_PAGE_SIZE;
+  const paginatedEvents = useMemo(
+    () => events.slice(logStartIndex, logStartIndex + LOG_PAGE_SIZE),
+    [events, logStartIndex]
+  );
 
   const getSeverityBadge = (severity: AlertSeverity) => {
     switch (severity) {
@@ -671,7 +747,10 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
               id="node-filter-time"
               aria-label="Khoảng thời gian"
               value={selectedTimeRange}
-              onChange={(e) => setSelectedTimeRange(e.target.value as AlertTimeRange)}
+              onChange={(e) => {
+                setSelectedTimeRange(e.target.value as AlertTimeRange);
+                setLogPage(1);
+              }}
               className="w-full h-10 appearance-none bg-surface border border-border rounded-md pl-9 pr-8 text-sm text-text-primary font-medium focus:outline-none focus:border-interactive focus:ring-1 focus:ring-interactive cursor-pointer tabular-nums"
             >
               <option value="all">Tất cả thời gian</option>
@@ -748,7 +827,7 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
               </tr>
             </thead>
             <tbody className="divide-y divide-border text-sm">
-              {events.length === 0 ? (
+              {paginatedEvents.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="h-28 text-center text-text-secondary text-sm">
                     {selectedTimeRange === "all"
@@ -757,7 +836,7 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
                   </td>
                 </tr>
               ) : (
-                events.map((ev) => (
+                paginatedEvents.map((ev) => (
                   <tr key={ev.alert_id} className="h-12 hover:bg-canvas/50 transition-colors">
                     <td className="pl-6 pr-3 py-2 font-mono tabular-nums text-text-primary font-medium">
                       #{ev.alert_id}
@@ -785,6 +864,62 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
             </tbody>
           </table>
         </div>
+
+        {events.length > 0 && (
+          <div className="min-h-12 border-t border-border px-5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-text-secondary bg-canvas/40">
+            <span className="tabular-nums font-medium text-text-primary">
+              {`${logStartIndex + 1}–${Math.min(
+                logStartIndex + LOG_PAGE_SIZE,
+                events.length
+              )} / ${events.length} sự kiện`}
+              {totalEvents > events.length && (
+                <span className="text-text-secondary font-normal ml-1.5">
+                  (tổng {totalEvents} trong bộ lọc)
+                </span>
+              )}
+            </span>
+
+            <div className="flex items-center gap-3">
+              <span className="tabular-nums font-mono text-text-secondary">
+                Trang {effectiveLogPage} / {totalLogPages}
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={effectiveLogPage <= 1}
+                  onClick={() =>
+                    setLogPage((p) => Math.max(1, Math.min(p, totalLogPages) - 1))
+                  }
+                  className={`inline-flex items-center gap-1 px-2.5 h-8 rounded border border-border text-xs font-medium transition-colors ${
+                    effectiveLogPage <= 1
+                      ? "bg-surface opacity-40 cursor-not-allowed text-text-secondary"
+                      : "bg-surface hover:bg-canvas text-text-primary cursor-pointer"
+                  }`}
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                  <span>Trang trước</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={effectiveLogPage >= totalLogPages}
+                  onClick={() =>
+                    setLogPage((p) =>
+                      Math.min(totalLogPages, Math.min(p, totalLogPages) + 1)
+                    )
+                  }
+                  className={`inline-flex items-center gap-1 px-2.5 h-8 rounded border border-border text-xs font-medium transition-colors ${
+                    effectiveLogPage >= totalLogPages
+                      ? "bg-surface opacity-40 cursor-not-allowed text-text-secondary"
+                      : "bg-surface hover:bg-canvas text-text-primary cursor-pointer"
+                  }`}
+                >
+                  <span>Trang sau</span>
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </section>
 
       {/* Confirmation Modal for Safe Node Deletion (Issue #293) */}

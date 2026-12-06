@@ -98,6 +98,9 @@ export function formatAlertCountLabel(
   return `${safeTotal} sự kiện`;
 }
 
+export const DEFAULT_ALERT_PAGE_LIMIT = 100;
+export const DEFAULT_MAX_FETCHED_ALERTS = 2000;
+
 export interface ListAlertsParams {
   limit?: number;
   cursor?: string;
@@ -107,6 +110,30 @@ export interface ListAlertsParams {
   ack_status?: AlertAckStatus;
   from?: string;
   to?: string;
+}
+
+export interface GetAllAlertsOptions {
+  signal?: AbortSignal;
+  pageSize?: number;
+  maxItems?: number;
+  firstPage?: AlertPageResponse;
+}
+
+export interface AlertCollectionResponse {
+  items: Alert[];
+  total_count: number;
+  truncated: boolean;
+  next_cursor: string | null;
+  pages_fetched: number;
+}
+
+function createAbortError(signal?: AbortSignal): Error {
+  if (signal?.reason instanceof Error && signal.reason.name === "AbortError") {
+    return signal.reason;
+  }
+  const err = new Error("Alert pagination aborted");
+  err.name = "AbortError";
+  return err;
 }
 
 /**
@@ -133,6 +160,164 @@ export async function getAlerts(
         }
       : undefined,
   });
+}
+
+/**
+ * Fetches multiple cursor-paginated pages from GET /api/v1/alerts up to a defensive client ceiling.
+ * Supports optional `firstPage` reuse, AbortSignal cancellation, alert_id deduplication,
+ * and duplicate-cursor cycle protection.
+ */
+export async function getAllAlerts(
+  params?: Omit<ListAlertsParams, "cursor">,
+  options?: GetAllAlertsOptions
+): Promise<AlertCollectionResponse> {
+  const signal = options?.signal;
+  if (signal?.aborted) {
+    throw createAbortError(signal);
+  }
+
+  const rawPageSize =
+    typeof options?.pageSize === "number" && Number.isFinite(options.pageSize)
+      ? Math.floor(options.pageSize)
+      : DEFAULT_ALERT_PAGE_LIMIT;
+  const limit = Math.min(DEFAULT_ALERT_PAGE_LIMIT, Math.max(1, rawPageSize));
+
+  const rawMaxItems =
+    typeof options?.maxItems === "number" && Number.isFinite(options.maxItems)
+      ? Math.floor(options.maxItems)
+      : DEFAULT_MAX_FETCHED_ALERTS;
+  const maxItems = Math.max(1, rawMaxItems);
+  const maxPages = Math.max(1, Math.ceil(maxItems / limit));
+
+  const items: Alert[] = [];
+  const seenIds = new Set<string>();
+  const seenCursors = new Set<string>();
+  let backendTotalCount: number | null = null;
+  let pagesFetched = 0;
+  let lastNextCursor: string | null = null;
+  let overflowedPage = false;
+
+  const consumePage = (page: AlertPageResponse, isFirstPage: boolean): boolean => {
+    pagesFetched += 1;
+
+    if (
+      backendTotalCount === null &&
+      typeof page?.total_count === "number" &&
+      Number.isFinite(page.total_count) &&
+      page.total_count >= 0
+    ) {
+      backendTotalCount = Math.floor(page.total_count);
+    }
+
+    const pageItems = Array.isArray(page?.items) ? page.items : [];
+    for (const item of pageItems) {
+      if (!item || item.alert_id === undefined || item.alert_id === null) {
+        continue;
+      }
+      const alertKey = String(item.alert_id);
+      if (seenIds.has(alertKey)) {
+        continue;
+      }
+      if (items.length >= maxItems) {
+        overflowedPage = true;
+        break;
+      }
+      seenIds.add(alertKey);
+      items.push(item);
+    }
+
+    const rawCursor =
+      typeof page?.next_cursor === "string" && page.next_cursor.trim().length > 0
+        ? page.next_cursor
+        : null;
+    lastNextCursor = rawCursor;
+
+    if (!isFirstPage && pageItems.length === 0) {
+      return false;
+    }
+    if (items.length >= maxItems) {
+      return false;
+    }
+    if (pagesFetched >= maxPages) {
+      return false;
+    }
+    if (lastNextCursor === null) {
+      return false;
+    }
+    if (seenCursors.has(lastNextCursor)) {
+      return false;
+    }
+
+    return true;
+  };
+
+  let shouldContinue: boolean;
+  if (options?.firstPage !== undefined) {
+    shouldContinue = consumePage(options.firstPage, true);
+  } else {
+    let firstResp: AlertPageResponse;
+    try {
+      firstResp = await getAlerts({ ...params, limit }, { signal });
+    } catch (err) {
+      if (signal?.aborted) {
+        throw createAbortError(signal);
+      }
+      throw err;
+    }
+    if (signal?.aborted) {
+      throw createAbortError(signal);
+    }
+    shouldContinue = consumePage(firstResp, true);
+  }
+
+  while (shouldContinue && lastNextCursor !== null) {
+    if (signal?.aborted) {
+      throw createAbortError(signal);
+    }
+
+    const currentCursor = lastNextCursor;
+    seenCursors.add(currentCursor);
+
+    let nextResp: AlertPageResponse;
+    try {
+      nextResp = await getAlerts(
+        {
+          ...params,
+          limit,
+          cursor: currentCursor,
+        },
+        { signal }
+      );
+    } catch (err) {
+      if (signal?.aborted) {
+        throw createAbortError(signal);
+      }
+      throw err;
+    }
+
+    if (signal?.aborted) {
+      throw createAbortError(signal);
+    }
+
+    shouldContinue = consumePage(nextResp, false);
+  }
+
+  const totalCount =
+    backendTotalCount !== null
+      ? Math.max(backendTotalCount, items.length)
+      : items.length;
+
+  const truncated = Boolean(
+    lastNextCursor !== null || overflowedPage || totalCount > items.length
+  );
+
+  return {
+    items,
+    total_count: totalCount,
+    truncated,
+    next_cursor: lastNextCursor,
+    pages_fetched: pagesFetched,
+  };
 }
 
 /**

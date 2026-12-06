@@ -4,6 +4,9 @@ import { login, getWsTicket } from "../src/lib/api/auth.ts";
 import { getNodes, getNode } from "../src/lib/api/nodes.ts";
 import {
   getAlerts,
+  getAllAlerts,
+  DEFAULT_ALERT_PAGE_LIMIT,
+  DEFAULT_MAX_FETCHED_ALERTS,
   acknowledgeAlert,
   resolveAlertTimeRangeFrom,
   isAlertTimestampInRange,
@@ -297,6 +300,271 @@ describe("Web Integration Services & Realtime Contracts", () => {
     assert.strictEqual(isAlertTimestampInRange(undefined, "1h", fixedNow), false);
     assert.strictEqual(isAlertTimestampInRange("", "1h", fixedNow), false);
     assert.strictEqual(isAlertTimestampInRange("not-a-timestamp", "1h", fixedNow), false);
+  });
+
+  test("getAllAlerts paginates across multiple cursors (>100 items, e.g. 255 across 3 pages)", async () => {
+    assert.strictEqual(DEFAULT_ALERT_PAGE_LIMIT, 100);
+    assert.strictEqual(DEFAULT_MAX_FETCHED_ALERTS, 2000);
+
+    const makeAlert = (idx: number) => ({
+      alert_id: String(255 - idx),
+      node_id: 12,
+      gateway_id: "GW-01",
+      event_ref: idx + 1,
+      event_code: 1,
+      event_value: 400 + (idx % 50),
+      severity: "P1_HIGH" as const,
+      triggered_at: new Date(Date.parse("2026-11-08T03:00:00Z") - idx * 60_000).toISOString(),
+      received_at: new Date(Date.parse("2026-11-08T03:00:01Z") - idx * 60_000).toISOString(),
+      ack_status: "UNACKNOWLEDGED" as const,
+      acked_at: null,
+    });
+
+    const pages: Record<string, { items: ReturnType<typeof makeAlert>[]; next_cursor: string | null; total_count: number }> = {
+      "": {
+        items: Array.from({ length: 100 }, (_, i) => makeAlert(i)),
+        next_cursor: "cursor-page-2",
+        total_count: 255,
+      },
+      "cursor-page-2": {
+        items: Array.from({ length: 100 }, (_, i) => makeAlert(100 + i)),
+        next_cursor: "cursor-page-3",
+        total_count: 255,
+      },
+      "cursor-page-3": {
+        items: Array.from({ length: 55 }, (_, i) => makeAlert(200 + i)),
+        next_cursor: null,
+        total_count: 255,
+      },
+    };
+
+    const capturedUrls: URL[] = [];
+    globalThis.fetch = async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      capturedUrls.push(url);
+      const cursor = url.searchParams.get("cursor") ?? "";
+      const payload = pages[cursor];
+      assert.ok(payload, `unexpected cursor ${cursor}`);
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const result = await getAllAlerts({
+      node_id: 12,
+      gateway_id: "GW-01",
+      from: "2026-11-01T00:00:00.000Z",
+    });
+
+    assert.strictEqual(result.items.length, 255);
+    assert.strictEqual(result.total_count, 255);
+    assert.strictEqual(result.truncated, false);
+    assert.strictEqual(result.next_cursor, null);
+    assert.strictEqual(result.pages_fetched, 3);
+    assert.strictEqual(capturedUrls.length, 3);
+    assert.strictEqual(capturedUrls[0].searchParams.get("limit"), "100");
+    assert.strictEqual(capturedUrls[0].searchParams.get("cursor"), null);
+    assert.strictEqual(capturedUrls[1].searchParams.get("cursor"), "cursor-page-2");
+    assert.strictEqual(capturedUrls[2].searchParams.get("cursor"), "cursor-page-3");
+    assert.strictEqual(capturedUrls[2].searchParams.get("from"), "2026-11-01T00:00:00.000Z");
+  });
+
+  test("getAllAlerts enforces defensive maxItems ceiling, marks truncated, and preserves total_count", async () => {
+    let fetchCount = 0;
+    globalThis.fetch = async (input: RequestInfo | URL) => {
+      fetchCount += 1;
+      const url = new URL(String(input));
+      const limit = Number(url.searchParams.get("limit") || "100");
+      const pageIdx = fetchCount - 1;
+      const items = Array.from({ length: limit }, (_, i) => ({
+        alert_id: String(5000 - (pageIdx * limit + i)),
+        node_id: 12,
+        gateway_id: "GW-01",
+        event_ref: i + 1,
+        event_code: 1,
+        event_value: 100,
+        severity: "P2_MEDIUM",
+        triggered_at: "2026-11-08T03:00:00Z",
+        received_at: "2026-11-08T03:00:01Z",
+        ack_status: "UNACKNOWLEDGED",
+        acked_at: null,
+      }));
+      return new Response(
+        JSON.stringify({
+          items,
+          next_cursor: `c-${fetchCount + 1}`,
+          total_count: 500,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+
+    const result = await getAllAlerts(
+      { node_id: 12 },
+      { pageSize: 100, maxItems: 250 }
+    );
+
+    assert.strictEqual(result.items.length, 250);
+    assert.strictEqual(result.total_count, 500);
+    assert.strictEqual(result.truncated, true);
+    assert.strictEqual(result.pages_fetched, 3);
+    assert.strictEqual(fetchCount, 3);
+  });
+
+  test("getAllAlerts cancels immediately on pre-aborted and mid-pagination AbortSignal", async () => {
+    // 1. Pre-aborted signal -> 0 HTTP requests
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls += 1;
+      return new Response(JSON.stringify({ items: [], next_cursor: null }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await assert.rejects(
+      () => getAllAlerts({ node_id: 12 }, { signal: preAborted.signal }),
+      (err: unknown) => err instanceof Error && err.name === "AbortError"
+    );
+    assert.strictEqual(calls, 0);
+
+    // 2. Aborted mid-pagination (right after page 1 returns) -> never fetches page 2
+    const midAc = new AbortController();
+    let midCalls = 0;
+    globalThis.fetch = async () => {
+      midCalls += 1;
+      midAc.abort();
+      return new Response(
+        JSON.stringify({
+          items: [
+            {
+              alert_id: "901",
+              node_id: 12,
+              gateway_id: "GW-01",
+              event_ref: 1,
+              event_code: 1,
+              event_value: 50,
+              severity: "P1_HIGH",
+              triggered_at: "2026-11-08T03:00:00Z",
+              received_at: "2026-11-08T03:00:01Z",
+              ack_status: "UNACKNOWLEDGED",
+              acked_at: null,
+            },
+          ],
+          next_cursor: "next-after-abort",
+          total_count: 100,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+
+    await assert.rejects(
+      () => getAllAlerts({ node_id: 12 }, { signal: midAc.signal }),
+      (err: unknown) => err instanceof Error && err.name === "AbortError"
+    );
+    assert.strictEqual(midCalls, 1);
+  });
+
+  test("getAllAlerts deduplicates alert_id across pages, reuses firstPage, and guards cursor cycles", async () => {
+    const makeItem = (id: string) => ({
+      alert_id: id,
+      node_id: 12,
+      gateway_id: "GW-01",
+      event_ref: 1,
+      event_code: 1,
+      event_value: 10,
+      severity: "P2_MEDIUM" as const,
+      triggered_at: "2026-11-08T03:00:00Z",
+      received_at: "2026-11-08T03:00:01Z",
+      ack_status: "UNACKNOWLEDGED" as const,
+      acked_at: null,
+    });
+
+    // 1. firstPage reuse + cross-page deduplication
+    const requestedCursors: (string | null)[] = [];
+    globalThis.fetch = async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      requestedCursors.push(url.searchParams.get("cursor"));
+      return new Response(
+        JSON.stringify({
+          items: [makeItem("A2"), makeItem("A3"), makeItem("A4")],
+          next_cursor: null,
+          total_count: 4,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+
+    const dedupResult = await getAllAlerts(
+      { node_id: 12 },
+      {
+        firstPage: {
+          items: [makeItem("A1"), makeItem("A2")],
+          next_cursor: "c-2",
+          total_count: 4,
+        },
+      }
+    );
+
+    assert.deepStrictEqual(requestedCursors, ["c-2"]);
+    assert.deepStrictEqual(
+      dedupResult.items.map((a) => a.alert_id),
+      ["A1", "A2", "A3", "A4"]
+    );
+    assert.strictEqual(dedupResult.pages_fetched, 2);
+    assert.strictEqual(dedupResult.truncated, false);
+    assert.strictEqual(dedupResult.total_count, 4);
+
+    // 2. Duplicate cursor cycle guard prevents infinite loop
+    let cycleCalls = 0;
+    globalThis.fetch = async () => {
+      cycleCalls += 1;
+      return new Response(
+        JSON.stringify({
+          items: [makeItem(`C-${cycleCalls}`)],
+          next_cursor: "stuck-cursor",
+          total_count: 99,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+
+    const cycleResult = await getAllAlerts({ node_id: 12 }, { pageSize: 10, maxItems: 500 });
+    assert.strictEqual(cycleCalls, 2);
+    assert.strictEqual(cycleResult.pages_fetched, 2);
+    assert.strictEqual(cycleResult.truncated, true);
+    assert.strictEqual(cycleResult.next_cursor, "stuck-cursor");
+
+    // 3. Subsequent empty page stops pagination even with non-null cursor
+    let emptyPageCalls = 0;
+    globalThis.fetch = async () => {
+      emptyPageCalls += 1;
+      return new Response(
+        JSON.stringify({
+          items: [],
+          next_cursor: "phantom-cursor",
+          total_count: 2,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+
+    const emptyFollowup = await getAllAlerts(
+      { node_id: 12 },
+      {
+        firstPage: {
+          items: [makeItem("E1"), makeItem("E2")],
+          next_cursor: "c-empty",
+          total_count: 2,
+        },
+      }
+    );
+    assert.strictEqual(emptyPageCalls, 1);
+    assert.strictEqual(emptyFollowup.items.length, 2);
+    assert.strictEqual(emptyFollowup.pages_fetched, 2);
   });
 
   test("POST /api/v1/devices/provision submits key registration payload", async () => {
