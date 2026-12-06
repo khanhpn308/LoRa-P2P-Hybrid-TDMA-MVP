@@ -2,8 +2,8 @@
 """Unified CLI Entrypoint for ESP32 Gateway & Sensor Node Flashing and Provisioning.
 
 Dispatches cleanly to role-isolated provisioning workflows without invoking `idf.py build`:
-  - `gateway`: Prebuilt full-flash + mTLS NVS (`nvs_tls`) provisioning with optional
-               parameterized `scp` certificate fetch (strictly DEC-SEC-01 isolated).
+  - `gateway`: Prebuilt full-flash + mTLS NVS (`nvs_tls`) provisioning via `--env-file`/`-e`,
+               local `--cert-dir`, or parameterized `scp` fetch (strictly DEC-SEC-01 isolated).
   - `node`:    Prebuilt full-flash + `nvs_sec` (`K_JOIN`) provisioning with `esptool read_flash`
                protection against overwriting existing credentials/JOIN_COUNTER (DEC-SEC-06).
 """
@@ -45,8 +45,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     gw_parser = subparsers.add_parser(
         "gateway",
-        help="Flash prebuilt Gateway Master firmware and provision mTLS credentials into nvs_tls.",
-        description="Gateway Master prebuilt full-flash & mTLS NVS (nvs_tls) provisioning.",
+        help="Flash prebuilt Gateway Master firmware and provision mTLS credentials into nvs_tls (supports --env-file/-e, local --cert-dir, or scp).",
+        description="Gateway Master prebuilt full-flash & mTLS NVS (nvs_tls) provisioning with --env-file/-e, local --cert-dir, and scp support.",
     )
     provision_gateway.add_gateway_arguments(gw_parser)
 

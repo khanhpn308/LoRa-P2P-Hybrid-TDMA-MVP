@@ -39,10 +39,67 @@ Shared prebuilt full-flash resolution enforces:
 
 ## 3. Gateway Master Workflow (`gateway`)
 
-### 3.1 Dry-Run Verification (Offline, No USB Hardware or Network)
+The entrypoint [`tools/provisioning/flash_provision.py`](../../tools/provisioning/flash_provision.py) is directly executable (`chmod +x`) and supports 1-command provisioning via `-e` / `--env-file` (or `PROVISION_ENV_FILE`), short flags (`-g` / `--gateway-id`, `-p` / `--port`, `-b` / `--build-dir`, `-e` / `--env-file`), local `--cert-dir`, and single-root `--scp-remote-secrets-dir`.
 
-Using local certificate files:
+**Option precedence (strict, fail-closed):** `CLI > environment variable > --env-file > default`
+- Serial port order: `-p`/`--port` > `PROVISION_PORT` > `ESPPORT` > `--env-file` (`PROVISION_PORT` > `ESPPORT`).
+- `--env-file` is parsed strictly as `KEY=VALUE` (allowlisted keys only, regular non-symlink UTF-8 file `<= 64 KiB`, zero shell evaluation/expansion, and `PROVISION_ENV_FILE` is disallowed inside env files).
+- Safe `~/` handling: `--scp-identity` expands `~/...` locally (rejecting `~`, `~otheruser/...`, `..`, and symlinks); `--scp-remote-*` normalizes `~/...` relative to remote `$HOME` (rejecting `~`, `~otheruser/...`, `~//...`, `..`, and leading `-`).
+
+### 3.1 One-Command Setup with `.env.gateway` (Recommended)
+
+Create a local, gitignored `.env.gateway` file (use placeholders below; **never** commit `.env*` files, private keys, or secrets to Git):
+
+```dotenv
+# Placeholder-only Gateway provisioning template (choose EITHER SCP OR local GATEWAY_CERT_DIR)
+GATEWAY_ID=gw-a
+PROVISION_PORT=/dev/ttyUSB0
+GATEWAY_BUILD_DIR=firmware/gateway_master/build
+
+# Option 1: Fetch mTLS bundle via parameterized SCP (single root with broker/ + clients/)
+GATEWAY_SCP_HOST=<BROKER_SCP_HOST>
+GATEWAY_SCP_USER=<SCP_USER>
+GATEWAY_SCP_PORT=22
+GATEWAY_SCP_IDENTITY=~/.ssh/<DEPLOY_KEY>
+GATEWAY_SCP_REMOTE_SECRETS_DIR=~/deploy/secrets
+
+# Option 2 (alternative to SCP): Local certificate directory (broker/+clients/ or flat layout)
+# GATEWAY_CERT_DIR=deploy/secrets
+```
+
+Run offline dry-run verification or 1-command full-flash:
+
 ```bash
+# Offline dry-run (validates env file, paths/SCP config, and prebuilt build/ without USB or network)
+./tools/provisioning/flash_provision.py gateway -e .env.gateway --dry-run
+
+# 1-command full-flash + mTLS NVS provisioning
+./tools/provisioning/flash_provision.py gateway -e .env.gateway
+
+# Override gateway ID, serial port, or build directory on the fly via CLI (CLI > env > --env-file)
+./tools/provisioning/flash_provision.py gateway -e .env.gateway -g gw-b -p /dev/ttyUSB1 -b firmware/gateway_master/build
+
+# Or select the env file via environment variable
+PROVISION_ENV_FILE=.env.gateway ./tools/provisioning/flash_provision.py gateway --dry-run
+```
+
+### 3.2 Local `--cert-dir` & Explicit Local Certificate Flags
+
+When SCP is not configured, `--cert-dir` (or `GATEWAY_CERT_DIR`) automatically resolves either:
+- **Structured layout:** `<cert-dir>/broker/ca.crt` + `<cert-dir>/clients/<gw-id>.{crt,key}`
+- **Flat layout:** `<cert-dir>/ca.crt` + `<cert-dir>/<gw-id>.{crt,key}`
+
+If both layouts exist simultaneously, or any file/directory is a symlink or missing, the tool fails closed.
+
+```bash
+# Dry-run with local --cert-dir (structured or flat)
+./tools/provisioning/flash_provision.py gateway \
+  -g gw-a \
+  --cert-dir deploy/secrets \
+  -b firmware/gateway_master/build \
+  --dry-run
+
+# Backward-compatible explicit local certificate files
 python3 tools/provisioning/flash_provision.py gateway \
   --gateway-id gw-a \
   --ca-cert deploy/secrets/broker/ca.crt \
@@ -52,30 +109,23 @@ python3 tools/provisioning/flash_provision.py gateway \
   --dry-run
 ```
 
-Using parameterized `scp` environment variables (validates host/user/port/remote-dir and prebuilt binaries offline without opening a network connection):
+### 3.3 Parameterized `scp` Environment & Full-Flash Details
+
 ```bash
 export GATEWAY_SCP_HOST="<BROKER_SCP_HOST>"
 export GATEWAY_SCP_USER="<SCP_USER>"
 export GATEWAY_SCP_PORT="22"
-export GATEWAY_SCP_IDENTITY="$HOME/.ssh/<DEPLOY_KEY>"
-export GATEWAY_SCP_REMOTE_CA_DIR="/srv/mosquitto/secrets/broker"
-export GATEWAY_SCP_REMOTE_CLIENT_DIR="/srv/mosquitto/secrets/clients"
+export GATEWAY_SCP_IDENTITY="~/.ssh/<DEPLOY_KEY>"
+export GATEWAY_SCP_REMOTE_SECRETS_DIR="~/deploy/secrets"
 
-python3 tools/provisioning/flash_provision.py gateway \
-  --gateway-id gw-a \
-  --build-dir firmware/gateway_master/build \
-  --dry-run
+# Offline dry-run (no network scp or esptool)
+./tools/provisioning/flash_provision.py gateway -g gw-a -b firmware/gateway_master/build --dry-run
+
+# Full-flash + mTLS provisioning to ESP32 Gateway
+./tools/provisioning/flash_provision.py gateway -g gw-a -b firmware/gateway_master/build -p /dev/ttyUSB0
 ```
 
-### 3.2 Full-Flash + mTLS Provisioning to ESP32 Gateway
-
-```bash
-python3 tools/provisioning/flash_provision.py gateway \
-  --gateway-id gw-a \
-  --build-dir firmware/gateway_master/build \
-  --port /dev/ttyUSB0
-```
-
+- `--scp-remote-secrets-dir` (`GATEWAY_SCP_REMOTE_SECRETS_DIR`) derives `<root>/broker/ca.crt` and `<root>/clients/<gw-id>.{crt,key}`; `--scp-remote-ca-dir` and `--scp-remote-client-dir` can still override either path individually. Combining `--scp-remote-secrets-dir` with flat `--scp-remote-dir` fails closed as ambiguous.
 - When using `scp`, the tool transfers exactly three explicit files (`ca.crt`, `<gw-id>.crt`, `<gw-id>.key`) with `shell=False` and `--` option termination (no wildcards).
 - Target directory permissions are set to `0700` and `<gw-id>.key` to `0600`.
 - OpenSSL checks Subject CN == `--gateway-id`, cert/key public-key match, and CA signature before NVS synthesis.

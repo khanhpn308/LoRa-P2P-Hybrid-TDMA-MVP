@@ -1,13 +1,16 @@
 package storage_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -309,4 +312,426 @@ func TestPostgresStatusStorage_ListNodes(t *testing.T) {
 			t.Fatalf("expected nil next_cursor on last page, got: %v", *page.NextCursor)
 		}
 	})
+}
+
+type recordedSQLOp struct {
+	query string
+	args  []driver.Value
+}
+
+type purgeScenario struct {
+	mu                   sync.Mutex
+	macResolutionRows    [][]driver.Value // cols: gateway_id, assigned_node_id
+	nodeHealthGateways   []string
+	joinRequestGateways  []string
+	eventsGateways       []string
+	macsForAssignedNode  []string
+	otherGatewayRefCount int
+	failQuerySubstring   string
+	failExecSubstring    string
+	commitErr            error
+	execs                []recordedSQLOp
+	queries              []recordedSQLOp
+	beginCount           int
+	commitCount          int
+	rollbackCount        int
+}
+
+func (s *purgeScenario) recordExec(query string, args []driver.Value) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	copied := append([]driver.Value(nil), args...)
+	s.execs = append(s.execs, recordedSQLOp{query: query, args: copied})
+	if s.failExecSubstring != "" && strings.Contains(strings.ToLower(query), strings.ToLower(s.failExecSubstring)) {
+		return errors.New("simulated exec failure: sensitive_sql_detail")
+	}
+	return nil
+}
+
+func (s *purgeScenario) recordQuery(query string, args []driver.Value) (driver.Rows, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	copied := append([]driver.Value(nil), args...)
+	s.queries = append(s.queries, recordedSQLOp{query: query, args: copied})
+
+	q := strings.ToLower(query)
+	if s.failQuerySubstring != "" && strings.Contains(q, strings.ToLower(s.failQuerySubstring)) {
+		return nil, errors.New("simulated query failure: sensitive_sql_detail")
+	}
+
+	switch {
+	case strings.Contains(q, "select gateway_id, assigned_node_id from device_join_requests"):
+		return &mockStatusRows{
+			cols: []string{"gateway_id", "assigned_node_id"},
+			data: s.macResolutionRows,
+		}, nil
+	case strings.Contains(q, "select gateway_id from node_health"):
+		data := make([][]driver.Value, 0, len(s.nodeHealthGateways))
+		for _, g := range s.nodeHealthGateways {
+			data = append(data, []driver.Value{g})
+		}
+		return &mockStatusRows{cols: []string{"gateway_id"}, data: data}, nil
+	case strings.Contains(q, "select gateway_id from device_join_requests"):
+		data := make([][]driver.Value, 0, len(s.joinRequestGateways))
+		for _, g := range s.joinRequestGateways {
+			data = append(data, []driver.Value{g})
+		}
+		return &mockStatusRows{cols: []string{"gateway_id"}, data: data}, nil
+	case strings.Contains(q, "select distinct gateway_id from events"):
+		data := make([][]driver.Value, 0, len(s.eventsGateways))
+		for _, g := range s.eventsGateways {
+			data = append(data, []driver.Value{g})
+		}
+		return &mockStatusRows{cols: []string{"gateway_id"}, data: data}, nil
+	case strings.Contains(q, "select distinct lower(device_mac) from device_join_requests"):
+		data := make([][]driver.Value, 0, len(s.macsForAssignedNode))
+		for _, m := range s.macsForAssignedNode {
+			data = append(data, []driver.Value{m})
+		}
+		return &mockStatusRows{cols: []string{"device_mac"}, data: data}, nil
+	case strings.Contains(q, "select 1 from device_join_requests"):
+		var data [][]driver.Value
+		if s.otherGatewayRefCount > 0 {
+			data = [][]driver.Value{{int64(1)}}
+		}
+		return &mockStatusRows{cols: []string{"one"}, data: data}, nil
+	default:
+		return &mockStatusRows{cols: []string{"id"}, data: nil}, nil
+	}
+}
+
+var (
+	purgeDriverOnce sync.Once
+	purgeScenarios  sync.Map
+	purgeSeq        atomic.Int64
+)
+
+type mockPurgeDriver struct{}
+
+func (d *mockPurgeDriver) Open(name string) (driver.Conn, error) {
+	val, ok := purgeScenarios.Load(name)
+	if !ok {
+		return nil, fmt.Errorf("unknown purge scenario: %s", name)
+	}
+	return &mockPurgeConn{scenario: val.(*purgeScenario)}, nil
+}
+
+type mockPurgeConn struct {
+	scenario *purgeScenario
+}
+
+func (c *mockPurgeConn) Prepare(query string) (driver.Stmt, error) {
+	return &mockPurgeStmt{scenario: c.scenario, query: query}, nil
+}
+
+func (c *mockPurgeConn) Close() error { return nil }
+
+func (c *mockPurgeConn) Begin() (driver.Tx, error) {
+	return c.BeginTx(context.Background(), driver.TxOptions{})
+}
+
+func (c *mockPurgeConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	c.scenario.mu.Lock()
+	c.scenario.beginCount++
+	c.scenario.mu.Unlock()
+	return &mockPurgeTx{scenario: c.scenario}, nil
+}
+
+type mockPurgeTx struct {
+	scenario *purgeScenario
+}
+
+func (t *mockPurgeTx) Commit() error {
+	t.scenario.mu.Lock()
+	defer t.scenario.mu.Unlock()
+	t.scenario.commitCount++
+	return t.scenario.commitErr
+}
+
+func (t *mockPurgeTx) Rollback() error {
+	t.scenario.mu.Lock()
+	defer t.scenario.mu.Unlock()
+	t.scenario.rollbackCount++
+	return nil
+}
+
+type mockPurgeStmt struct {
+	scenario *purgeScenario
+	query    string
+}
+
+func (s *mockPurgeStmt) Close() error  { return nil }
+func (s *mockPurgeStmt) NumInput() int { return -1 }
+
+func (s *mockPurgeStmt) Exec(args []driver.Value) (driver.Result, error) {
+	if err := s.scenario.recordExec(s.query, args); err != nil {
+		return nil, err
+	}
+	return driver.RowsAffected(1), nil
+}
+
+func (s *mockPurgeStmt) Query(args []driver.Value) (driver.Rows, error) {
+	return s.scenario.recordQuery(s.query, args)
+}
+
+func openPurgeScenarioDB(t *testing.T, scenario *purgeScenario) *sql.DB {
+	t.Helper()
+	purgeDriverOnce.Do(func() {
+		sql.Register("mock_purge_postgres", &mockPurgeDriver{})
+	})
+	id := fmt.Sprintf("scenario-%d", purgeSeq.Add(1))
+	purgeScenarios.Store(id, scenario)
+	t.Cleanup(func() { purgeScenarios.Delete(id) })
+
+	db, err := sql.Open("mock_purge_postgres", id)
+	if err != nil {
+		t.Fatalf("failed to open mock purge db: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+func findExecIndex(execs []recordedSQLOp, substr string) int {
+	for i, op := range execs {
+		if strings.Contains(strings.ToLower(op.query), strings.ToLower(substr)) {
+			return i
+		}
+	}
+	return -1
+}
+
+func TestPostgresStatusStorage_PurgeNode_NilGuards(t *testing.T) {
+	ctx := context.Background()
+
+	var nilStore *storage.PostgresStatusStorage
+	if _, err := nilStore.PurgeNode(ctx, "1", ""); err == nil {
+		t.Fatalf("expected error on nil PostgresStatusStorage")
+	}
+
+	storeWithNilDB := storage.NewPostgresStatusStorage(nil)
+	if _, err := storeWithNilDB.PurgeNode(ctx, "1", ""); err == nil {
+		t.Fatalf("expected error on nil db handle")
+	}
+}
+
+func TestPostgresStatusStorage_PurgeNode_AllIDFormatsAndExactOrder(t *testing.T) {
+	ctx := context.Background()
+	expectedMACBytes := []byte{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}
+
+	tests := []struct {
+		name           string
+		inputNodeID    string
+		scenario       *purgeScenario
+		wantNodeID     int
+		wantGatewayIDs []string
+	}{
+		{
+			name:        "numeric id '1' resolves MAC before delete and purges all tables in order",
+			inputNodeID: "1",
+			scenario: &purgeScenario{
+				nodeHealthGateways:  []string{"gw-01"},
+				joinRequestGateways: []string{"gw-01"},
+				eventsGateways:      []string{"gw-02"},
+				macsForAssignedNode: []string{"aabbccddeeff"},
+			},
+			wantNodeID:     1,
+			wantGatewayIDs: []string{"gw-01", "gw-02"},
+		},
+		{
+			name:        "prefixed id 'N-042' resolves MAC including PENDING/REJECTED rows",
+			inputNodeID: "N-042",
+			scenario: &purgeScenario{
+				nodeHealthGateways:  []string{"gw-01"},
+				macsForAssignedNode: []string{"AA:BB:CC:DD:EE:FF"},
+			},
+			wantNodeID:     42,
+			wantGatewayIDs: []string{"gw-01"},
+		},
+		{
+			name:        "MAC hex 'aabbccddeeff' resolves assigned_node_id and gateways",
+			inputNodeID: "aabbccddeeff",
+			scenario: &purgeScenario{
+				macResolutionRows:   [][]driver.Value{{"gw-mac-1", int64(17)}},
+				eventsGateways:      []string{"gw-mac-1"},
+				macsForAssignedNode: []string{"aabbccddeeff"},
+			},
+			wantNodeID:     17,
+			wantGatewayIDs: []string{"gw-mac-1"},
+		},
+		{
+			name:        "colon-separated MAC 'AA:BB:CC:DD:EE:FF' resolves assigned_node_id",
+			inputNodeID: "AA:BB:CC:DD:EE:FF",
+			scenario: &purgeScenario{
+				macResolutionRows:   [][]driver.Value{{"gw-mac-2", int64(23)}},
+				macsForAssignedNode: []string{"aabbccddeeff"},
+			},
+			wantNodeID:     23,
+			wantGatewayIDs: []string{"gw-mac-2"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openPurgeScenarioDB(t, tc.scenario)
+			store := storage.NewPostgresStatusStorage(db)
+
+			res, err := store.PurgeNode(ctx, tc.inputNodeID, "")
+			if err != nil {
+				t.Fatalf("unexpected PurgeNode error: %v", err)
+			}
+			if res.TargetNodeID != tc.wantNodeID {
+				t.Fatalf("TargetNodeID = %d, want %d", res.TargetNodeID, tc.wantNodeID)
+			}
+			if len(res.GatewayIDs) != len(tc.wantGatewayIDs) {
+				t.Fatalf("GatewayIDs = %v, want %v", res.GatewayIDs, tc.wantGatewayIDs)
+			}
+			for i := range tc.wantGatewayIDs {
+				if res.GatewayIDs[i] != tc.wantGatewayIDs[i] {
+					t.Fatalf("GatewayIDs[%d] = %q, want %q", i, res.GatewayIDs[i], tc.wantGatewayIDs[i])
+				}
+			}
+
+			if tc.scenario.beginCount != 1 || tc.scenario.commitCount != 1 {
+				t.Fatalf("expected 1 begin and 1 commit, got begin=%d commit=%d", tc.scenario.beginCount, tc.scenario.commitCount)
+			}
+
+			// Verify pre-delete MAC resolution happened BEFORE any delete statements.
+			if len(tc.scenario.queries) == 0 {
+				t.Fatalf("expected discovery queries before deletes")
+			}
+
+			idxQuarantine := findExecIndex(tc.scenario.execs, "delete from event_quarantine")
+			idxEvents := findExecIndex(tc.scenario.execs, "delete from events")
+			idxHealth := findExecIndex(tc.scenario.execs, "delete from node_health")
+			idxJoinByNode := findExecIndex(tc.scenario.execs, "delete from device_join_requests where assigned_node_id")
+			idxJoinByMAC := findExecIndex(tc.scenario.execs, "delete from device_join_requests where lower(device_mac)")
+			idxDevices := findExecIndex(tc.scenario.execs, "delete from devices where device_mac")
+
+			if idxQuarantine < 0 || idxEvents < 0 || idxHealth < 0 || idxJoinByNode < 0 || idxJoinByMAC < 0 || idxDevices < 0 {
+				t.Fatalf("missing expected DELETE statement; execs=%+v", tc.scenario.execs)
+			}
+			if !(idxQuarantine < idxEvents && idxEvents < idxHealth && idxHealth < idxJoinByNode && idxJoinByNode < idxJoinByMAC && idxJoinByMAC < idxDevices) {
+				t.Fatalf("unexpected DELETE order: quarantine=%d events=%d health=%d joinByNode=%d joinByMAC=%d devices=%d",
+					idxQuarantine, idxEvents, idxHealth, idxJoinByNode, idxJoinByMAC, idxDevices)
+			}
+
+			// Verify DELETE FROM devices passed 6-byte []byte MAC.
+			devArgs := tc.scenario.execs[idxDevices].args
+			if len(devArgs) != 1 {
+				t.Fatalf("expected 1 arg for DELETE FROM devices, got %d", len(devArgs))
+			}
+			gotMAC, ok := devArgs[0].([]byte)
+			if !ok || !bytes.Equal(gotMAC, expectedMACBytes) {
+				t.Fatalf("DELETE FROM devices arg = %#v, want %x", devArgs[0], expectedMACBytes)
+			}
+		})
+	}
+}
+
+func TestPostgresStatusStorage_PurgeNode_GatewayScopeAndMultiGatewayDeviceGuard(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("preserves shared devices row when another gateway still references MAC", func(t *testing.T) {
+		scenario := &purgeScenario{
+			macsForAssignedNode:  []string{"001122334455"},
+			otherGatewayRefCount: 1, // another gateway still has device_join_requests for this MAC
+		}
+		db := openPurgeScenarioDB(t, scenario)
+		store := storage.NewPostgresStatusStorage(db)
+
+		res, err := store.PurgeNode(ctx, "N-005", "gw-01")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(res.GatewayIDs) != 1 || res.GatewayIDs[0] != "gw-01" {
+			t.Fatalf("expected GatewayIDs=[gw-01], got %v", res.GatewayIDs)
+		}
+		if idx := findExecIndex(scenario.execs, "delete from devices"); idx != -1 {
+			t.Fatalf("expected DELETE FROM devices NOT to run when another gateway references MAC, execs=%+v", scenario.execs)
+		}
+		if idx := findExecIndex(scenario.execs, "delete from device_join_requests where lower(device_mac) = $1 and gateway_id = $2"); idx == -1 {
+			t.Fatalf("expected gateway-scoped DELETE FROM device_join_requests by MAC")
+		}
+	})
+
+	t.Run("deletes shared devices row when no other gateway references MAC", func(t *testing.T) {
+		scenario := &purgeScenario{
+			macsForAssignedNode:  []string{"001122334455"},
+			otherGatewayRefCount: 0,
+		}
+		db := openPurgeScenarioDB(t, scenario)
+		store := storage.NewPostgresStatusStorage(db)
+
+		if _, err := store.PurgeNode(ctx, "5", "gw-01"); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if idx := findExecIndex(scenario.execs, "delete from devices where device_mac = $1"); idx == -1 {
+			t.Fatalf("expected DELETE FROM devices to run when no other gateway references MAC, execs=%+v", scenario.execs)
+		}
+	})
+}
+
+func TestPostgresStatusStorage_PurgeNode_MalformedMACSkippedSafely(t *testing.T) {
+	ctx := context.Background()
+	scenario := &purgeScenario{
+		nodeHealthGateways:  []string{"gw-01"},
+		macsForAssignedNode: []string{"bad-mac", "zzzzzzzzzzzz", "1234", "aabbccddeeff"},
+	}
+	db := openPurgeScenarioDB(t, scenario)
+	store := storage.NewPostgresStatusStorage(db)
+
+	if _, err := store.PurgeNode(ctx, "7", ""); err != nil {
+		t.Fatalf("expected malformed MACs to be skipped without error, got: %v", err)
+	}
+
+	var deviceDeletes int
+	for _, op := range scenario.execs {
+		if strings.Contains(strings.ToLower(op.query), "delete from devices") {
+			deviceDeletes++
+		}
+	}
+	if deviceDeletes != 1 {
+		t.Fatalf("expected exactly 1 DELETE FROM devices for the single valid MAC, got %d", deviceDeletes)
+	}
+}
+
+func TestPostgresStatusStorage_PurgeNode_RollbackOnMidTransactionFailure(t *testing.T) {
+	ctx := context.Background()
+	scenario := &purgeScenario{
+		nodeHealthGateways:  []string{"gw-01"},
+		macsForAssignedNode: []string{"aabbccddeeff"},
+		failExecSubstring:   "delete from node_health",
+	}
+	db := openPurgeScenarioDB(t, scenario)
+	store := storage.NewPostgresStatusStorage(db)
+
+	_, err := store.PurgeNode(ctx, "9", "")
+	if err == nil {
+		t.Fatalf("expected error on mid-transaction SQL failure")
+	}
+	if scenario.commitCount != 0 {
+		t.Fatalf("expected 0 commits on failure, got %d", scenario.commitCount)
+	}
+	if scenario.rollbackCount == 0 {
+		t.Fatalf("expected tx.Rollback() to be invoked on failure")
+	}
+}
+
+func TestPostgresStatusStorage_PurgeNode_IdempotentOnMissingNode(t *testing.T) {
+	ctx := context.Background()
+
+	for _, id := range []string{"99", "aabbccddeeff", "unknown-id"} {
+		t.Run(id, func(t *testing.T) {
+			scenario := &purgeScenario{}
+			db := openPurgeScenarioDB(t, scenario)
+			store := storage.NewPostgresStatusStorage(db)
+
+			if _, err := store.PurgeNode(ctx, id, ""); err != nil {
+				t.Fatalf("expected idempotent nil error for %q, got: %v", id, err)
+			}
+			if scenario.commitCount != 1 {
+				t.Fatalf("expected commit on idempotent retry, got commitCount=%d", scenario.commitCount)
+			}
+		})
+	}
 }

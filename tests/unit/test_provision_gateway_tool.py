@@ -32,13 +32,17 @@ from tools.provisioning.nvs_generator import (  # noqa: E402
     validate_pem_bytes,
 )
 from tools.provisioning.provision_gateway import (  # noqa: E402
+    ALLOWED_GATEWAY_ENV_FILE_KEYS,
     EXIT_ERROR,
     EXIT_SUCCESS,
+    MAX_ENV_FILE_BYTES,
     ProvisioningError,
     build_parser,
     extract_cert_common_name,
     fetch_gateway_certs_via_scp,
+    load_gateway_env_file,
     main as provision_gateway_main,
+    resolve_local_cert_dir,
     validate_scp_cert_dir,
     validate_scp_host,
     validate_scp_identity,
@@ -62,14 +66,24 @@ def make_synthetic_pem(label: str, body_chars: int = 1200) -> bytes:
 
 
 _GATEWAY_SCP_ENV_KEYS = (
+    "PROVISION_ENV_FILE",
+    "GATEWAY_ID",
+    "PROVISION_PORT",
+    "ESPPORT",
+    "GATEWAY_BUILD_DIR",
+    "GATEWAY_FIRMWARE_BIN",
+    "GATEWAY_CA_CERT",
+    "GATEWAY_CLIENT_CERT",
+    "GATEWAY_CLIENT_KEY",
+    "GATEWAY_CERT_DIR",
     "GATEWAY_SCP_HOST",
     "GATEWAY_SCP_USER",
     "GATEWAY_SCP_PORT",
     "GATEWAY_SCP_IDENTITY",
     "GATEWAY_SCP_REMOTE_DIR",
+    "GATEWAY_SCP_REMOTE_SECRETS_DIR",
     "GATEWAY_SCP_REMOTE_CA_DIR",
     "GATEWAY_SCP_REMOTE_CLIENT_DIR",
-    "GATEWAY_CERT_DIR",
 )
 
 
@@ -1126,6 +1140,646 @@ class TestGatewayDECSec01AndSCPFullFlash(unittest.TestCase):
         self.assertEqual(len(data), DEFAULT_PARTITION_SIZE)
         for expected_name in ("key.bin", "nvs_tls.bin", "nvs_tls.csv", "gw.bin", "ca.bin", "cert.bin"):
             self.assertIn(expected_name, wiped_names)
+
+
+def _create_local_cert_tree(root: Path, gateway_id: str = "gw-a", *, structured: bool = True) -> Path:
+    cert_dir = root / ("certs_structured" if structured else "certs_flat")
+    ca_pem = make_synthetic_pem("CERTIFICATE", 300)
+    cert_pem = make_synthetic_pem("CERTIFICATE", 300)
+    key_pem = make_synthetic_pem("PRIVATE " + "KEY", 350)
+    if structured:
+        (cert_dir / "broker").mkdir(parents=True, exist_ok=True)
+        (cert_dir / "clients").mkdir(parents=True, exist_ok=True)
+        (cert_dir / "broker" / "ca.crt").write_bytes(ca_pem)
+        (cert_dir / "clients" / f"{gateway_id}.crt").write_bytes(cert_pem)
+        (cert_dir / "clients" / f"{gateway_id}.key").write_bytes(key_pem)
+    else:
+        cert_dir.mkdir(parents=True, exist_ok=True)
+        (cert_dir / "ca.crt").write_bytes(ca_pem)
+        (cert_dir / f"{gateway_id}.crt").write_bytes(cert_pem)
+        (cert_dir / f"{gateway_id}.key").write_bytes(key_pem)
+    return cert_dir
+
+
+class TestGatewayOneCommandProvisioning(unittest.TestCase):
+    """Tests for Issue #515: --env-file, precedence, short flags, ~/ handling, secrets-dir, and local --cert-dir."""
+
+    def test_load_gateway_env_file_valid_quotes_comments_and_all_allowlisted_keys(self):
+        self.assertNotIn("PROVISION_ENV_FILE", ALLOWED_GATEWAY_ENV_FILE_KEYS)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env_path = Path(tmpdir) / ".env.gateway"
+            lines = [
+                "# Gateway provisioning env file",
+                "",
+                "   # indented comment",
+                "GATEWAY_ID = gw-a",
+                'PROVISION_PORT="/dev/ttyUSB0"',
+                "ESPPORT='/dev/ttyUSB1'",
+                "GATEWAY_BUILD_DIR=firmware/gateway_master/build",
+                "GATEWAY_FIRMWARE_BIN=firmware/gateway_master/build/gateway_master.bin",
+                "GATEWAY_CA_CERT=/tmp/ca.crt",
+                "GATEWAY_CLIENT_CERT=/tmp/gw-a.crt",
+                "GATEWAY_CLIENT_KEY=/tmp/gw-a.key",
+                "GATEWAY_CERT_DIR=deploy/secrets",
+                "GATEWAY_SCP_HOST=broker.internal",
+                "GATEWAY_SCP_USER=deploy",
+                "GATEWAY_SCP_PORT=2222",
+                'GATEWAY_SCP_IDENTITY="$HOME/.ssh/no_expand_literal"',
+                "GATEWAY_SCP_REMOTE_DIR=~/flat/certs",
+                "GATEWAY_SCP_REMOTE_SECRETS_DIR='~/deploy/secrets'",
+                "GATEWAY_SCP_REMOTE_CA_DIR=~/deploy/secrets/broker",
+                "GATEWAY_SCP_REMOTE_CLIENT_DIR=$(no_shell_eval)",
+            ]
+            env_path.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
+
+            parsed = load_gateway_env_file(env_path)
+            self.assertEqual(set(parsed.keys()), set(ALLOWED_GATEWAY_ENV_FILE_KEYS))
+            self.assertEqual(parsed["GATEWAY_ID"], "gw-a")
+            self.assertEqual(parsed["PROVISION_PORT"], "/dev/ttyUSB0")
+            self.assertEqual(parsed["ESPPORT"], "/dev/ttyUSB1")
+            self.assertEqual(parsed["GATEWAY_SCP_PORT"], "2222")
+            # Zero shell expansion or evaluation
+            self.assertEqual(parsed["GATEWAY_SCP_IDENTITY"], "$HOME/.ssh/no_expand_literal")
+            self.assertEqual(parsed["GATEWAY_SCP_REMOTE_SECRETS_DIR"], "~/deploy/secrets")
+            self.assertEqual(parsed["GATEWAY_SCP_REMOTE_CLIENT_DIR"], "$(no_shell_eval)")
+
+    def test_load_gateway_env_file_rejects_malformed_security_and_oversized_inputs(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            secret_marker = "SUPER_SECRET_SENTINEL_998877"
+
+            # Non-str/PathLike, empty, whitespace, control chars, leading '-', traversal
+            for bad in (
+                None,
+                123,
+                "",
+                "   ",
+                Path("/tmp/bad\x00.env"),
+                Path("/tmp/bad\n.env"),
+                Path("/tmp/bad\x7f.env"),
+                Path("-evil.env"),
+                root / "-leading_dash.env",
+                Path("../outside.env"),
+                root / "sub" / ".." / "escape.env",
+            ):
+                with self.assertRaises(ProvisioningError, msg=f"Expected rejection for {bad!r}"):
+                    load_gateway_env_file(bad)  # type: ignore[arg-type]
+
+            # Directory instead of regular file
+            with self.assertRaises(ProvisioningError):
+                load_gateway_env_file(root)
+
+            # Symlink rejected
+            real_env = root / "real.env"
+            real_env.write_text("GATEWAY_ID=gw-a\n", encoding="utf-8")
+            sym_env = root / "link.env"
+            sym_env.symlink_to(real_env)
+            with self.assertRaises(ProvisioningError) as sym_ctx:
+                load_gateway_env_file(sym_env)
+            self.assertNotIn(str(root), str(sym_ctx.exception))
+
+            # Oversized (> MAX_ENV_FILE_BYTES)
+            big_env = root / "big.env"
+            big_env.write_text("#" * (MAX_ENV_FILE_BYTES + 1), encoding="utf-8")
+            with self.assertRaises(ProvisioningError):
+                load_gateway_env_file(big_env)
+
+            # Non-UTF-8 bytes
+            bad_utf8 = root / "bad_utf8.env"
+            bad_utf8.write_bytes(b"GATEWAY_ID=\xff\xfe\n")
+            with self.assertRaises(ProvisioningError):
+                load_gateway_env_file(bad_utf8)
+
+            # Malformed lines, export syntax, disallowed keys, PROVISION_ENV_FILE, control chars
+            bad_contents = [
+                f"MISSING_EQUALS_{secret_marker}\n",
+                f"export GATEWAY_ID={secret_marker}\n",
+                f"gateway_id={secret_marker}\n",
+                f"1BAD_KEY={secret_marker}\n",
+                f"{'A' * 65}={secret_marker}\n",
+                f"DISALLOWED_KEY={secret_marker}\n",
+                f"PROVISION_ENV_FILE={secret_marker}\n",
+                f"GATEWAY_ID={secret_marker}\x00tail\n",
+                f"GATEWAY_ID={secret_marker}\x0btail\n",
+                f"GATEWAY_ID={secret_marker}\rtail\n",
+                f"GATEWAY_ID={secret_marker}\x7ftail\n",
+            ]
+            for idx, body in enumerate(bad_contents):
+                f_path = root / f"case_{idx}.env"
+                f_path.write_text(body, encoding="utf-8")
+                with self.assertRaises(ProvisioningError, msg=f"Expected failure for case {idx}: {body!r}") as ctx:
+                    load_gateway_env_file(f_path)
+                err_msg = str(ctx.exception)
+                self.assertNotIn(secret_marker, err_msg, "Error message must never leak env file values")
+                self.assertNotIn(str(root), err_msg, "Error message must never leak full file path")
+                self.assertIn(f_path.name, err_msg)
+
+    def test_validate_scp_identity_tilde_expansion_and_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_home = Path(tmpdir) / "home_ops"
+            ssh_dir = fake_home / ".ssh"
+            ssh_dir.mkdir(parents=True)
+            real_key = ssh_dir / "id_ed25519"
+            real_key.write_text("placeholder", encoding="utf-8")
+            sym_key = ssh_dir / "sym_key"
+            sym_key.symlink_to(real_key)
+
+            with patch.dict(os.environ, {"HOME": str(fake_home)}, clear=False):
+                self.assertEqual(validate_scp_identity(Path("~/.ssh/id_ed25519")), real_key.resolve())
+                for bad in (
+                    None,
+                    42,
+                    "",
+                    "   ",
+                    Path("~"),
+                    Path("~/"),
+                    Path("~otheruser/.ssh/id_ed25519"),
+                    Path("~/../escape"),
+                    Path("~/.ssh/../.ssh/id_ed25519"),
+                    Path("~/.ssh/sym_key"),
+                    Path("~/.ssh/missing_key"),
+                    Path("-oProxyCommand=sh"),
+                    Path("/tmp/bad\x00key"),
+                    Path("/tmp/bad\nkey"),
+                    Path("/tmp/bad\x7fkey"),
+                    ssh_dir,
+                ):
+                    with self.assertRaises(ProvisioningError, msg=f"Expected rejection for {bad!r}"):
+                        validate_scp_identity(bad)  # type: ignore[arg-type]
+
+    def test_validate_scp_remote_dir_tilde_normalization_and_fail_closed(self):
+        self.assertEqual(validate_scp_remote_dir("~/deploy/secrets/broker"), "deploy/secrets/broker")
+        self.assertEqual(validate_scp_remote_dir("~/deploy/secrets/"), "deploy/secrets")
+        self.assertEqual(validate_scp_remote_dir("/srv/mosquitto/secrets"), "/srv/mosquitto/secrets")
+        self.assertEqual(validate_scp_remote_dir("deploy/secrets"), "deploy/secrets")
+
+        for bad in (
+            "",
+            "   ",
+            "~",
+            "~/",
+            "~otheruser/secrets",
+            "~//etc",
+            "~/../etc",
+            "~/deploy/../../etc",
+            "~/-rf",
+            "~/./-rf",
+            "~/.",
+            "~/a/~b",
+            "~/a b",
+            "~/a:b",
+            "~/a;id",
+            "~/a\nb",
+            "~/a\x00b",
+            "~/a\x7fb",
+        ):
+            with self.assertRaises(ProvisioningError, msg=f"Expected rejection for {bad!r}"):
+                validate_scp_remote_dir(bad)
+
+    def test_precedence_cli_over_env_over_env_file_over_default(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            build_file = _create_gateway_build_dir(root / "from_file")
+            build_env = _create_gateway_build_dir(root / "from_env")
+            build_cli = _create_gateway_build_dir(root / "from_cli")
+
+            env_file_1 = root / "one.env"
+            env_file_1.write_text(
+                "\n".join(
+                    [
+                        "GATEWAY_ID=gw-file",
+                        "PROVISION_PORT=/dev/ttyFILE_PROV",
+                        "ESPPORT=/dev/ttyFILE_ESP",
+                        f"GATEWAY_BUILD_DIR={build_file}",
+                        "GATEWAY_SCP_HOST=file.broker.internal",
+                        "GATEWAY_SCP_USER=file_user",
+                        "GATEWAY_SCP_PORT=2201",
+                        "GATEWAY_SCP_REMOTE_SECRETS_DIR=~/file/secrets",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            env_file_2 = root / "two.env"
+            env_file_2.write_text(
+                "\n".join(
+                    [
+                        "GATEWAY_ID=gw-two",
+                        "ESPPORT=/dev/ttyTWO_ESP",
+                        f"GATEWAY_BUILD_DIR={build_file}",
+                        "GATEWAY_SCP_HOST=two.broker.internal",
+                        "GATEWAY_SCP_USER=two_user",
+                        "GATEWAY_SCP_PORT=2202",
+                        "GATEWAY_SCP_REMOTE_SECRETS_DIR=~/two/secrets",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # 1) PROVISION_ENV_FILE supplies values when env/CLI omit them
+            with (
+                patch.dict(os.environ, _clean_scp_env({"PROVISION_ENV_FILE": str(env_file_1)}), clear=True),
+                self.assertLogs("provision_gateway", level="INFO") as logs,
+            ):
+                rc = provision_gateway_main(["--dry-run"])
+            self.assertEqual(rc, EXIT_SUCCESS)
+            joined = "\n".join(logs.output)
+            self.assertIn("gateway_id='gw-file'", joined)
+            self.assertIn("file_user@file.broker.internal:file/secrets/broker/ca.crt", joined)
+            self.assertIn("file_user@file.broker.internal:file/secrets/clients/gw-file.crt", joined)
+            self.assertIn(str(build_file.resolve()), joined)
+
+            # 2) CLI -e beats PROVISION_ENV_FILE
+            with (
+                patch.dict(os.environ, _clean_scp_env({"PROVISION_ENV_FILE": str(env_file_1)}), clear=True),
+                self.assertLogs("provision_gateway", level="INFO") as logs,
+            ):
+                rc = provision_gateway_main(["-e", str(env_file_2), "--dry-run"])
+            self.assertEqual(rc, EXIT_SUCCESS)
+            joined = "\n".join(logs.output)
+            self.assertIn("gateway_id='gw-two'", joined)
+            self.assertIn("two_user@two.broker.internal:two/secrets/broker/ca.crt", joined)
+
+            # 3) env beats --env-file; empty env "" falls through to --env-file
+            with (
+                patch.dict(
+                    os.environ,
+                    _clean_scp_env(
+                        {
+                            "GATEWAY_ID": "gw-env",
+                            "GATEWAY_BUILD_DIR": str(build_env),
+                            "GATEWAY_SCP_HOST": "env.broker.internal",
+                            "GATEWAY_SCP_USER": "",  # empty -> falls back to env-file
+                            "GATEWAY_SCP_PORT": "",  # empty -> falls back to env-file
+                        }
+                    ),
+                    clear=True,
+                ),
+                self.assertLogs("provision_gateway", level="INFO") as logs,
+            ):
+                rc = provision_gateway_main(["-e", str(env_file_1), "--dry-run"])
+            self.assertEqual(rc, EXIT_SUCCESS)
+            joined = "\n".join(logs.output)
+            self.assertIn("gateway_id='gw-env'", joined)
+            self.assertIn("file_user@env.broker.internal:file/secrets/clients/gw-env.crt", joined)
+            self.assertIn(str(build_env.resolve()), joined)
+
+            # 4) Explicit CLI -g gw-a (even though "gw-a" is default!) beats env GATEWAY_ID=gw-env
+            with (
+                patch.dict(
+                    os.environ,
+                    _clean_scp_env({"GATEWAY_ID": "gw-env", "GATEWAY_BUILD_DIR": str(build_env)}),
+                    clear=True,
+                ),
+                self.assertLogs("provision_gateway", level="INFO") as logs,
+            ):
+                rc = provision_gateway_main(
+                    ["-e", str(env_file_1), "-g", "gw-a", "-b", str(build_cli), "--dry-run"]
+                )
+            self.assertEqual(rc, EXIT_SUCCESS)
+            joined = "\n".join(logs.output)
+            self.assertIn("gateway_id='gw-a'", joined)
+            self.assertIn(str(build_cli.resolve()), joined)
+
+            # 5) Port precedence: CLI -p > PROVISION_PORT > ESPPORT > file[PROVISION_PORT] > file[ESPPORT]
+            # Verify via mocked full-flash on local cert-dir
+            cert_dir = _create_local_cert_tree(root, gateway_id="gw-port", structured=True)
+            port_env_file = root / "port.env"
+            port_env_file.write_text(
+                f"GATEWAY_ID=gw-port\nGATEWAY_CERT_DIR={cert_dir}\nPROVISION_PORT=/dev/ttyFPROV\nESPPORT=/dev/ttyFESP\n",
+                encoding="utf-8",
+            )
+            port_env_file_esp_only = root / "port_esp.env"
+            port_env_file_esp_only.write_text(
+                f"GATEWAY_ID=gw-port\nGATEWAY_CERT_DIR={cert_dir}\nESPPORT=/dev/ttyFESP\n",
+                encoding="utf-8",
+            )
+
+            cases = [
+                (["-e", str(port_env_file), "-p", "/dev/ttyCLI", "--skip-cn-check"], {"PROVISION_PORT": "/dev/ttyEPROV", "ESPPORT": "/dev/ttyEESP"}, "/dev/ttyCLI"),
+                (["-e", str(port_env_file), "--skip-cn-check"], {"PROVISION_PORT": "/dev/ttyEPROV", "ESPPORT": "/dev/ttyEESP"}, "/dev/ttyEPROV"),
+                (["-e", str(port_env_file), "--skip-cn-check"], {"PROVISION_PORT": "", "ESPPORT": "/dev/ttyEESP"}, "/dev/ttyEESP"),
+                (["-e", str(port_env_file), "--skip-cn-check"], {}, "/dev/ttyFPROV"),
+                (["-e", str(port_env_file_esp_only), "--skip-cn-check"], {}, "/dev/ttyFESP"),
+            ]
+            for cli_args, env_overrides, expected_port in cases:
+                with (
+                    patch.dict(os.environ, _clean_scp_env(env_overrides), clear=True),
+                    patch("tools.provisioning.provision_gateway.find_esptool_path", return_value="/usr/bin/esptool.py"),
+                    patch("tools.provisioning.provision_gateway.flash_gateway_nvs_esptool") as mock_flash,
+                ):
+                    rc = provision_gateway_main(cli_args)
+                self.assertEqual(rc, EXIT_SUCCESS)
+                mock_flash.assert_called_once()
+                self.assertEqual(mock_flash.call_args.kwargs["port"], expected_port)
+
+            # 6) Whitespace-only port or bad port fails closed EVEN in --dry-run
+            for bad_port_env in ({"PROVISION_PORT": "   "}, {"PROVISION_PORT": "-badport"}):
+                with patch.dict(os.environ, _clean_scp_env(bad_port_env), clear=True):
+                    rc = provision_gateway_main(["-e", str(env_file_1), "--dry-run"])
+                self.assertEqual(rc, EXIT_ERROR)
+
+            # 7) Whitespace-only or non-int GATEWAY_SCP_PORT fails closed
+            for bad_scp_port in ("   ", "abc"):
+                with patch.dict(os.environ, _clean_scp_env({"GATEWAY_SCP_PORT": bad_scp_port}), clear=True):
+                    rc = provision_gateway_main(["-e", str(env_file_1), "--dry-run"])
+                self.assertEqual(rc, EXIT_ERROR)
+
+    def test_scp_remote_secrets_dir_override_ambiguity_and_full_flash(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            fake_home = root / "home"
+            (fake_home / ".ssh").mkdir(parents=True)
+            ssh_key = fake_home / ".ssh" / "id_ed25519"
+            ssh_key.write_text("placeholder", encoding="utf-8")
+            build_dir = _create_gateway_build_dir(root)
+
+            env_file = root / ".env.gateway"
+            env_file.write_text(
+                "\n".join(
+                    [
+                        "GATEWAY_ID=gw-a",
+                        "PROVISION_PORT=/dev/ttyUSB0",
+                        f"GATEWAY_BUILD_DIR={build_dir}",
+                        "GATEWAY_SCP_HOST=192.0.2.50",
+                        "GATEWAY_SCP_USER=deploy",
+                        "GATEWAY_SCP_PORT=2222",
+                        "GATEWAY_SCP_IDENTITY=~/.ssh/id_ed25519",
+                        "GATEWAY_SCP_REMOTE_SECRETS_DIR=~/deploy/secrets",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # Ambiguity: combining --scp-remote-secrets-dir and --scp-remote-dir fails closed
+            with patch.dict(os.environ, _clean_scp_env({"HOME": str(fake_home)}), clear=True):
+                rc_ambig = provision_gateway_main(
+                    ["-e", str(env_file), "--scp-remote-dir", "/srv/flat", "--dry-run"]
+                )
+            self.assertEqual(rc_ambig, EXIT_ERROR)
+
+            # Override ca-dir / client-dir alongside --scp-remote-secrets-dir
+            with (
+                patch.dict(os.environ, _clean_scp_env({"HOME": str(fake_home)}), clear=True),
+                self.assertLogs("provision_gateway", level="INFO") as logs,
+            ):
+                rc_override = provision_gateway_main(
+                    [
+                        "-e",
+                        str(env_file),
+                        "--scp-remote-ca-dir",
+                        "~/custom/ca",
+                        "--dry-run",
+                    ]
+                )
+            self.assertEqual(rc_override, EXIT_SUCCESS)
+            joined = "\n".join(logs.output)
+            self.assertIn("deploy@192.0.2.50:custom/ca/ca.crt", joined)
+            self.assertIn("deploy@192.0.2.50:deploy/secrets/clients/gw-a.crt", joined)
+
+            # Full-flash 1-command run from -e .env.gateway
+            ca_pem = make_synthetic_pem("CERTIFICATE", 350)
+            cert_pem = make_synthetic_pem("CERTIFICATE", 350)
+            key_pem = make_synthetic_pem("PRIVATE " + "KEY", 450)
+            scp_cmds: list[list[str]] = []
+            flash_cmds: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                if Path(cmd[0]).name == "scp":
+                    scp_cmds.append(cmd)
+                    dest = Path(cmd[-1])
+                    if dest.name == "ca.crt":
+                        dest.write_bytes(ca_pem)
+                    elif dest.name == "gw-a.crt":
+                        dest.write_bytes(cert_pem)
+                    elif dest.name == "gw-a.key":
+                        dest.write_bytes(key_pem)
+                    return MagicMock(returncode=0, stdout="", stderr="")
+                flash_cmds.append(cmd)
+                return MagicMock(returncode=0, stdout="OK", stderr="")
+
+            with (
+                patch.dict(os.environ, _clean_scp_env({"HOME": str(fake_home)}), clear=True),
+                patch("tools.provisioning.provision_gateway.shutil.which", return_value="/usr/bin/scp"),
+                patch("tools.provisioning.provision_gateway.find_esptool_path", return_value="/usr/bin/esptool.py"),
+                patch("tools.provisioning.provision_gateway.subprocess.run", side_effect=fake_run),
+            ):
+                rc_flash = provision_gateway_main(["-e", str(env_file), "--skip-cn-check"])
+
+            self.assertEqual(rc_flash, EXIT_SUCCESS)
+            self.assertEqual(len(scp_cmds), 3)
+            self.assertEqual(scp_cmds[0][-2], "deploy@192.0.2.50:deploy/secrets/broker/ca.crt")
+            self.assertEqual(scp_cmds[1][-2], "deploy@192.0.2.50:deploy/secrets/clients/gw-a.crt")
+            self.assertEqual(scp_cmds[2][-2], "deploy@192.0.2.50:deploy/secrets/clients/gw-a.key")
+            for cmd in scp_cmds:
+                self.assertIn("-i", cmd)
+                self.assertIn(str(ssh_key.resolve()), cmd)
+            self.assertEqual(len(flash_cmds), 1)
+            self.assertIn("/dev/ttyUSB0", flash_cmds[0])
+
+    def test_local_cert_dir_structured_flat_ambiguity_symlinks_and_full_flash(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            build_dir = _create_gateway_build_dir(root)
+            structured_dir = _create_local_cert_tree(root, gateway_id="gw-a", structured=True)
+            flat_dir = _create_local_cert_tree(root, gateway_id="gw-a", structured=False)
+
+            # Structured resolution
+            s_ca, s_cert, s_key = resolve_local_cert_dir(structured_dir, "gw-a")
+            self.assertEqual(s_ca, (structured_dir / "broker" / "ca.crt").resolve())
+            self.assertEqual(s_cert, (structured_dir / "clients" / "gw-a.crt").resolve())
+            self.assertEqual(s_key, (structured_dir / "clients" / "gw-a.key").resolve())
+
+            # Flat resolution
+            f_ca, f_cert, f_key = resolve_local_cert_dir(flat_dir, "gw-a")
+            self.assertEqual(f_ca, (flat_dir / "ca.crt").resolve())
+            self.assertEqual(f_cert, (flat_dir / "gw-a.crt").resolve())
+            self.assertEqual(f_key, (flat_dir / "gw-a.key").resolve())
+
+            # Dry-run via local --cert-dir (structured and flat)
+            with patch.dict(os.environ, _clean_scp_env(), clear=True):
+                rc_s = provision_gateway_main(
+                    ["-g", "gw-a", "--cert-dir", str(structured_dir), "-b", str(build_dir), "--skip-cn-check", "--dry-run"]
+                )
+                rc_f = provision_gateway_main(
+                    ["-g", "gw-a", "--cert-dir", str(flat_dir), "--skip-cn-check", "--dry-run"]
+                )
+            self.assertEqual(rc_s, EXIT_SUCCESS)
+            self.assertEqual(rc_f, EXIT_SUCCESS)
+
+            # Full-flash via GATEWAY_CERT_DIR from env-file
+            env_file = root / "local.env"
+            env_file.write_text(
+                f"GATEWAY_ID=gw-a\nGATEWAY_CERT_DIR={structured_dir}\nGATEWAY_BUILD_DIR={build_dir}\nPROVISION_PORT=/dev/ttyUSB0\n",
+                encoding="utf-8",
+            )
+            with (
+                patch.dict(os.environ, _clean_scp_env(), clear=True),
+                patch("tools.provisioning.provision_gateway.find_esptool_path", return_value="/usr/bin/esptool.py"),
+                patch("tools.provisioning.provision_gateway.subprocess.run", return_value=MagicMock(returncode=0, stdout="OK", stderr="")) as mock_run,
+            ):
+                rc_flash = provision_gateway_main(["-e", str(env_file), "--skip-cn-check"])
+            self.assertEqual(rc_flash, EXIT_SUCCESS)
+            mock_run.assert_called_once()
+            self.assertIn("write_flash", mock_run.call_args[0][0])
+
+            # Ambiguous directory containing BOTH structured and flat bundles fails closed
+            both_dir = root / "both_layouts"
+            (both_dir / "broker").mkdir(parents=True)
+            (both_dir / "clients").mkdir(parents=True)
+            for p in (
+                both_dir / "broker" / "ca.crt",
+                both_dir / "clients" / "gw-a.crt",
+                both_dir / "ca.crt",
+                both_dir / "gw-a.crt",
+            ):
+                p.write_bytes(make_synthetic_pem("CERTIFICATE", 250))
+            for p in (both_dir / "clients" / "gw-a.key", both_dir / "gw-a.key"):
+                p.write_bytes(make_synthetic_pem("PRIVATE " + "KEY", 250))
+            with self.assertRaises(ProvisioningError):
+                resolve_local_cert_dir(both_dir, "gw-a")
+
+            # Missing file or missing directory fails closed
+            with self.assertRaises(ProvisioningError):
+                resolve_local_cert_dir(root / "nonexistent_dir", "gw-a")
+            with self.assertRaises(ProvisioningError):
+                resolve_local_cert_dir(structured_dir, "gw-missing")
+
+            # Symlink on broker/, clients/, or cert file fails closed
+            sym_root = root / "sym_broker_dir"
+            sym_root.mkdir()
+            (sym_root / "broker").symlink_to(structured_dir / "broker")
+            (sym_root / "clients").mkdir()
+            (sym_root / "clients" / "gw-a.crt").write_bytes(make_synthetic_pem("CERTIFICATE", 250))
+            (sym_root / "clients" / "gw-a.key").write_bytes(make_synthetic_pem("PRIVATE " + "KEY", 250))
+            with self.assertRaises(ProvisioningError):
+                resolve_local_cert_dir(sym_root, "gw-a")
+
+            sym_file_dir = root / "sym_file_dir"
+            sym_file_dir.mkdir()
+            (sym_file_dir / "ca.crt").write_bytes(make_synthetic_pem("CERTIFICATE", 250))
+            (sym_file_dir / "gw-a.crt").write_bytes(make_synthetic_pem("CERTIFICATE", 250))
+            (sym_file_dir / "gw-a.key").symlink_to(flat_dir / "gw-a.key")
+            with self.assertRaises(ProvisioningError):
+                resolve_local_cert_dir(sym_file_dir, "gw-a")
+
+            # Symlink on explicit --client-key fails closed
+            with patch.dict(os.environ, _clean_scp_env(), clear=True):
+                rc_sym = provision_gateway_main(
+                    [
+                        "-g",
+                        "gw-a",
+                        "--ca-cert",
+                        str(flat_dir / "ca.crt"),
+                        "--client-cert",
+                        str(flat_dir / "gw-a.crt"),
+                        "--client-key",
+                        str(sym_file_dir / "gw-a.key"),
+                        "--skip-cn-check",
+                        "--dry-run",
+                    ]
+                )
+            self.assertEqual(rc_sym, EXIT_ERROR)
+
+            # Ambiguity: explicit CLI --cert-dir + --ca-cert fails closed
+            with patch.dict(os.environ, _clean_scp_env(), clear=True):
+                rc_cli_ambig = provision_gateway_main(
+                    [
+                        "-g",
+                        "gw-a",
+                        "--cert-dir",
+                        str(structured_dir),
+                        "--ca-cert",
+                        str(flat_dir / "ca.crt"),
+                        "--client-cert",
+                        str(flat_dir / "gw-a.crt"),
+                        "--client-key",
+                        str(flat_dir / "gw-a.key"),
+                        "--skip-cn-check",
+                        "--dry-run",
+                    ]
+                )
+            self.assertEqual(rc_cli_ambig, EXIT_ERROR)
+
+            # Ambiguity: env GATEWAY_CERT_DIR + GATEWAY_CA_CERT fails closed
+            with patch.dict(
+                os.environ,
+                _clean_scp_env(
+                    {
+                        "GATEWAY_CERT_DIR": str(structured_dir),
+                        "GATEWAY_CA_CERT": str(flat_dir / "ca.crt"),
+                        "GATEWAY_CLIENT_CERT": str(flat_dir / "gw-a.crt"),
+                        "GATEWAY_CLIENT_KEY": str(flat_dir / "gw-a.key"),
+                    }
+                ),
+                clear=True,
+            ):
+                rc_env_ambig = provision_gateway_main(["-g", "gw-a", "--skip-cn-check", "--dry-run"])
+            self.assertEqual(rc_env_ambig, EXIT_ERROR)
+
+    def test_backward_compatibility_and_env_cert_source_ambiguity(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            flat_dir = _create_local_cert_tree(root, gateway_id="gw-a", structured=False)
+            fw_bin = root / "gateway_master.bin"
+            fw_bin.write_bytes(b"\x55" * 1024)
+
+            # CLI explicit local certs override env GATEWAY_SCP_HOST and GATEWAY_CERT_DIR (backward compat)
+            with patch.dict(
+                os.environ,
+                _clean_scp_env(
+                    {
+                        "GATEWAY_SCP_HOST": "192.0.2.50",
+                        "GATEWAY_SCP_REMOTE_DIR": "/srv/certs",
+                        "GATEWAY_CERT_DIR": str(flat_dir),
+                        "GATEWAY_FIRMWARE_BIN": str(fw_bin),
+                    }
+                ),
+                clear=True,
+            ):
+                rc = provision_gateway_main(
+                    [
+                        "--gateway-id",
+                        "gw-a",
+                        "--ca-cert",
+                        str(flat_dir / "ca.crt"),
+                        "--client-cert",
+                        str(flat_dir / "gw-a.crt"),
+                        "--client-key",
+                        str(flat_dir / "gw-a.key"),
+                        "--skip-cn-check",
+                        "--dry-run",
+                    ]
+                )
+            self.assertEqual(rc, EXIT_SUCCESS)
+
+            # Env combining GATEWAY_SCP_HOST + GATEWAY_CA_CERT fails closed
+            with patch.dict(
+                os.environ,
+                _clean_scp_env(
+                    {
+                        "GATEWAY_SCP_HOST": "192.0.2.50",
+                        "GATEWAY_SCP_REMOTE_DIR": "/srv/certs",
+                        "GATEWAY_CA_CERT": str(flat_dir / "ca.crt"),
+                        "GATEWAY_CLIENT_CERT": str(flat_dir / "gw-a.crt"),
+                        "GATEWAY_CLIENT_KEY": str(flat_dir / "gw-a.key"),
+                    }
+                ),
+                clear=True,
+            ):
+                rc_ambig = provision_gateway_main(["--dry-run", "--skip-cn-check"])
+            self.assertEqual(rc_ambig, EXIT_ERROR)
+
+            # Partial explicit certs in env fail closed
+            with patch.dict(
+                os.environ,
+                _clean_scp_env({"GATEWAY_CA_CERT": str(flat_dir / "ca.crt")}),
+                clear=True,
+            ):
+                rc_partial = provision_gateway_main(["--dry-run", "--skip-cn-check"])
+            self.assertEqual(rc_partial, EXIT_ERROR)
 
 
 if __name__ == "__main__":
