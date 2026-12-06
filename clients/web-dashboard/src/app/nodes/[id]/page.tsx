@@ -11,6 +11,15 @@ import { useRealtime } from "@/lib/realtime/RealtimeContext";
 import { NodeRfQualityCard } from "@/components/rf/NodeRfQualityCard";
 import { TimeSeriesChart, TimeSeriesPoint } from "@/components/charts/TimeSeriesChart";
 import {
+  WAITING_POLL_INTERVAL_MS,
+  normalizeNodeStatus,
+  getNodeStatusPresentation,
+  parseNodeStatusChangedPayload,
+  applyNodeStatusToDetail,
+  isWaitingPollExhausted,
+  shouldPollWaitingTick,
+} from "@/components/nodes/nodeStatus";
+import {
   ArrowLeft,
   ChevronRight,
   ChevronDown,
@@ -110,6 +119,8 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
       let resolvedGwId = effectiveGwId || "";
       if (realNode) {
         resolvedGwId = realNode.gateway_id || resolvedGwId;
+        const normalizedStatus = normalizeNodeStatus(realNode.status);
+        const pres = getNodeStatusPresentation(normalizedStatus);
         setNode((prev) => ({
           ...prev,
           node_id: realNode.node_id,
@@ -122,10 +133,10 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
           rf_age_seconds: realNode.rf_age_seconds !== undefined ? realNode.rf_age_seconds : prev.rf_age_seconds,
           rf_source: realNode.rf_source !== undefined ? realNode.rf_source : prev.rf_source,
           rf_stale: realNode.rf_stale !== undefined ? realNode.rf_stale : prev.rf_stale,
-          status: realNode.status,
-          connected: realNode.status === "ONLINE",
-          operating: realNode.status === "ONLINE",
-          state: realNode.status === "ONLINE" ? "NORMAL" : "OFFLINE",
+          status: normalizedStatus,
+          connected: pres.connected,
+          operating: pres.operating,
+          state: pres.state,
         }));
       } else {
         // Backend returned null or failed fetch; mark stale if mounted and not aborted
@@ -213,6 +224,33 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
     prevConnStateRef.current = connectionState;
   }, [connectionState, loadRealNode]);
 
+  // Bounded WAITING fallback polling (every 2.5s while visible, capped at 40s / 16 attempts)
+  const isWaiting = node.status === "WAITING";
+  useEffect(() => {
+    if (!isWaiting) return;
+
+    const startedAt = Date.now();
+    let attempts = 0;
+
+    const timer = setInterval(() => {
+      const elapsedMs = Date.now() - startedAt;
+      if (isWaitingPollExhausted(elapsedMs, attempts)) {
+        clearInterval(timer);
+        return;
+      }
+      const isVisible = typeof document === "undefined" || document.visibilityState === "visible";
+      if (!shouldPollWaitingTick({ hasWaiting: true, isVisible, elapsedMs, attempts })) {
+        return;
+      }
+      attempts += 1;
+      void loadRealNode(true);
+    }, WAITING_POLL_INTERVAL_MS);
+
+    return () => {
+      clearInterval(timer);
+    };
+  }, [isWaiting, loadRealNode]);
+
   // Realtime subscription: strict identity match (node_id + gateway_id), trigger REST refresh
   useEffect(() => {
     const unsubscribe = subscribe((envelope) => {
@@ -240,6 +278,7 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
           setEvents((prev) => [newAlert, ...prev]);
           setNode((prev) => ({
             ...prev,
+            status: "ONLINE",
             connected: true,
             operating: true,
             state: "NORMAL",
@@ -248,6 +287,15 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
           }));
           // Trigger bounded REST refresh for latest RF quality without deriving presence from RF
           loadRealNode(true);
+        }
+      } else if (envelope.type === "NODE_STATUS_CHANGED") {
+        const payload = parseNodeStatusChangedPayload(envelope.payload);
+        if (!payload) return;
+        const matchCheck = applyNodeStatusToDetail(nodeRef.current, payload);
+        if (!matchCheck.matched) return;
+        setNode((prev) => applyNodeStatusToDetail(prev, payload).node);
+        if (payload.status === "ONLINE") {
+          void loadRealNode(true);
         }
       }
     });
@@ -362,6 +410,8 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
     }
   };
 
+  const statusPresentation = getNodeStatusPresentation(normalizeNodeStatus(node.status));
+
   return (
     <AppShell activeRoute="nodes">
       {/* Breadcrumb Navigation */}
@@ -402,27 +452,47 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
                 Khu vực: <strong className="text-text-primary">{node.area}</strong>
               </span>
 
-              {node.connected ? (
+              {statusPresentation.tone === "connected" && (
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/60 text-state-connected font-medium">
                   <span className="w-2 h-2 rounded-full bg-state-connected" />
-                  Kết nối: Đã kết nối
+                  Kết nối: {statusPresentation.connectionLabel}
                 </span>
-              ) : (
+              )}
+              {statusPresentation.tone === "waiting" && (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 text-amber-700 dark:text-amber-400 font-medium">
+                  <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
+                  Kết nối: {statusPresentation.connectionLabel}
+                </span>
+              )}
+              {statusPresentation.tone === "handshake_fail" && (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/60 text-rose-700 dark:text-rose-400 font-medium">
+                  <span className="w-2 h-2 rounded-full bg-rose-600" />
+                  Kết nối: {statusPresentation.connectionLabel}
+                </span>
+              )}
+              {statusPresentation.tone === "disconnected" && (
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800/60 text-state-critical font-medium">
                   <span className="w-2 h-2 rounded-full bg-state-critical" />
-                  Kết nối: Mất kết nối
+                  Kết nối: {statusPresentation.connectionLabel}
                 </span>
               )}
 
-              {node.operating ? (
+              {statusPresentation.tone === "connected" && (
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800/60 text-interactive font-medium">
                   <span className="w-2 h-2 rounded-full bg-interactive" />
-                  Hoạt động: Đang hoạt động
+                  Hoạt động: {statusPresentation.detailOperatingLabel}
                 </span>
-              ) : (
+              )}
+              {statusPresentation.tone === "waiting" && (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 text-amber-700 dark:text-amber-400 font-medium">
+                  <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
+                  Hoạt động: {statusPresentation.detailOperatingLabel}
+                </span>
+              )}
+              {statusPresentation.tone !== "connected" && statusPresentation.tone !== "waiting" && (
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-canvas border border-border text-text-secondary font-medium">
                   <span className="w-2 h-2 rounded-full bg-text-secondary/60" />
-                  Hoạt động: Dừng hoạt động
+                  Hoạt động: {statusPresentation.detailOperatingLabel}
                 </span>
               )}
             </div>
