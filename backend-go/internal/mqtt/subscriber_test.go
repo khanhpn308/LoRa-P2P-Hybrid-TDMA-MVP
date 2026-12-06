@@ -1935,16 +1935,20 @@ func TestHandleJoinMessage_FailClosedOnHandshakeFail(t *testing.T) {
 }
 
 func TestHandleAlertMessage_RecordsTestModePackets(t *testing.T) {
-	now := time.Date(2026, 12, 4, 16, 0, 0, 0, time.UTC)
+	t0 := time.Date(2026, 12, 4, 16, 0, 0, 0, time.UTC)
+	now := t0
 	clock := func() time.Time { return now }
 
 	tracker := testmode.NewSessionTracker(testmode.WithClock(clock))
-	_, err := tracker.StartWithPublish(context.Background(), []testmode.NodeTarget{
+	startSnap, err := tracker.StartWithPublish(context.Background(), []testmode.NodeTarget{
 		{GatewayID: "gw01", NodeID: 5},
 		{GatewayID: "gw01", NodeID: 6},
 	}, func(context.Context, []string) error { return nil })
 	if err != nil {
 		t.Fatalf("StartWithPublish failed: %v", err)
+	}
+	if startSnap.DurationSeconds != 500 {
+		t.Fatalf("expected test-mode session duration 500s, got %d", startSnap.DurationSeconds)
 	}
 
 	sub := NewGatewayStatusSubscriber(
@@ -1959,21 +1963,21 @@ func TestHandleAlertMessage_RecordsTestModePackets(t *testing.T) {
 	)
 
 	// Packet 1 for node 5 with valid RF at t0 + 1s
-	now = now.Add(1 * time.Second)
+	now = t0.Add(1 * time.Second)
 	sub.handleAlertMessage(nil, &mockMessage{
 		topic:   "iot/v1/gw/gw01/uplink/alert",
 		payload: []byte(`{"node_id": 5, "event_code": 1, "event_value": 1, "rf": {"rssi_dbm": -70, "snr_db": 8.5}}`),
 	})
 
-	// Packet 2 for node 5 with valid RF at t0 + 2s
-	now = now.Add(1 * time.Second)
+	// Packet 2 for node 5 with valid RF at t0 + 15s (beyond old N*5s=10s window, inside 500s window)
+	now = t0.Add(15 * time.Second)
 	sub.handleAlertMessage(nil, &mockMessage{
 		topic:   "iot/v1/gw/gw01/uplink/alert",
 		payload: []byte(`{"node_id": 5, "event_code": 1, "event_value": 1, "rf": {"rssi_dbm": -80, "snr_db": 9.5}}`),
 	})
 
-	// Packet 3 for node 6 without RF at t0 + 3s -> received increments, RF averages stay nil
-	now = now.Add(1 * time.Second)
+	// Packet 3 for node 6 without RF at t0 + 499s -> received increments, RF averages stay nil
+	now = t0.Add(499 * time.Second)
 	sub.handleAlertMessage(nil, &mockMessage{
 		topic:   "iot/v1/gw/gw01/uplink/alert",
 		payload: []byte(`{"node_id": 6, "event_code": 1, "event_value": 1}`),
@@ -1989,8 +1993,8 @@ func TestHandleAlertMessage_RecordsTestModePackets(t *testing.T) {
 		payload: []byte(`{"node_id": 5, "event_code": 1, "event_value": 1, "rf": {"rssi_dbm": -50, "snr_db": 12}}`),
 	})
 
-	// Post-ends_at packet (2 nodes => 10s duration; advance to t0 + 10s) -> ignored
-	now = now.Add(7 * time.Second)
+	// Post-ends_at packet (fixed 500s duration; advance to exact t0 + 500s) -> ignored
+	now = t0.Add(500 * time.Second)
 	sub.handleAlertMessage(nil, &mockMessage{
 		topic:   "iot/v1/gw/gw01/uplink/alert",
 		payload: []byte(`{"node_id": 5, "event_code": 1, "event_value": 1, "rf": {"rssi_dbm": -40, "snr_db": 15}}`),
@@ -1998,7 +2002,10 @@ func TestHandleAlertMessage_RecordsTestModePackets(t *testing.T) {
 
 	snap := tracker.Snapshot()
 	if snap.Status != testmode.StatusCompleted {
-		t.Fatalf("expected COMPLETED at t0+10s, got %q", snap.Status)
+		t.Fatalf("expected COMPLETED at t0+500s, got %q", snap.Status)
+	}
+	if snap.DurationSeconds != 500 {
+		t.Errorf("expected DurationSeconds=500, got %d", snap.DurationSeconds)
 	}
 	if len(snap.Nodes) != 2 {
 		t.Fatalf("expected 2 nodes, got %d", len(snap.Nodes))

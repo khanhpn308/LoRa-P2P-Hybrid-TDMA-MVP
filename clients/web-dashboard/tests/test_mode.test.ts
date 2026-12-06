@@ -14,6 +14,9 @@ import {
   formatCompletionRate,
   escapeCsvCell,
   buildTestResultsCsv,
+  TEST_MAX_SECONDS_PER_PACKET,
+  TEST_EXPECTED_PACKETS_PER_NODE,
+  TEST_SESSION_DURATION_SECONDS,
 } from "../src/lib/api/test_mode.ts";
 import type {
   NodeSummary,
@@ -48,11 +51,11 @@ describe("ADMIN RF Test Mode API & Helpers (#491)", () => {
       const mockSnapshot: TestModeStatusResponse = {
         session_id: "sess-1234",
         status: "RUNNING",
-        duration_seconds: 10,
-        remaining_seconds: 10,
+        duration_seconds: 500,
+        remaining_seconds: 500,
         expected_packets_per_node: 100,
         started_at: "2026-12-04T20:00:00Z",
-        ends_at: "2026-12-04T20:00:10Z",
+        ends_at: "2026-12-04T20:08:20Z",
         nodes: [
           {
             gateway_id: "gw01",
@@ -101,7 +104,7 @@ describe("ADMIN RF Test Mode API & Helpers (#491)", () => {
         ],
       });
       assert.strictEqual(res.status, "RUNNING");
-      assert.strictEqual(res.duration_seconds, 10);
+      assert.strictEqual(res.duration_seconds, 500);
     });
 
     test("getTestModeStatus calls GET /api/v1/admin/test-mode/status", async () => {
@@ -155,13 +158,23 @@ describe("ADMIN RF Test Mode API & Helpers (#491)", () => {
   });
 
   describe("2. Pure UI Helpers", () => {
-    test("computeTestDurationSeconds returns N * 5 and clamps non-positive values to 0", () => {
+    test("computeTestDurationSeconds returns fixed 500s for >= 1 node and 0 otherwise", () => {
+      assert.strictEqual(TEST_MAX_SECONDS_PER_PACKET, 5);
+      assert.strictEqual(TEST_EXPECTED_PACKETS_PER_NODE, 100);
+      assert.strictEqual(TEST_SESSION_DURATION_SECONDS, 500);
+
       assert.strictEqual(computeTestDurationSeconds(0), 0);
       assert.strictEqual(computeTestDurationSeconds(-3), 0);
       assert.strictEqual(computeTestDurationSeconds(Number.NaN), 0);
-      assert.strictEqual(computeTestDurationSeconds(1), 5);
-      assert.strictEqual(computeTestDurationSeconds(4), 20);
-      assert.strictEqual(computeTestDurationSeconds(10), 50);
+      assert.strictEqual(computeTestDurationSeconds(Number.POSITIVE_INFINITY), 0);
+      assert.strictEqual(computeTestDurationSeconds(Number.NEGATIVE_INFINITY), 0);
+      assert.strictEqual(computeTestDurationSeconds(0.5), 0);
+      assert.strictEqual(computeTestDurationSeconds(1), 500);
+      assert.strictEqual(computeTestDurationSeconds(2), 500);
+      assert.strictEqual(computeTestDurationSeconds(3), 500);
+      assert.strictEqual(computeTestDurationSeconds(4), 500);
+      assert.strictEqual(computeTestDurationSeconds(10), 500);
+      assert.strictEqual(computeTestDurationSeconds(254), 500);
     });
 
     test("filterTestNodes filters by node_id, name, and gateway_id", () => {
@@ -325,6 +338,28 @@ describe("ADMIN RF Test Mode API & Helpers (#491)", () => {
         src,
         /const syncStatus = useCallback\([\s\S]*?applySessionSnapshot\(snap\);\s*setErrorMessage\(null\);/,
         "syncStatus must clear transient poll errorMessage on successful status sync"
+      );
+    });
+
+    test("src/app/test/page.tsx header describes fixed 5s x 100 packets = 500s duration instead of N x 5s", () => {
+      const pagePath = resolve(__dirname, "../src/app/test/page.tsx");
+      const src = readFileSync(pagePath, "utf-8");
+
+      assert.ok(
+        !src.includes("N × 5 giây"),
+        "Test page must no longer describe duration as N × 5 giây"
+      );
+      assert.ok(
+        src.includes("TEST_MAX_SECONDS_PER_PACKET"),
+        "Test page must reference TEST_MAX_SECONDS_PER_PACKET"
+      );
+      assert.ok(
+        src.includes("TEST_SESSION_DURATION_SECONDS"),
+        "Test page must reference TEST_SESSION_DURATION_SECONDS"
+      );
+      assert.ok(
+        src.includes("giây ×"),
+        "Test page must describe the 5 giây × 100 gói duration formula"
       );
     });
   });

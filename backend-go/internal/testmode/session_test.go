@@ -148,12 +148,19 @@ func TestSessionTracker_ValidationAndDeduplication(t *testing.T) {
 			t.Fatalf("StartWithPublish failed: %v", err)
 		}
 
-		// 3 unique nodes -> 3 * 5 = 15s
-		if snap.DurationSeconds != 15 {
-			t.Errorf("expected duration 15s, got %d", snap.DurationSeconds)
+		// Fixed session duration: 5s max interval * 100 packets = 500s regardless of selected node count
+		if snap.DurationSeconds != testmode.SessionDurationSeconds {
+			t.Errorf("expected duration %ds, got %d", testmode.SessionDurationSeconds, snap.DurationSeconds)
 		}
-		if snap.RemainingSeconds != 15 {
-			t.Errorf("expected remaining 15s, got %d", snap.RemainingSeconds)
+		if snap.RemainingSeconds != testmode.SessionDurationSeconds {
+			t.Errorf("expected remaining %ds, got %d", testmode.SessionDurationSeconds, snap.RemainingSeconds)
+		}
+		if snap.StartedAt == nil || snap.EndsAt == nil {
+			t.Fatalf("expected non-nil StartedAt and EndsAt, got started=%v ends=%v", snap.StartedAt, snap.EndsAt)
+		}
+		wantEndsAt := snap.StartedAt.Add(time.Duration(testmode.SessionDurationSeconds) * time.Second)
+		if !snap.EndsAt.Equal(wantEndsAt) {
+			t.Errorf("expected EndsAt=%v, got %v", wantEndsAt, *snap.EndsAt)
 		}
 		if snap.Status != testmode.StatusRunning {
 			t.Errorf("expected RUNNING, got %q", snap.Status)
@@ -284,10 +291,10 @@ func TestSessionTracker_StrictTimeWindowAndAggregationAndRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartWithPublish failed: %v", err)
 	}
-	if snap.DurationSeconds != 10 {
-		t.Fatalf("expected 10s for 2 nodes, got %d", snap.DurationSeconds)
+	if snap.DurationSeconds != testmode.SessionDurationSeconds {
+		t.Fatalf("expected %ds for 2 nodes, got %d", testmode.SessionDurationSeconds, snap.DurationSeconds)
 	}
-	endsAt := t0.Add(10 * time.Second)
+	endsAt := t0.Add(time.Duration(testmode.SessionDurationSeconds) * time.Second)
 
 	// 1. Before started_at -> ignored
 	if tracker.RecordPacket("gw-1", 10, floatPtr(-80), floatPtr(9.0), t0.Add(-time.Nanosecond)) {
@@ -297,18 +304,18 @@ func TestSessionTracker_StrictTimeWindowAndAggregationAndRestart(t *testing.T) {
 	if !tracker.RecordPacket("gw-1", 10, floatPtr(-80), floatPtr(8.0), t0) {
 		t.Error("packet at exact started_at must be accepted")
 	}
-	// 3. Inside window with valid RF -> accepted
-	if !tracker.RecordPacket("gw-1", 10, floatPtr(-90), floatPtr(10.0), t0.Add(4*time.Second)) {
-		t.Error("packet inside window must be accepted")
+	// 3. Inside window (beyond old N*5s=10s limit) with valid RF -> accepted
+	if !tracker.RecordPacket("gw-1", 10, floatPtr(-90), floatPtr(10.0), t0.Add(120*time.Second)) {
+		t.Error("packet inside 500s window must be accepted")
 	}
 	// 4. Inside window with missing RF & non-finite RF -> packet counted, RF average unaffected
 	nan := math.NaN()
 	inf := math.Inf(1)
-	if !tracker.RecordPacket("gw-1", 10, &nan, &inf, t0.Add(5*time.Second)) {
+	if !tracker.RecordPacket("gw-1", 10, &nan, &inf, t0.Add(300*time.Second)) {
 		t.Error("packet with non-finite RF must still count packet")
 	}
-	if !tracker.RecordPacket("gw-1", 20, nil, nil, t0.Add(6*time.Second)) {
-		t.Error("packet without RF for node 20 must be accepted")
+	if !tracker.RecordPacket("gw-1", 20, nil, nil, endsAt.Add(-time.Nanosecond)) {
+		t.Error("packet without RF at ends_at - 1ns for node 20 must be accepted")
 	}
 	// 5. Unselected node or gateway -> ignored
 	if tracker.RecordPacket("gw-1", 99, floatPtr(-70), floatPtr(12.0), t0.Add(3*time.Second)) {
@@ -326,21 +333,21 @@ func TestSessionTracker_StrictTimeWindowAndAggregationAndRestart(t *testing.T) {
 		t.Error("packet after ends_at must be ignored")
 	}
 
-	// Mid-session check at t0 + 3.2s -> RUNNING, remaining ceil(6.8) = 7, completion_rate == nil
+	// Mid-session check at t0 + 3.2s -> RUNNING, remaining ceil(496.8) = 497, completion_rate == nil
 	clk.Advance(3200 * time.Millisecond)
 	midSnap := tracker.Snapshot()
 	if midSnap.Status != testmode.StatusRunning {
 		t.Fatalf("expected RUNNING at t+3.2s, got %q", midSnap.Status)
 	}
-	if midSnap.RemainingSeconds != 7 {
-		t.Errorf("expected remaining 7s, got %d", midSnap.RemainingSeconds)
+	if midSnap.RemainingSeconds != 497 {
+		t.Errorf("expected remaining 497s, got %d", midSnap.RemainingSeconds)
 	}
 	if midSnap.Nodes[0].CompletionRate != nil || midSnap.Nodes[1].CompletionRate != nil {
 		t.Errorf("expected nil completion_rate while RUNNING")
 	}
 
 	// Complete at exact ends_at -> COMPLETED, remaining = 0, completion_rate = received / 100.0
-	clk.Advance(6800 * time.Millisecond)
+	clk.Advance(496800 * time.Millisecond)
 	doneSnap := tracker.Snapshot()
 	if doneSnap.Status != testmode.StatusCompleted {
 		t.Fatalf("expected COMPLETED at ends_at, got %q", doneSnap.Status)
@@ -387,7 +394,7 @@ func TestSessionTracker_StrictTimeWindowAndAggregationAndRestart(t *testing.T) {
 	if newSnap.SessionID == nil || *newSnap.SessionID == *doneSnap.SessionID {
 		t.Errorf("expected distinct session ID on new session")
 	}
-	if newSnap.DurationSeconds != 5 || len(newSnap.Nodes) != 1 || newSnap.Nodes[0].ReceivedPackets != 0 {
+	if newSnap.DurationSeconds != testmode.SessionDurationSeconds || len(newSnap.Nodes) != 1 || newSnap.Nodes[0].ReceivedPackets != 0 {
 		t.Errorf("unexpected restarted session snapshot: %+v", newSnap)
 	}
 }
@@ -427,8 +434,8 @@ func TestSessionTracker_RecordPacketWithKey_DeduplicationAndSessionReset(t *test
 		t.Errorf("expected avg_snr=8.0, got %v", snap1.Nodes[0].AvgSNRDb)
 	}
 
-	// Advance past session end (1 node => 5s) and start a new session
-	clk.Advance(5 * time.Second)
+	// Advance past session end (fixed 500s duration) and start a new session
+	clk.Advance(time.Duration(testmode.SessionDurationSeconds) * time.Second)
 	t1 := clk.Now()
 	if _, err := tracker.StartWithPublish(context.Background(), []testmode.NodeTarget{
 		{GatewayID: "gw-1", NodeID: 10},
@@ -449,5 +456,84 @@ func TestSessionTracker_RecordPacketWithKey_DeduplicationAndSessionReset(t *test
 	}
 	if snap2.Nodes[0].AvgSNRDb == nil || *snap2.Nodes[0].AvgSNRDb != 10.0 {
 		t.Errorf("expected avg_snr=10.0 in new session, got %v", snap2.Nodes[0].AvgSNRDb)
+	}
+}
+
+func TestSessionTracker_FixedDurationIndependentOfNodeCount(t *testing.T) {
+	if testmode.MaxSecondsPerPacket != 5 || testmode.ExpectedPacketsPerNode != 100 || testmode.SessionDurationSeconds != 500 {
+		t.Fatalf(
+			"unexpected constants: MaxSecondsPerPacket=%d ExpectedPacketsPerNode=%d SessionDurationSeconds=%d",
+			testmode.MaxSecondsPerPacket,
+			testmode.ExpectedPacketsPerNode,
+			testmode.SessionDurationSeconds,
+		)
+	}
+
+	cases := []struct {
+		name      string
+		nodeCount int
+	}{
+		{name: "1 node", nodeCount: 1},
+		{name: "2 nodes", nodeCount: 2},
+		{name: "3 nodes", nodeCount: 3},
+		{name: "10 nodes", nodeCount: 10},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t0 := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+			clk := newFakeClock(t0)
+			tracker := testmode.NewSessionTracker(testmode.WithClock(clk.Now))
+
+			targets := make([]testmode.NodeTarget, 0, tc.nodeCount)
+			for i := 1; i <= tc.nodeCount; i++ {
+				targets = append(targets, testmode.NodeTarget{GatewayID: "gw-1", NodeID: i})
+			}
+
+			snap, err := tracker.StartWithPublish(context.Background(), targets, func(context.Context, []string) error {
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("StartWithPublish(nodeCount=%d) failed: %v", tc.nodeCount, err)
+			}
+
+			wantEndsAt := t0.Add(500 * time.Second)
+			if snap.DurationSeconds != 500 {
+				t.Errorf("nodeCount=%d: expected DurationSeconds=500, got %d", tc.nodeCount, snap.DurationSeconds)
+			}
+			if snap.RemainingSeconds != 500 {
+				t.Errorf("nodeCount=%d: expected RemainingSeconds=500, got %d", tc.nodeCount, snap.RemainingSeconds)
+			}
+			if snap.StartedAt == nil || !snap.StartedAt.Equal(t0) {
+				t.Fatalf("nodeCount=%d: expected StartedAt=%v, got %v", tc.nodeCount, t0, snap.StartedAt)
+			}
+			if snap.EndsAt == nil || !snap.EndsAt.Equal(wantEndsAt) {
+				t.Fatalf("nodeCount=%d: expected EndsAt=%v, got %v", tc.nodeCount, wantEndsAt, snap.EndsAt)
+			}
+
+			// Verify strict [started_at, started_at + 500s) acceptance/rejection boundaries,
+			// including acceptance at the old buggy N*5s timestamp.
+			if tracker.RecordPacket("gw-1", 1, floatPtr(-80), floatPtr(9.0), t0.Add(-time.Nanosecond)) {
+				t.Errorf("nodeCount=%d: packet before started_at must be rejected", tc.nodeCount)
+			}
+			if !tracker.RecordPacket("gw-1", 1, floatPtr(-80), floatPtr(9.0), t0) {
+				t.Errorf("nodeCount=%d: packet at started_at must be accepted", tc.nodeCount)
+			}
+			oldBugCutoff := t0.Add(time.Duration(tc.nodeCount*5) * time.Second)
+			if !tracker.RecordPacket("gw-1", 1, floatPtr(-82), floatPtr(8.5), oldBugCutoff) {
+				t.Errorf("nodeCount=%d: packet at old N*5s cutoff (%v) must be accepted within 500s window", tc.nodeCount, oldBugCutoff)
+			}
+			if !tracker.RecordPacket("gw-1", 1, floatPtr(-84), floatPtr(8.0), wantEndsAt.Add(-time.Nanosecond)) {
+				t.Errorf("nodeCount=%d: packet at ends_at - 1ns must be accepted", tc.nodeCount)
+			}
+			if tracker.RecordPacket("gw-1", 1, floatPtr(-70), floatPtr(12.0), wantEndsAt) {
+				t.Errorf("nodeCount=%d: packet at exact ends_at (started_at + 500s) must be rejected", tc.nodeCount)
+			}
+
+			gotSnap := tracker.Snapshot()
+			if gotSnap.Nodes[0].ReceivedPackets != 3 {
+				t.Errorf("nodeCount=%d: expected 3 accepted packets for node 1, got %d", tc.nodeCount, gotSnap.Nodes[0].ReceivedPackets)
+			}
+		})
 	}
 }

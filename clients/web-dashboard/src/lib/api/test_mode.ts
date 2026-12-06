@@ -8,8 +8,10 @@ import type {
 } from "../../types/api.ts";
 import { apiFetch } from "./client.ts";
 
-export const TEST_SECONDS_PER_NODE = 5;
+export const TEST_MAX_SECONDS_PER_PACKET = 5;
 export const TEST_EXPECTED_PACKETS_PER_NODE = 100;
+export const TEST_SESSION_DURATION_SECONDS =
+  TEST_MAX_SECONDS_PER_PACKET * TEST_EXPECTED_PACKETS_PER_NODE;
 
 /**
  * Initiates an ADMIN RF test-mode session via POST /api/v1/admin/test-mode/start.
@@ -39,13 +41,14 @@ export async function getTestModeStatus(
 }
 
 /**
- * Computes test duration in seconds: N selected nodes * 5 seconds.
+ * Computes test duration in seconds: fixed 500s (5s max interval × 100 packets per node)
+ * whenever at least one node is selected, or 0 otherwise.
  */
 export function computeTestDurationSeconds(selectedCount: number): number {
-  if (!Number.isFinite(selectedCount) || selectedCount <= 0) {
+  if (!Number.isFinite(selectedCount) || Math.floor(selectedCount) < 1) {
     return 0;
   }
-  return Math.floor(selectedCount) * TEST_SECONDS_PER_NODE;
+  return TEST_SESSION_DURATION_SECONDS;
 }
 
 /**

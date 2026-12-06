@@ -343,8 +343,8 @@ func TestTestModeHandler_StartConflictAndLifecycleStatus(t *testing.T) {
 	if startSnap.Status != testmode.StatusRunning {
 		t.Errorf("expected RUNNING, got %q", startSnap.Status)
 	}
-	if startSnap.DurationSeconds != 15 {
-		t.Errorf("expected duration 15s (3*5), got %d", startSnap.DurationSeconds)
+	if startSnap.DurationSeconds != 500 {
+		t.Errorf("expected duration 500s (5s*100), got %d", startSnap.DurationSeconds)
 	}
 	if len(startSnap.Nodes) != 3 {
 		t.Fatalf("expected 3 deduplicated nodes, got %d", len(startSnap.Nodes))
@@ -390,15 +390,15 @@ func TestTestModeHandler_StartConflictAndLifecycleStatus(t *testing.T) {
 	if err := json.Unmarshal(recStatus1.Body.Bytes(), &runSnap); err != nil {
 		t.Fatalf("decode running snapshot: %v", err)
 	}
-	if runSnap.Status != testmode.StatusRunning || runSnap.RemainingSeconds != 10 {
-		t.Errorf("expected RUNNING with 10s remaining, got status=%q rem=%d", runSnap.Status, runSnap.RemainingSeconds)
+	if runSnap.Status != testmode.StatusRunning || runSnap.RemainingSeconds != 495 {
+		t.Errorf("expected RUNNING with 495s remaining, got status=%q rem=%d", runSnap.Status, runSnap.RemainingSeconds)
 	}
 	if runSnap.Nodes[0].CompletionRate != nil {
 		t.Errorf("expected completion_rate=nil while RUNNING")
 	}
 
 	// Advance past ends_at -> COMPLETED with completion_rate = 25 / 100.0 = 0.25
-	now = now.Add(10 * time.Second)
+	now = now.Add(495 * time.Second)
 	reqStatus2 := httptest.NewRequest(http.MethodGet, "/api/v1/admin/test-mode/status", nil)
 	reqStatus2.Header.Set("Authorization", "Bearer admin-token")
 	recStatus2 := httptest.NewRecorder()

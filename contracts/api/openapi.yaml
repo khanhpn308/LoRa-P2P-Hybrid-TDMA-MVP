@@ -503,7 +503,7 @@ paths:
     post:
       operationId: "admin_test_mode_start"
       summary: "Start an ADMIN RF test-mode session for selected nodes"
-      description: "Starts a single active in-memory test-mode session (duration = N * 5 seconds, expected = 100 packets per node) and publishes exact 1-byte raw binary [0x53] downlink to each unique target gateway. Restricted to ADMIN."
+      description: "Starts a single active in-memory test-mode session (duration = 500 seconds (5s max interval × 100 packets per node), expected = 100 packets per node) and publishes exact 1-byte raw binary [0x53] downlink to each unique target gateway. Restricted to ADMIN."
       tags:
         - "test-mode"
       x-roles:
