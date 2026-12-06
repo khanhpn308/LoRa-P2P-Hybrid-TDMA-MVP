@@ -3,9 +3,12 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/domain"
 )
@@ -22,6 +25,17 @@ type StatusStorage interface {
 	ListGateways(ctx context.Context) ([]*domain.GatewayItem, error)
 	CreateGateway(ctx context.Context, gatewayID, name, location, ipAddress string) error
 	ListNodes(ctx context.Context, filter domain.NodeFilter) (*domain.NodePage, error)
+}
+
+// NodePurgeResult reports the resolved numeric node ID and affected gateway IDs from a node purge.
+type NodePurgeResult struct {
+	TargetNodeID int
+	GatewayIDs   []string
+}
+
+// NodePurger defines atomic multi-table deletion of a node and its associated state.
+type NodePurger interface {
+	PurgeNode(ctx context.Context, nodeID string, gatewayIDHint string) (*NodePurgeResult, error)
 }
 
 // PostgresStatusStorage implements StatusStorage using PostgreSQL with parameterized queries.
@@ -320,4 +334,292 @@ func (s *PostgresStatusStorage) ListNodes(ctx context.Context, filter domain.Nod
 		Items:      items,
 		NextCursor: nextCursor,
 	}, nil
+}
+
+// PurgeNode atomically deletes a node's runtime, event, quarantine, join request, and device identity records
+// within a single PostgreSQL transaction. When gatewayIDHint is non-empty, deletion is scoped to that gateway
+// and the shared devices identity row is only removed when no other gateway references the MAC.
+func (s *PostgresStatusStorage) PurgeNode(ctx context.Context, nodeID string, gatewayIDHint string) (*NodePurgeResult, error) {
+	if s == nil || s.db == nil {
+		return nil, errors.New("database handle is nil")
+	}
+
+	trimmedNodeID := strings.TrimSpace(nodeID)
+	gwIDHint := strings.TrimSpace(gatewayIDHint)
+
+	targetNodeID, inputMAC, inputMACBytes := parseNodeTarget(trimmedNodeID)
+	macSet := make(map[string][]byte)
+	if inputMAC != "" {
+		macSet[inputMAC] = inputMACBytes
+	}
+
+	gwSet := make(map[string]struct{})
+	if gwIDHint != "" {
+		gwSet[gwIDHint] = struct{}{}
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to begin node purge transaction: %w", err)
+	}
+	// Rollback is a safe no-op after Commit; ignore error on exit.
+	defer func() { _ = tx.Rollback() }()
+
+	if targetNodeID == 0 && inputMAC != "" {
+		resolvedID, err := resolveNodeFromMACTx(ctx, tx, inputMAC, gwIDHint, gwSet)
+		if err != nil {
+			return nil, err
+		}
+		targetNodeID = resolvedID
+	}
+
+	if targetNodeID > 0 && gwIDHint == "" {
+		if err := discoverGatewaysForNodeTx(ctx, tx, targetNodeID, gwSet); err != nil {
+			return nil, err
+		}
+	}
+
+	if targetNodeID > 0 {
+		if err := collectMACsForNodeTx(ctx, tx, targetNodeID, gwIDHint, macSet); err != nil {
+			return nil, err
+		}
+	}
+
+	gwIDs := sortedSetKeys(gwSet)
+	if targetNodeID > 0 {
+		if err := deleteNodeRecordsTx(ctx, tx, targetNodeID, gwIDs); err != nil {
+			return nil, err
+		}
+	}
+
+	macHexes := sortedMACKeys(macSet)
+	for _, macHex := range macHexes {
+		if gwIDHint != "" {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM device_join_requests WHERE LOWER(device_mac) = $1 AND gateway_id = $2`, macHex, gwIDHint); err != nil {
+				return nil, fmt.Errorf("failed to delete device_join_requests by mac and gateway: %w", err)
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM device_join_requests WHERE LOWER(device_mac) = $1`, macHex); err != nil {
+				return nil, fmt.Errorf("failed to delete device_join_requests by mac: %w", err)
+			}
+		}
+	}
+
+	for _, macHex := range macHexes {
+		macBytes := macSet[macHex]
+		if gwIDHint != "" {
+			var dummy int
+			err := tx.QueryRowContext(
+				ctx,
+				`SELECT 1 FROM device_join_requests WHERE LOWER(device_mac) = $1 AND gateway_id <> $2 LIMIT 1`,
+				macHex,
+				gwIDHint,
+			).Scan(&dummy)
+			if err == nil {
+				continue
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return nil, fmt.Errorf("failed to check remaining gateway references for device mac: %w", err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM devices WHERE device_mac = $1`, macBytes); err != nil {
+			return nil, fmt.Errorf("failed to delete device identity: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("failed to commit node purge transaction: %w", err)
+	}
+
+	return &NodePurgeResult{
+		TargetNodeID: targetNodeID,
+		GatewayIDs:   gwIDs,
+	}, nil
+}
+
+func parseNodeTarget(rawNodeID string) (int, string, []byte) {
+	cleanedID := strings.TrimPrefix(strings.TrimSpace(rawNodeID), "N-")
+	if numericID, err := strconv.Atoi(cleanedID); err == nil && numericID >= 1 && numericID <= 254 {
+		return numericID, "", nil
+	}
+	if hexMAC, macBytes, ok := normalizeHexMAC(rawNodeID); ok {
+		return 0, hexMAC, macBytes
+	}
+	return 0, "", nil
+}
+
+func normalizeHexMAC(raw string) (string, []byte, bool) {
+	cleaned := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(raw), ":", ""))
+	if len(cleaned) != 12 {
+		return "", nil, false
+	}
+	decoded, err := hex.DecodeString(cleaned)
+	if err != nil || len(decoded) != 6 {
+		return "", nil, false
+	}
+	return cleaned, decoded, true
+}
+
+func resolveNodeFromMACTx(ctx context.Context, tx *sql.Tx, hexMAC, gwIDHint string, gwSet map[string]struct{}) (int, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if gwIDHint != "" {
+		rows, err = tx.QueryContext(ctx, `SELECT gateway_id, assigned_node_id FROM device_join_requests WHERE LOWER(device_mac) = $1 AND gateway_id = $2`, hexMAC, gwIDHint)
+	} else {
+		rows, err = tx.QueryContext(ctx, `SELECT gateway_id, assigned_node_id FROM device_join_requests WHERE LOWER(device_mac) = $1`, hexMAC)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("failed to resolve node from device_join_requests: %w", err)
+	}
+
+	targetNodeID := 0
+	for rows.Next() {
+		var gid sql.NullString
+		var nid sql.NullInt64
+		if scanErr := rows.Scan(&gid, &nid); scanErr != nil {
+			_ = rows.Close()
+			return 0, fmt.Errorf("failed to scan join request resolution row: %w", scanErr)
+		}
+		if gwIDHint == "" && gid.Valid && gid.String != "" {
+			gwSet[gid.String] = struct{}{}
+		}
+		if nid.Valid && nid.Int64 >= 1 && nid.Int64 <= 254 && targetNodeID == 0 {
+			targetNodeID = int(nid.Int64)
+		}
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		_ = rows.Close()
+		return 0, fmt.Errorf("error iterating join request resolution rows: %w", rowsErr)
+	}
+	if closeErr := rows.Close(); closeErr != nil {
+		return 0, fmt.Errorf("failed to close join request resolution rows: %w", closeErr)
+	}
+	return targetNodeID, nil
+}
+
+func discoverGatewaysForNodeTx(ctx context.Context, tx *sql.Tx, targetNodeID int, gwSet map[string]struct{}) error {
+	queries := []struct {
+		sql  string
+		name string
+	}{
+		{sql: `SELECT gateway_id FROM node_health WHERE node_id = $1`, name: "node_health"},
+		{sql: `SELECT gateway_id FROM device_join_requests WHERE assigned_node_id = $1`, name: "device_join_requests"},
+		{sql: `SELECT DISTINCT gateway_id FROM events WHERE node_id = $1`, name: "events"},
+	}
+
+	for _, q := range queries {
+		gids, err := collectStringsTx(ctx, tx, q.sql, targetNodeID)
+		if err != nil {
+			return fmt.Errorf("failed to discover gateways from %s: %w", q.name, err)
+		}
+		for _, gid := range gids {
+			if gid != "" {
+				gwSet[gid] = struct{}{}
+			}
+		}
+	}
+	return nil
+}
+
+func collectMACsForNodeTx(ctx context.Context, tx *sql.Tx, targetNodeID int, gwIDHint string, macSet map[string][]byte) error {
+	var (
+		rawMACs []string
+		err     error
+	)
+	if gwIDHint != "" {
+		rawMACs, err = collectStringsTx(ctx, tx, `SELECT DISTINCT LOWER(device_mac) FROM device_join_requests WHERE assigned_node_id = $1 AND gateway_id = $2`, targetNodeID, gwIDHint)
+	} else {
+		rawMACs, err = collectStringsTx(ctx, tx, `SELECT DISTINCT LOWER(device_mac) FROM device_join_requests WHERE assigned_node_id = $1`, targetNodeID)
+	}
+	if err != nil {
+		return fmt.Errorf("failed to collect device MACs for node: %w", err)
+	}
+
+	for _, rawMAC := range rawMACs {
+		if hexMAC, macBytes, ok := normalizeHexMAC(rawMAC); ok {
+			macSet[hexMAC] = macBytes
+		}
+	}
+	return nil
+}
+
+func collectStringsTx(ctx context.Context, tx *sql.Tx, query string, args ...any) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+
+	var values []string
+	for rows.Next() {
+		var val sql.NullString
+		if scanErr := rows.Scan(&val); scanErr != nil {
+			_ = rows.Close()
+			return nil, scanErr
+		}
+		if val.Valid && val.String != "" {
+			values = append(values, val.String)
+		}
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		_ = rows.Close()
+		return nil, rowsErr
+	}
+	if closeErr := rows.Close(); closeErr != nil {
+		return nil, closeErr
+	}
+	return values, nil
+}
+
+func deleteNodeRecordsTx(ctx context.Context, tx *sql.Tx, targetNodeID int, gwIDs []string) error {
+	if len(gwIDs) > 0 {
+		for _, gid := range gwIDs {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM event_quarantine WHERE (gateway_id, event_id) IN (SELECT gateway_id, event_id FROM events WHERE node_id = $1 AND gateway_id = $2)`, targetNodeID, gid); err != nil {
+				return fmt.Errorf("failed to delete event_quarantine by node_id and gateway_id: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM events WHERE node_id = $1 AND gateway_id = $2`, targetNodeID, gid); err != nil {
+				return fmt.Errorf("failed to delete events by node_id and gateway_id: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM node_health WHERE node_id = $1 AND gateway_id = $2`, targetNodeID, gid); err != nil {
+				return fmt.Errorf("failed to delete node_health by node_id and gateway_id: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM device_join_requests WHERE assigned_node_id = $1 AND gateway_id = $2`, targetNodeID, gid); err != nil {
+				return fmt.Errorf("failed to delete device_join_requests by assigned_node_id and gateway_id: %w", err)
+			}
+		}
+		return nil
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM event_quarantine WHERE (gateway_id, event_id) IN (SELECT gateway_id, event_id FROM events WHERE node_id = $1)`, targetNodeID); err != nil {
+		return fmt.Errorf("failed to delete event_quarantine by node_id: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM events WHERE node_id = $1`, targetNodeID); err != nil {
+		return fmt.Errorf("failed to delete events by node_id: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM node_health WHERE node_id = $1`, targetNodeID); err != nil {
+		return fmt.Errorf("failed to delete node_health by node_id: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM device_join_requests WHERE assigned_node_id = $1`, targetNodeID); err != nil {
+		return fmt.Errorf("failed to delete device_join_requests by assigned_node_id: %w", err)
+	}
+	return nil
+}
+
+func sortedSetKeys(set map[string]struct{}) []string {
+	keys := make([]string, 0, len(set))
+	for k := range set {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func sortedMACKeys(set map[string][]byte) []string {
+	keys := make([]string, 0, len(set))
+	for k := range set {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
