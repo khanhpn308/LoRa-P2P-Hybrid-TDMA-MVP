@@ -27,6 +27,8 @@ import (
 // ErrMQTTNotConnected indicates the MQTT client is uninitialized or disconnected from the broker.
 var ErrMQTTNotConnected = errors.New("MQTT client is not connected")
 
+const nodeStatusBroadcastTimeout = 2 * time.Second
+
 var (
 	statusTopicPattern    = regexp.MustCompile(`^iot/v1/gw/([A-Za-z0-9_-]{1,32})/uplink/status$`)
 	alertTopicPattern     = regexp.MustCompile(`^iot/v1/gw/([A-Za-z0-9_-]{1,32})/uplink/alert$`)
@@ -97,6 +99,7 @@ type RealtimeBroadcaster interface {
 	BroadcastEnvelope(ctx context.Context, env *realtime.RealtimeEnvelope) error
 	BroadcastGatewayStatus(ctx context.Context, payload realtime.GatewayStatusChangedPayload) error
 	BroadcastAlert(ctx context.Context, payload realtime.AlertTriggeredPayload) error
+	BroadcastNodeStatus(ctx context.Context, payload realtime.NodeStatusChangedPayload) error
 }
 
 // GatewayStatusSubscriber subscribes to MQTT gateway status, node alerts, and join requests.
@@ -321,9 +324,9 @@ func (s *GatewayStatusSubscriber) handleHeartbeatMessage(client paho.Client, msg
 		switch res {
 		case presence.HandshakeCompleted:
 			log.Printf("[MQTT Subscriber] Handshake completed: gw=%s node_id=%d -> ONLINE", gwID, nodeID)
+			shouldBroadcast := true
 			if updater, ok := s.joinReqStore.(storage.NodeHandshakeStatusUpdater); ok {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
 				updated, err := updater.TransitionNodeHealthStatus(
 					ctx,
 					gwID,
@@ -332,10 +335,27 @@ func (s *GatewayStatusSubscriber) handleHeartbeatMessage(client paho.Client, msg
 					domain.HealthStatusOnline,
 					attemptUpdatedAt,
 				)
+				cancel()
 				if err != nil {
 					log.Printf("[MQTT Subscriber] Failed to persist ONLINE after handshake_done for gw=%s node_id=%d: %v", gwID, nodeID, err)
+					shouldBroadcast = false
 				} else if !updated {
 					log.Printf("[MQTT Subscriber] CAS WAITING->ONLINE matched 0 rows for gw=%s node_id=%d", gwID, nodeID)
+					shouldBroadcast = false
+				}
+			}
+			if shouldBroadcast && s.hub != nil {
+				updatedAt := realtime.FormatUTCZ(s.nowUTC())
+				bCtx, bCancel := context.WithTimeout(context.Background(), nodeStatusBroadcastTimeout)
+				err := s.hub.BroadcastNodeStatus(bCtx, realtime.NodeStatusChangedPayload{
+					GatewayID: gwID,
+					NodeID:    uint8(nodeID),
+					Status:    string(domain.HealthStatusOnline),
+					UpdatedAt: &updatedAt,
+				})
+				bCancel()
+				if err != nil {
+					log.Printf("[MQTT Subscriber] Warning: failed to broadcast NODE_STATUS_CHANGED (ONLINE) for gw=%s node_id=%d: %v", gwID, nodeID, err)
 				}
 			}
 		case presence.HandshakeAlreadyOnline:

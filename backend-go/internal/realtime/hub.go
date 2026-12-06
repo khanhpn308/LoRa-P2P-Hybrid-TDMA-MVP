@@ -206,6 +206,15 @@ func (h *Hub) BroadcastGatewayStatus(ctx context.Context, payload GatewayStatusC
 	return h.BroadcastEnvelope(ctx, env)
 }
 
+// BroadcastNodeStatus broadcasts a NODE_STATUS_CHANGED event.
+func (h *Hub) BroadcastNodeStatus(ctx context.Context, payload NodeStatusChangedPayload) error {
+	env, err := NewNodeStatusChangedEvent(payload, nil)
+	if err != nil {
+		return fmt.Errorf("invalid node status payload: %w", err)
+	}
+	return h.BroadcastEnvelope(ctx, env)
+}
+
 // BroadcastDomainAlert converts a domain.AlertView into an ALERT_TRIGGERED payload and broadcasts it.
 func (h *Hub) BroadcastDomainAlert(ctx context.Context, alert domain.AlertView) error {
 	payload := AlertTriggeredPayload{

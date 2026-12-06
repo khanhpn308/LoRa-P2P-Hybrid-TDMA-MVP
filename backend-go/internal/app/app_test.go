@@ -856,3 +856,64 @@ func TestApp_New_WiresAdminTestModeRoutesWithAuth(t *testing.T) {
 		t.Fatalf("expected 503 when MQTT subscriber is nil in in-memory mode, got %d (%s)", recStart.Code, recStart.Body.String())
 	}
 }
+
+func TestApp_New_PersistentMode_WiresJoinRequestHandlerAndHub(t *testing.T) {
+	jwtSecret := "app-join-req-jwt-secret-minimum-32-bytes!!!!"
+	dbPort := closedLocalPort(t)
+	cfg := config.LoadFromEnv(func(key string) string {
+		switch key {
+		case "PORT":
+			return "0"
+		case "JWT_SECRET_KEY":
+			return jwtSecret
+		case "DATABASE_URL":
+			return fmt.Sprintf("postgres://user:pass@127.0.0.1:%s/testdb?sslmode=disable&connect_timeout=1", dbPort)
+		case "MQTT_HOST":
+			return "127.0.0.1"
+		default:
+			return ""
+		}
+	})
+
+	application, err := app.New(cfg)
+	if err != nil {
+		t.Fatalf("failed to initialize app in persistent mode: %v", err)
+	}
+	defer func() {
+		if application.DB() != nil {
+			_ = application.DB().Close()
+		}
+	}()
+
+	if application.Hub() == nil {
+		t.Fatal("expected non-nil Hub wired in persistent mode")
+	}
+
+	jwtSvc, err := auth.NewJWTService([]byte(jwtSecret))
+	if err != nil {
+		t.Fatalf("create jwt service: %v", err)
+	}
+	viewerTok, err := jwtSvc.GenerateToken(&auth.User{ID: "u-v", Username: "viewer01", Role: auth.RoleViewer}, time.Hour)
+	if err != nil {
+		t.Fatalf("generate viewer token: %v", err)
+	}
+
+	handler := application.Server().Handler
+
+	// Unauthenticated GET /api/v1/devices/requests -> 401 (proves route is registered)
+	reqUnauth := httptest.NewRequest(http.MethodGet, "/api/v1/devices/requests", nil)
+	recUnauth := httptest.NewRecorder()
+	handler.ServeHTTP(recUnauth, reqUnauth)
+	if recUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated /api/v1/devices/requests, got %d", recUnauth.Code)
+	}
+
+	// VIEWER POST /api/v1/devices/requests/1/approve -> 403 (proves approve route + RBAC wired)
+	reqViewer := httptest.NewRequest(http.MethodPost, "/api/v1/devices/requests/1/approve", nil)
+	reqViewer.Header.Set("Authorization", "Bearer "+viewerTok)
+	recViewer := httptest.NewRecorder()
+	handler.ServeHTTP(recViewer, reqViewer)
+	if recViewer.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for VIEWER on approve route, got %d", recViewer.Code)
+	}
+}

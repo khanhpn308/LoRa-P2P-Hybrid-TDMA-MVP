@@ -342,6 +342,150 @@
           "operator_token": "secret-example-not-real"
         }
       }
+    },
+    {
+      "id": "WS-NODE-STATUS-ONLINE-VALID",
+      "valid": true,
+      "message": {
+        "schema_version": "1.0-draft",
+        "event_id": "srv:node:0001",
+        "type": "NODE_STATUS_CHANGED",
+        "emitted_at": "2026-10-20T08:02:01Z",
+        "payload": {
+          "gateway_id": "gw01",
+          "node_id": 5,
+          "status": "ONLINE",
+          "updated_at": "2026-10-20T08:02:00Z"
+        }
+      }
+    },
+    {
+      "id": "WS-NODE-STATUS-WAITING-NULL-UPDATED-VALID",
+      "valid": true,
+      "message": {
+        "schema_version": "1.0-draft",
+        "event_id": "srv:node:0002",
+        "type": "NODE_STATUS_CHANGED",
+        "emitted_at": "2026-10-20T08:02:01Z",
+        "payload": {
+          "gateway_id": "gw01",
+          "node_id": 5,
+          "status": "WAITING",
+          "updated_at": null
+        }
+      }
+    },
+    {
+      "id": "WS-NODE-STATUS-HANDSHAKE-FAIL-VALID",
+      "valid": true,
+      "message": {
+        "schema_version": "1.0-draft",
+        "event_id": "srv:node:0003",
+        "type": "NODE_STATUS_CHANGED",
+        "emitted_at": "2026-10-20T08:02:31Z",
+        "payload": {
+          "gateway_id": "gw01",
+          "node_id": 5,
+          "status": "HANDSHAKE_FAIL",
+          "updated_at": "2026-10-20T08:02:31Z"
+        }
+      }
+    },
+    {
+      "id": "WS-NODE-STATUS-INVALID-NODE-ID-ZERO",
+      "valid": false,
+      "message": {
+        "schema_version": "1.0-draft",
+        "event_id": "srv:node:0004",
+        "type": "NODE_STATUS_CHANGED",
+        "emitted_at": "2026-10-20T08:02:01Z",
+        "payload": {
+          "gateway_id": "gw01",
+          "node_id": 0,
+          "status": "ONLINE",
+          "updated_at": "2026-10-20T08:02:00Z"
+        }
+      }
+    },
+    {
+      "id": "WS-NODE-STATUS-INVALID-NODE-ID-255",
+      "valid": false,
+      "message": {
+        "schema_version": "1.0-draft",
+        "event_id": "srv:node:0005",
+        "type": "NODE_STATUS_CHANGED",
+        "emitted_at": "2026-10-20T08:02:01Z",
+        "payload": {
+          "gateway_id": "gw01",
+          "node_id": 255,
+          "status": "ONLINE",
+          "updated_at": "2026-10-20T08:02:00Z"
+        }
+      }
+    },
+    {
+      "id": "WS-NODE-STATUS-INVALID-STATUS",
+      "valid": false,
+      "message": {
+        "schema_version": "1.0-draft",
+        "event_id": "srv:node:0006",
+        "type": "NODE_STATUS_CHANGED",
+        "emitted_at": "2026-10-20T08:02:01Z",
+        "payload": {
+          "gateway_id": "gw01",
+          "node_id": 5,
+          "status": "JOINING",
+          "updated_at": "2026-10-20T08:02:00Z"
+        }
+      }
+    },
+    {
+      "id": "WS-NODE-STATUS-NONUTC-UPDATED-AT",
+      "valid": false,
+      "message": {
+        "schema_version": "1.0-draft",
+        "event_id": "srv:node:0007",
+        "type": "NODE_STATUS_CHANGED",
+        "emitted_at": "2026-10-20T08:02:01Z",
+        "payload": {
+          "gateway_id": "gw01",
+          "node_id": 5,
+          "status": "ONLINE",
+          "updated_at": "2026-10-20T15:02:00+07:00"
+        }
+      }
+    },
+    {
+      "id": "WS-NODE-STATUS-MISSING-UPDATED-AT",
+      "valid": false,
+      "message": {
+        "schema_version": "1.0-draft",
+        "event_id": "srv:node:0008",
+        "type": "NODE_STATUS_CHANGED",
+        "emitted_at": "2026-10-20T08:02:01Z",
+        "payload": {
+          "gateway_id": "gw01",
+          "node_id": 5,
+          "status": "ONLINE"
+        }
+      }
+    },
+    {
+      "id": "WS-NODE-STATUS-EXTRA-FIELD",
+      "valid": false,
+      "message": {
+        "schema_version": "1.0-draft",
+        "event_id": "srv:node:0009",
+        "type": "NODE_STATUS_CHANGED",
+        "emitted_at": "2026-10-20T08:02:01Z",
+        "payload": {
+          "gateway_id": "gw01",
+          "node_id": 5,
+          "status": "ONLINE",
+          "updated_at": "2026-10-20T08:02:00Z",
+          "unexpected_field": true
+        }
+      }
     }
   ]
 }

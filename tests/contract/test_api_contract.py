@@ -130,6 +130,7 @@ class ApiContractTest(unittest.TestCase):
                 self.assertEqual(not errors, case["valid"],
                                  "; ".join(str(e.message) for e in errors[:3]))
         self.assertIn("COMMAND_STATE_CHANGED", self.wss_schema["properties"]["type"]["enum"])
+        self.assertIn("NODE_STATUS_CHANGED", self.wss_schema["properties"]["type"]["enum"])
 
     def test_rest_component_examples(self):
         casebook = json.loads((API / "examples" / "rest-cases.json").read_text(encoding="utf-8"))
@@ -158,6 +159,20 @@ class ApiContractTest(unittest.TestCase):
         required = command_branch["then"]["properties"]["payload"]["required"]
         self.assertIn("state_revision", required)
         self.assertIn("command_id", required)
+        node_status_branch = next(
+            b for b in self.wss_schema["allOf"]
+            if b["if"]["properties"]["type"].get("const") == "NODE_STATUS_CHANGED"
+        )
+        node_status_payload = node_status_branch["then"]["properties"]["payload"]
+        self.assertFalse(node_status_payload["additionalProperties"])
+        self.assertEqual(
+            node_status_payload["required"],
+            ["gateway_id", "node_id", "status", "updated_at"],
+        )
+        self.assertEqual(
+            node_status_payload["properties"]["status"]["enum"],
+            ["ONLINE", "OFFLINE", "UNSYNCED", "UNKNOWN", "WAITING", "HANDSHAKE_FAIL"],
+        )
         schedule_state = self.openapi["components"]["schemas"]["ScheduleSummary"]["properties"]["state"]["enum"]
         self.assertEqual(schedule_state, ["PROPOSED", "SENT", "STAGED", "ACTIVE", "REJECTED", "EXPIRED"])
 

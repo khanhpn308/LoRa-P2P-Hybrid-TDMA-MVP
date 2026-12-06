@@ -87,7 +87,13 @@ export interface GatewayItem extends GatewayStatus {
 // 3. Node & Device Contracts (Event-Only V2)
 // ==========================================
 
-export type NodeStatus = "ONLINE" | "OFFLINE" | "UNSYNCED" | "UNKNOWN";
+export type NodeStatus =
+  | "ONLINE"
+  | "OFFLINE"
+  | "UNSYNCED"
+  | "UNKNOWN"
+  | "WAITING"
+  | "HANDSHAKE_FAIL";
 
 export interface NodeSummary {
   node_id: number; // 1..254
@@ -237,7 +243,8 @@ export type RealtimeEventType =
   | "GATEWAY_STATUS_CHANGED"
   | "TELEMETRY_UPDATE"
   | "NODE_JOIN_REQUEST"
-  | "COMMAND_STATE_CHANGED";
+  | "COMMAND_STATE_CHANGED"
+  | "NODE_STATUS_CHANGED";
 
 export type WsConnectionState =
   | "CONNECTING"
@@ -267,6 +274,13 @@ export interface GatewayStatusChangedPayload {
   gateway_id: string;
   mode: GatewayMode;
   last_seen_at: string | null;
+}
+
+export interface NodeStatusChangedPayload {
+  gateway_id: string;
+  node_id: number;
+  status: NodeStatus;
+  updated_at: string | null;
 }
 
 export interface TelemetryUpdatePayload {

@@ -2,7 +2,7 @@
  * @file test_node_test_mode.c
  * @brief Host unit tests for Sensor Node automated 100-event Lab Test Mode.
  *
- * Authority: Issue #485, Issue #488, C Coding Standard v2.
+ * Authority: Issue #485, Issue #488, Issue #529, C Coding Standard v2.
  */
 
 #include <stdio.h>
@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "esp_err.h"
+#include "lora_mac.h"
 #include "node_event_fifo.h"
 #include "node_event_tx.h"
 #include "node_test_mode.h"
@@ -364,6 +365,141 @@ static int test_end_to_end_100_events_with_fifo_and_failures(void)
     return 0;
 }
 
+static int test_trigger_frame_valid_exact_1b_0x53(void)
+{
+    const uint8_t valid_frame[LORA_MAC_V2_LEN_DOWN_TEST_MODE] = {
+        (uint8_t)LORA_MAC_V2_TYPE_DOWN_TEST_MODE
+    };
+    ASSERT_EQUAL_U32(1U, (uint32_t)LORA_MAC_V2_LEN_DOWN_TEST_MODE);
+    ASSERT_EQUAL_U32(0x53U, (uint32_t)LORA_MAC_V2_TYPE_DOWN_TEST_MODE);
+    ASSERT_TRUE(node_test_mode_is_trigger_frame(valid_frame, sizeof(valid_frame)));
+
+    return 0;
+}
+
+static int test_trigger_frame_rejects_null_and_zero_length(void)
+{
+    const uint8_t valid_byte[1] = { (uint8_t)LORA_MAC_V2_TYPE_DOWN_TEST_MODE };
+
+    ASSERT_TRUE(!node_test_mode_is_trigger_frame(NULL, 0U));
+    ASSERT_TRUE(!node_test_mode_is_trigger_frame(NULL, 1U));
+    ASSERT_TRUE(!node_test_mode_is_trigger_frame(NULL, 2U));
+    ASSERT_TRUE(!node_test_mode_is_trigger_frame(valid_byte, 0U));
+
+    return 0;
+}
+
+static int test_trigger_frame_rejects_wrong_lengths(void)
+{
+    uint8_t buf[128];
+    const size_t invalid_lengths[] = { 2U, 19U, 26U, 68U, 128U };
+
+    /* Frames starting with 0x53 but length != 1 must be rejected */
+    memset(buf, 0, sizeof(buf));
+    buf[0] = (uint8_t)LORA_MAC_V2_TYPE_DOWN_TEST_MODE;
+    for (size_t i = 0U; i < (sizeof(invalid_lengths) / sizeof(invalid_lengths[0])); i++) {
+        ASSERT_TRUE(!node_test_mode_is_trigger_frame(buf, invalid_lengths[i]));
+    }
+
+    /* Non-0x53 opcodes at invalid lengths must also be rejected */
+    const uint8_t other_opcodes[] = {
+        (uint8_t)LORA_MAC_V2_TYPE_UP_EVENT,
+        (uint8_t)LORA_MAC_V2_TYPE_DOWN_EVENT_ACK,
+        (uint8_t)LORA_MAC_V2_TYPE_UP_JOIN_HELLO,
+        (uint8_t)LORA_MAC_V2_TYPE_DOWN_REVOKE,
+        0x00U,
+        0xFFU
+    };
+    for (size_t o = 0U; o < (sizeof(other_opcodes) / sizeof(other_opcodes[0])); o++) {
+        buf[0] = other_opcodes[o];
+        for (size_t i = 0U; i < (sizeof(invalid_lengths) / sizeof(invalid_lengths[0])); i++) {
+            ASSERT_TRUE(!node_test_mode_is_trigger_frame(buf, invalid_lengths[i]));
+        }
+    }
+
+    return 0;
+}
+
+static int test_trigger_frame_exhaustive_single_byte_sweep(void)
+{
+    uint32_t accepted_count = 0U;
+    for (uint32_t b = 0U; b <= 0xFFU; b++) {
+        uint8_t frame[1] = { (uint8_t)b };
+        bool matched = node_test_mode_is_trigger_frame(frame, 1U);
+        if (b == (uint32_t)LORA_MAC_V2_TYPE_DOWN_TEST_MODE) {
+            ASSERT_TRUE(matched);
+            accepted_count++;
+        } else {
+            ASSERT_TRUE(!matched);
+        }
+    }
+    ASSERT_EQUAL_U32(1U, accepted_count);
+
+    return 0;
+}
+
+static int test_trigger_lifecycle_100_events_idle_and_retrigger(void)
+{
+    node_event_fifo_t fifo;
+    ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_init(&fifo, 0U, 1U));
+    node_test_mode_state_t state;
+    memset(&state, 0, sizeof(state));
+    ASSERT_EQUAL_INT(ESP_OK, node_test_mode_reset_idle(&state));
+
+    /* Reject malformed/unrelated frames while IDLE */
+    const uint8_t bad_two_byte[2] = { 0x53U, 0x00U };
+    const uint8_t bad_opcode[1] = { (uint8_t)LORA_MAC_V2_TYPE_DOWN_EVENT_ACK };
+    ASSERT_TRUE(!node_test_mode_is_trigger_frame(bad_two_byte, sizeof(bad_two_byte)));
+    ASSERT_TRUE(!node_test_mode_is_trigger_frame(bad_opcode, sizeof(bad_opcode)));
+    ASSERT_TRUE(!node_test_mode_can_run_cycle(&state));
+
+    /* Valid 1B [0x53] triggers fresh 100-event run */
+    const uint8_t trigger[1] = { (uint8_t)LORA_MAC_V2_TYPE_DOWN_TEST_MODE };
+    ASSERT_TRUE(node_test_mode_is_trigger_frame(trigger, sizeof(trigger)));
+    uint32_t timer_ms = 0U;
+    ASSERT_EQUAL_INT(ESP_OK, node_test_mode_start(&state, &fifo, 1U, &timer_ms));
+    ASSERT_TRUE(node_test_mode_can_run_cycle(&state));
+    ASSERT_TRUE(timer_ms >= NODE_TEST_MODE_TIMER_MIN_MS && timer_ms <= NODE_TEST_MODE_TIMER_MAX_MS);
+
+    node_test_mode_next_action_t action;
+    for (uint32_t i = 1U; i <= NODE_TEST_MODE_TARGET_EVENTS; i++) {
+        uint32_t ref = 0U;
+        ASSERT_EQUAL_INT(ESP_OK, node_test_mode_prepare_event(&state, &fifo, 3000U + i, &ref));
+        ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_ack(&fifo, ref));
+        node_event_tx_result_t ack = {
+            .event_acked = true,
+            .outcome = NODE_EVENT_TX_OUTCOME_ACKED,
+            .tx_attempts = 1U,
+            .cad_attempts = 1U,
+        };
+        ASSERT_EQUAL_INT(ESP_OK, node_test_mode_complete_cycle(&state, &ack, i, &action));
+    }
+
+    /* End test reached -> IDLE, no further events allowed */
+    ASSERT_TRUE(action.end_test);
+    ASSERT_TRUE(!action.enable_timer_wakeup);
+    ASSERT_TRUE(!state.test_active);
+    ASSERT_TRUE(state.test_finished);
+    ASSERT_TRUE(!node_test_mode_can_run_cycle(&state));
+
+    /* Invalid frames while back in IDLE are rejected */
+    ASSERT_TRUE(!node_test_mode_is_trigger_frame(NULL, 1U));
+    ASSERT_TRUE(!node_test_mode_is_trigger_frame(bad_two_byte, sizeof(bad_two_byte)));
+    ASSERT_TRUE(!node_test_mode_is_trigger_frame(bad_opcode, sizeof(bad_opcode)));
+
+    /* Second valid [0x53] restarts a fresh 100-event cycle */
+    ASSERT_TRUE(node_test_mode_is_trigger_frame(trigger, sizeof(trigger)));
+    ASSERT_EQUAL_INT(ESP_OK, node_test_mode_start(&state, &fifo, 7U, &timer_ms));
+    ASSERT_TRUE(state.test_active);
+    ASSERT_TRUE(!state.test_finished);
+    ASSERT_EQUAL_U32(0U, state.counter);
+    ASSERT_EQUAL_U32(0U, state.acked_count);
+    ASSERT_EQUAL_U32(0U, state.failed_count);
+    ASSERT_TRUE(node_test_mode_can_run_cycle(&state));
+
+    return 0;
+}
+
 int main(void)
 {
     int failures = 0;
@@ -376,6 +512,11 @@ int main(void)
     TEST_RUN(test_restart_after_end_test);
     TEST_RUN(test_cold_boot_reset_idle_and_null_args);
     TEST_RUN(test_end_to_end_100_events_with_fifo_and_failures);
+    TEST_RUN(test_trigger_frame_valid_exact_1b_0x53);
+    TEST_RUN(test_trigger_frame_rejects_null_and_zero_length);
+    TEST_RUN(test_trigger_frame_rejects_wrong_lengths);
+    TEST_RUN(test_trigger_frame_exhaustive_single_byte_sweep);
+    TEST_RUN(test_trigger_lifecycle_100_events_idle_and_retrigger);
 
     printf("\nTest summary: %s (%d failures)\n", failures == 0 ? "ALL PASSED" : "FAILED", failures);
     return failures;

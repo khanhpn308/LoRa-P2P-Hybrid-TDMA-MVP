@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -13,6 +14,7 @@ import (
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/api"
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/domain"
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/presence"
+	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/realtime"
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/storage"
 )
 
@@ -23,6 +25,7 @@ type mockJoinRequestStorage struct {
 	nodeHealthUpdatedAt map[string]time.Time
 	transitions         []string
 	nextHealthTS        time.Time
+	transitionErr       error
 	onTransitionEnter   func(gatewayID string, nodeID int, expectedUpdatedAt time.Time)
 }
 
@@ -112,6 +115,9 @@ func (m *mockJoinRequestStorage) TransitionNodeHealthStatus(ctx context.Context,
 	defer m.mu.Unlock()
 	key := gatewayID + ":" + strconv.Itoa(nodeID)
 	m.transitions = append(m.transitions, key+":"+string(fromStatus)+"->"+string(toStatus))
+	if m.transitionErr != nil {
+		return false, m.transitionErr
+	}
 	cur, ok := m.nodeHealth[key]
 	if !ok || cur != fromStatus {
 		return false, nil
@@ -706,4 +712,209 @@ func TestJoinRequestHandler_ABAFencingPreventsStaleTimeoutClobberingReapprove(t 
 	if !finalTS.Equal(t2) {
 		t.Fatalf("ABA race modified gen-2 updated_at: want %v, got %v", t2, finalTS)
 	}
+}
+
+type mockNodeStatusBroadcaster struct {
+	mu       sync.Mutex
+	payloads []realtime.NodeStatusChangedPayload
+	err      error
+}
+
+func (m *mockNodeStatusBroadcaster) BroadcastNodeStatus(ctx context.Context, payload realtime.NodeStatusChangedPayload) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.err != nil {
+		return m.err
+	}
+	m.payloads = append(m.payloads, payload)
+	return nil
+}
+
+func (m *mockNodeStatusBroadcaster) snapshot() []realtime.NodeStatusChangedPayload {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]realtime.NodeStatusChangedPayload, len(m.payloads))
+	copy(out, m.payloads)
+	return out
+}
+
+func TestJoinRequestHandler_BroadcastsWaitingAndHandshakeFail(t *testing.T) {
+	store := newMockJoinRequestStorage()
+	pub := &mockDownlinkPublisher{}
+	broadcaster := &mockNodeStatusBroadcaster{}
+	auth := api.NewStaticAuthenticator(map[string]api.Role{
+		"admin-tok": api.RoleAdmin,
+	})
+
+	var mu sync.Mutex
+	var timers []*testHandshakeTimer
+	tracker := presence.NewTracker(presence.WithAfterFunc(func(d time.Duration, f func()) presence.HandshakeTimer {
+		tm := &testHandshakeTimer{delay: d, fn: f}
+		mu.Lock()
+		timers = append(timers, tm)
+		mu.Unlock()
+		return tm
+	}))
+
+	handler := api.NewJoinRequestHandler(store, pub, auth)
+	handler.SetPresenceTracker(tracker)
+	handler.SetNodeStatusBroadcaster(broadcaster)
+	mux := http.NewServeMux()
+	handler.RegisterRoutes(mux)
+
+	// 1. Approve broadcasts WAITING
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/devices/requests/1/approve", nil)
+	req.Header.Set("Authorization", "Bearer admin-tok")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	got := broadcaster.snapshot()
+	if len(got) != 1 {
+		t.Fatalf("expected 1 WAITING broadcast after approve, got %d", len(got))
+	}
+	if got[0].GatewayID != "gw01" || got[0].NodeID != 10 || got[0].Status != string(domain.HealthStatusWaiting) {
+		t.Fatalf("unexpected WAITING payload: %+v", got[0])
+	}
+	if got[0].UpdatedAt == nil || !strings.HasSuffix(*got[0].UpdatedAt, "Z") {
+		t.Fatalf("expected UTC Z updated_at in WAITING payload, got %v", got[0].UpdatedAt)
+	}
+
+	// 2. 30s timeout with CAS updated=true broadcasts HANDSHAKE_FAIL
+	mu.Lock()
+	tm := timers[0]
+	mu.Unlock()
+	tm.fire()
+
+	got = broadcaster.snapshot()
+	if len(got) != 2 {
+		t.Fatalf("expected 2 broadcasts (WAITING + HANDSHAKE_FAIL), got %d: %+v", len(got), got)
+	}
+	if got[1].GatewayID != "gw01" || got[1].NodeID != 10 || got[1].Status != string(domain.HealthStatusHandshakeFail) {
+		t.Fatalf("unexpected HANDSHAKE_FAIL payload: %+v", got[1])
+	}
+	if got[1].UpdatedAt == nil || !strings.HasSuffix(*got[1].UpdatedAt, "Z") {
+		t.Fatalf("expected UTC Z updated_at in HANDSHAKE_FAIL payload, got %v", got[1].UpdatedAt)
+	}
+}
+
+func TestJoinRequestHandler_ABAFencedTimeoutAndDBErrorDoNotBroadcastHandshakeFail(t *testing.T) {
+	t.Run("ABA-fenced stale timeout does not broadcast HANDSHAKE_FAIL", func(t *testing.T) {
+		store := newMockJoinRequestStorage()
+		pub := &mockDownlinkPublisher{}
+		broadcaster := &mockNodeStatusBroadcaster{}
+		auth := api.NewStaticAuthenticator(map[string]api.Role{
+			"admin-tok": api.RoleAdmin,
+		})
+
+		var mu sync.Mutex
+		var timers []*testHandshakeTimer
+		tracker := presence.NewTracker(presence.WithAfterFunc(func(d time.Duration, f func()) presence.HandshakeTimer {
+			tm := &testHandshakeTimer{delay: d, fn: f}
+			mu.Lock()
+			timers = append(timers, tm)
+			mu.Unlock()
+			return tm
+		}))
+
+		handler := api.NewJoinRequestHandler(store, pub, auth)
+		handler.SetPresenceTracker(tracker)
+		handler.SetNodeStatusBroadcaster(broadcaster)
+		mux := http.NewServeMux()
+		handler.RegisterRoutes(mux)
+
+		// Gen-1 approve -> WAITING (T1)
+		req1 := httptest.NewRequest(http.MethodPost, "/api/v1/devices/requests/1/approve", nil)
+		req1.Header.Set("Authorization", "Bearer admin-tok")
+		rec1 := httptest.NewRecorder()
+		mux.ServeHTTP(rec1, req1)
+		if rec1.Code != http.StatusOK {
+			t.Fatalf("gen1 approve failed: %d", rec1.Code)
+		}
+
+		enteredDB := make(chan struct{}, 1)
+		releaseDB := make(chan struct{})
+		store.mu.Lock()
+		store.onTransitionEnter = func(gatewayID string, nodeID int, expectedUpdatedAt time.Time) {
+			enteredDB <- struct{}{}
+			<-releaseDB
+		}
+		store.mu.Unlock()
+
+		doneTimeout := make(chan struct{})
+		go func() {
+			timers[0].fire()
+			close(doneTimeout)
+		}()
+
+		<-enteredDB
+
+		// Gen-2 re-approve -> WAITING (T2)
+		req2 := httptest.NewRequest(http.MethodPost, "/api/v1/devices/requests/1/approve", nil)
+		req2.Header.Set("Authorization", "Bearer admin-tok")
+		rec2 := httptest.NewRecorder()
+		mux.ServeHTTP(rec2, req2)
+		if rec2.Code != http.StatusOK {
+			t.Fatalf("gen2 approve failed: %d", rec2.Code)
+		}
+
+		close(releaseDB)
+		<-doneTimeout
+
+		got := broadcaster.snapshot()
+		if len(got) != 2 {
+			t.Fatalf("expected only 2 WAITING broadcasts and 0 HANDSHAKE_FAIL broadcasts, got %+v", got)
+		}
+		for i, p := range got {
+			if p.Status != string(domain.HealthStatusWaiting) {
+				t.Fatalf("broadcast[%d] unexpected status %q (expected WAITING only)", i, p.Status)
+			}
+		}
+	})
+
+	t.Run("DB error on timeout suppresses HANDSHAKE_FAIL broadcast", func(t *testing.T) {
+		store := newMockJoinRequestStorage()
+		store.transitionErr = errors.New("db write timeout")
+		pub := &mockDownlinkPublisher{}
+		broadcaster := &mockNodeStatusBroadcaster{}
+		auth := api.NewStaticAuthenticator(map[string]api.Role{
+			"admin-tok": api.RoleAdmin,
+		})
+
+		var mu sync.Mutex
+		var timers []*testHandshakeTimer
+		tracker := presence.NewTracker(presence.WithAfterFunc(func(d time.Duration, f func()) presence.HandshakeTimer {
+			tm := &testHandshakeTimer{delay: d, fn: f}
+			mu.Lock()
+			timers = append(timers, tm)
+			mu.Unlock()
+			return tm
+		}))
+
+		handler := api.NewJoinRequestHandler(store, pub, auth)
+		handler.SetPresenceTracker(tracker)
+		handler.SetNodeStatusBroadcaster(broadcaster)
+		mux := http.NewServeMux()
+		handler.RegisterRoutes(mux)
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/devices/requests/1/approve", nil)
+		req.Header.Set("Authorization", "Bearer admin-tok")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("approve failed: %d", rec.Code)
+		}
+
+		mu.Lock()
+		tm := timers[0]
+		mu.Unlock()
+		tm.fire()
+
+		got := broadcaster.snapshot()
+		if len(got) != 1 || got[0].Status != string(domain.HealthStatusWaiting) {
+			t.Fatalf("expected only initial WAITING broadcast when timeout DB CAS fails, got %+v", got)
+		}
+	})
 }

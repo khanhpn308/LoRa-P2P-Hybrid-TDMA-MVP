@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "esp_err.h"
 #include "node_event_fifo.h"
@@ -47,6 +48,23 @@ typedef struct {
     bool enable_timer_wakeup;   /**< True when caller should arm RTC timer for next_timer_ms */
     uint32_t next_timer_ms;     /**< Delay in ms in [1000..5000] step 500, or 0 if end_test */
 } node_test_mode_next_action_t;
+
+/**
+ * @brief Check whether a received RF payload is a valid lab-only DOWN_TEST_MODE (0x53) trigger.
+ *
+ * Pure, stateless, fail-closed predicate (task-context, zero dynamic allocation).
+ * Accepts ONLY an exact 1-byte frame [0x53] matching LORA_MAC_V2_LEN_DOWN_TEST_MODE
+ * and LORA_MAC_V2_TYPE_DOWN_TEST_MODE.
+ *
+ * Security boundary (OWNER_APPROVED_LAB_ONLY): DOWN_TEST_MODE carries no RF cryptographic
+ * authentication or replay protection; compiled and processed solely under CONFIG_NODE_TEST_MODE=y.
+ *
+ * @param[in] payload Pointer to received RF payload bytes (nullable; NULL returns false).
+ * @param[in] len     Received payload length in octets.
+ * @return true iff payload != NULL && len == LORA_MAC_V2_LEN_DOWN_TEST_MODE (1U) &&
+ *         payload[0] == (uint8_t)LORA_MAC_V2_TYPE_DOWN_TEST_MODE (0x53); false otherwise.
+ */
+bool node_test_mode_is_trigger_frame(const uint8_t *payload, size_t len);
 
 /**
  * @brief Compute next random timer wakeup interval in [1000..5000] ms (step 500 ms).
