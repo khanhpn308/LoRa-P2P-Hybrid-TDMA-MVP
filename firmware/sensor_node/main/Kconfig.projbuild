@@ -180,14 +180,22 @@ menu "Sensor Node Configuration"
             bool "Enable Automated 100-Event Lab Test Mode"
             default n
             help
-                Default (n): Normal operation mode (100% preserved).
-                When enabled (y): After OTA V2 Join completes, pressing the EXT0 wakeup button
-                starts an automated lab test that transmits 100 UP_EVENT (0x41, 26B) frames
-                via MAC V2 CAD + exponential random backoff + Stop-and-Wait ARQ, using a random
-                timer wakeup interval in [1000..5000] ms (step 500 ms) between events.
-                Downlink handling accepts only verified DOWN_EVENT_ACK frames and discards
-                failed head events so the queue cannot stall.
-                LAB TEST ONLY: 1..5 s intervals exceed the VN920 1.0% commercial duty cycle.
+                Default (n): Normal operation mode (100% preserved; DOWN_TEST_MODE 0x53 is
+                not compiled or processed).
+                When enabled (y): The UNJOINED phase still requires pressing the physical EXT0
+                wakeup button to initiate OTA V2 Join (no cold-boot RF TX). Once JOINED and
+                IDLE (after Join, cold boot/reset with saved session, or after End test), the
+                node holds SX1276 in Continuous RX listening for the 1-byte lab-only RF trigger
+                DOWN_TEST_MODE (0x53), replacing EXT0 button activation after Join. On receiving
+                exact 1B [0x53], it executes an automated 100-event test transmitting UP_EVENT
+                (0x41, 26B) frames via MAC V2 CAD + exponential random backoff + Stop-and-Wait
+                ARQ using Deep-Sleep + RTC timer wakeup in [1000..5000] ms (step 500 ms), then
+                returns to Continuous RX IDLE after End test for subsequent triggers.
+                Downlink handling during active test accepts only verified DOWN_EVENT_ACK frames
+                and discards failed head events so the queue cannot stall.
+                LAB TEST ONLY (OWNER_APPROVED_LAB_ONLY): 1..5 s intervals exceed the VN920 1.0%
+                commercial duty cycle, and DOWN_TEST_MODE (0x53) carries no RF cryptographic
+                authentication or replay protection. Never enable in production deployments.
     endmenu
 
 endmenu

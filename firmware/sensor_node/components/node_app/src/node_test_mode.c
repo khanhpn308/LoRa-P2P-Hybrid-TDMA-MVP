@@ -3,8 +3,18 @@
 #include <inttypes.h>
 #include <string.h>
 #include "esp_log.h"
+#include "lora_mac.h"
 
 static const char *TAG = "node_test_mode";
+
+bool node_test_mode_is_trigger_frame(const uint8_t *payload, size_t len)
+{
+    if (payload == NULL || len != LORA_MAC_V2_LEN_DOWN_TEST_MODE) {
+        return false;
+    }
+
+    return payload[0] == (uint8_t)LORA_MAC_V2_TYPE_DOWN_TEST_MODE;
+}
 
 uint32_t node_test_mode_calculate_next_timer_ms(uint32_t random_value)
 {

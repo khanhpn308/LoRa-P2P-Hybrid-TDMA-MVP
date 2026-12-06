@@ -100,6 +100,136 @@ static void node_handle_revoke_and_sleep(button_driver_t *btn_driver)
     esp_deep_sleep_start();
     vTaskSuspend(NULL);
 }
+#else
+/**
+ * @brief Hold SX1276 in Continuous RX awaiting lab-only RF trigger DOWN_TEST_MODE (0x53).
+ *
+ * Precondition: Caller MUST zeroize stack key material (join_cfg.k_join and mac_cfg)
+ * before invoking this helper.
+ * Context: Task-context only; serializes all radio operations via Single SX1276 Radio Owner.
+ *
+ * @param[in,out] radio_initialized Non-NULL flag tracking whether sx1276_init() succeeded.
+ */
+static void node_test_mode_wait_rf_trigger_and_sleep(bool *radio_initialized)
+{
+    (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+    (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT0);
+
+    if (radio_initialized == NULL) {
+        ESP_LOGE(TAG, "[TEST MODE] Invalid radio_initialized pointer; halting safely.");
+        vTaskSuspend(NULL);
+        return;
+    }
+
+    if (!(*radio_initialized)) {
+        esp_err_t sx_err = sx1276_init(NULL, NULL);
+        if (sx_err != ESP_OK) {
+            ESP_LOGE(TAG, "[TEST MODE] SX1276 initialization failed for RF trigger RX: %s",
+                     esp_err_to_name(sx_err));
+            vTaskSuspend(NULL);
+            return;
+        }
+        *radio_initialized = true;
+    }
+
+    esp_err_t standby_err = sx1276_standby();
+    if (standby_err != ESP_OK) {
+        ESP_LOGE(TAG, "[TEST MODE] SX1276 standby failed before RF trigger RX: %s",
+                 esp_err_to_name(standby_err));
+        (void)sx1276_sleep();
+        vTaskSuspend(NULL);
+        return;
+    }
+
+    /* Drain any stale frames already queued in the SX1276 RX ring before entering Continuous RX */
+    sx1276_rx_frame_t rx_frame;
+    for (uint32_t i = 0U; i < (uint32_t)CONFIG_SX1276_RX_BUFFER_POOL_SIZE; i++) {
+        (void)memset(&rx_frame, 0, sizeof(rx_frame));
+        if (sx1276_read_frame(&rx_frame, 0) != ESP_OK) {
+            break;
+        }
+    }
+
+    esp_err_t rx_err = sx1276_start_rx_continuous();
+    if (rx_err != ESP_OK) {
+        ESP_LOGE(TAG, "[TEST MODE] Failed to start SX1276 Continuous RX for DOWN_TEST_MODE (0x53): %s",
+                 esp_err_to_name(rx_err));
+        (void)sx1276_sleep();
+        vTaskSuspend(NULL);
+        return;
+    }
+
+    ESP_LOGI(TAG, "[TEST MODE] Continuous RX active. Awaiting lab-only RF trigger DOWN_TEST_MODE (0x53, 1B)...");
+
+    /* Keep SX1276 continuously in RXCONTINUOUS with zero blind gap (no standby/delay on timeout). */
+    uint32_t wait_timeout_chunks = 0U;
+    for (;;) {
+        (void)memset(&rx_frame, 0, sizeof(rx_frame));
+        esp_err_t read_err = sx1276_read_frame(&rx_frame, pdMS_TO_TICKS(1000U));
+        if (read_err == ESP_OK) {
+            if ((size_t)rx_frame.length <= sizeof(rx_frame.payload) &&
+                node_test_mode_is_trigger_frame(rx_frame.payload, (size_t)rx_frame.length)) {
+                int snr_q = (int)rx_frame.snr_db_quarter;
+                int snr_abs_q = (snr_q < 0) ? -snr_q : snr_q;
+                ESP_LOGI(TAG, "[TEST MODE] Received RF DOWN_TEST_MODE (0x53, 1B) | RSSI=%d dBm | SNR=%s%d.%02d dB",
+                         (int)rx_frame.rssi_dbm,
+                         (snr_q < 0) ? "-" : "",
+                         snr_abs_q / 4,
+                         (snr_abs_q % 4) * 25);
+
+                (void)sx1276_stop_rx();
+                (void)sx1276_standby();
+
+                uint32_t next_timer_ms = 0U;
+                esp_err_t start_err = node_test_mode_start(&s_test_state, &s_event_fifo, esp_random(), &next_timer_ms);
+                if (start_err != ESP_OK) {
+                    ESP_LOGE(TAG, "[TEST MODE] Failed to start test mode after RF trigger: %s",
+                             esp_err_to_name(start_err));
+                    (void)sx1276_sleep();
+                    vTaskSuspend(NULL);
+                    return;
+                }
+
+                (void)sx1276_sleep();
+                (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT0);
+                esp_err_t wake_err = esp_sleep_enable_timer_wakeup((uint64_t)next_timer_ms * 1000ULL);
+                if (wake_err != ESP_OK) {
+                    ESP_LOGE(TAG, "[TEST MODE] Failed to arm RTC timer wakeup: %s", esp_err_to_name(wake_err));
+                    vTaskSuspend(NULL);
+                    return;
+                }
+
+                ESP_LOGI(TAG, "[TEST MODE] Started 100-event test via RF trigger. First timer wakeup in %" PRIu32 " ms.",
+                         next_timer_ms);
+                esp_deep_sleep_start();
+                vTaskSuspend(NULL);
+                return;
+            }
+
+            if (rx_frame.length > 0U && (size_t)rx_frame.length <= sizeof(rx_frame.payload)) {
+                ESP_LOGD(TAG, "[TEST MODE] Ignored non-trigger RF frame (len=%u, first=0x%02X)",
+                         (unsigned int)rx_frame.length,
+                         (unsigned int)rx_frame.payload[0]);
+            } else {
+                ESP_LOGD(TAG, "[TEST MODE] Ignored non-trigger RF frame (len=%u)",
+                         (unsigned int)rx_frame.length);
+            }
+        } else if (read_err == ESP_ERR_TIMEOUT) {
+            wait_timeout_chunks++;
+            if ((wait_timeout_chunks % 10U) == 0U) {
+                ESP_LOGI(TAG, "[TEST MODE] Continuous RX active (%" PRIu32 " s elapsed) awaiting DOWN_TEST_MODE (0x53)...",
+                         wait_timeout_chunks);
+            }
+        } else {
+            ESP_LOGE(TAG, "[TEST MODE] Radio read frame failure during RF trigger wait: %s",
+                     esp_err_to_name(read_err));
+            (void)sx1276_stop_rx();
+            (void)sx1276_sleep();
+            vTaskSuspend(NULL);
+            return;
+        }
+    }
+}
 #endif
 
 void node_app_run(void)
@@ -367,17 +497,20 @@ void node_app_run(void)
                 }
                 lora_mac_crypto_zeroize(&verify_ctx.session_keys, sizeof(verify_ctx.session_keys));
 
+#if defined(CONFIG_NODE_TEST_MODE) && CONFIG_NODE_TEST_MODE
+                lora_mac_crypto_zeroize(join_cfg.k_join, sizeof(join_cfg.k_join));
+                lora_mac_crypto_zeroize(&mac_cfg, sizeof(mac_cfg));
+                (void)node_test_mode_reset_idle(&s_test_state);
+                ESP_LOGI(TAG, "[TEST MODE] Node is JOINED. Entering Continuous RX IDLE for RF DOWN_TEST_MODE (0x53)...");
+                node_test_mode_wait_rf_trigger_and_sleep(&radio_initialized);
+                return;
+#else
                 lora_mac_crypto_zeroize(join_cfg.k_join, sizeof(join_cfg.k_join));
                 (void)sx1276_sleep();
                 if (s_btn_driver.is_initialized) {
                     (void)button_driver_arm_sleep(&s_btn_driver);
                 }
-#if defined(CONFIG_NODE_TEST_MODE) && CONFIG_NODE_TEST_MODE
-                (void)node_test_mode_reset_idle(&s_test_state);
-                (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
-                ESP_LOGI(TAG, "[TEST MODE] Node is JOINED. Entering Deep-Sleep. Press button on GPIO %d to start 100-event test...",
-                         CONFIG_NODE_BUTTON_GPIO);
-#elif CONFIG_NODE_DEEP_SLEEP_TIMEOUT_SEC > 0
+#if CONFIG_NODE_DEEP_SLEEP_TIMEOUT_SEC > 0
                 (void)esp_sleep_enable_timer_wakeup((uint64_t)CONFIG_NODE_DEEP_SLEEP_TIMEOUT_SEC * 1000000ULL);
                 ESP_LOGI(TAG, "Node is JOINED. Entering Deep-Sleep mode. Press button on GPIO %d to wake up...", CONFIG_NODE_BUTTON_GPIO);
 #else
@@ -386,6 +519,7 @@ void node_app_run(void)
                 esp_deep_sleep_start();
                 vTaskSuspend(NULL);
                 return;
+#endif
             } else if (node_v2_join_is_rejected(&s_join_ctx)) {
                 ESP_LOGW(TAG, "==================================================");
                 ESP_LOGW(TAG, ">>> V2 JOIN REJECTED BY GATEWAY/BACKEND! <<<");
@@ -428,63 +562,34 @@ void node_app_run(void)
 #if defined(CONFIG_NODE_TEST_MODE) && CONFIG_NODE_TEST_MODE
     switch (wake_cause) {
         case BUTTON_CAUSE_EXT0_BUTTON: {
-            ESP_LOGI(TAG, "[TEST MODE] EXT0 Button Wakeup on GPIO %d (JOINED Node)", CONFIG_NODE_BUTTON_GPIO);
-            bool qualified = false;
-            esp_err_t q_err = button_driver_qualify_press(&s_btn_driver, &qualified);
-            bool enable_timer = false;
-            uint32_t next_timer_ms = 0U;
-
-            if (q_err == ESP_OK && qualified) {
-                if (!s_test_state.test_active) {
-                    esp_err_t start_err = node_test_mode_start(&s_test_state, &s_event_fifo, esp_random(), &next_timer_ms);
-                    if (start_err == ESP_OK) {
-                        enable_timer = true;
-                        ESP_LOGI(TAG, "[TEST MODE] Started 100-event test. First timer wakeup in %" PRIu32 " ms.",
-                                 next_timer_ms);
-                    } else {
-                        ESP_LOGE(TAG, "[TEST MODE] Failed to start test mode: %s", esp_err_to_name(start_err));
-                    }
-                } else {
-                    next_timer_ms = node_test_mode_calculate_next_timer_ms(esp_random());
-                    enable_timer = true;
-                    ESP_LOGI(TAG, "[TEST MODE] Test already active (%" PRIu32 "/%u). Rescheduling timer in %" PRIu32 " ms.",
-                             s_test_state.counter,
-                             (unsigned int)NODE_TEST_MODE_TARGET_EVENTS,
-                             next_timer_ms);
-                }
-
-                if (!radio_initialized) {
-                    if (sx1276_init(NULL, NULL) == ESP_OK) {
-                        radio_initialized = true;
-                    }
-                }
-            } else {
-                ESP_LOGW(TAG, "[TEST MODE] Transient button wake without qualified press (bounce/noise filtered)");
-                if (s_test_state.test_active) {
-                    next_timer_ms = node_test_mode_calculate_next_timer_ms(esp_random());
-                    enable_timer = true;
-                    ESP_LOGI(TAG, "[TEST MODE] Active test preserved (%" PRIu32 "/%u); re-enabling timer in %" PRIu32 " ms.",
-                             s_test_state.counter,
-                             (unsigned int)NODE_TEST_MODE_TARGET_EVENTS,
-                             next_timer_ms);
-                }
-            }
-
-            if (radio_initialized) {
-                (void)sx1276_sleep();
-            }
             lora_mac_crypto_zeroize(join_cfg.k_join, sizeof(join_cfg.k_join));
             lora_mac_crypto_zeroize(&mac_cfg, sizeof(mac_cfg));
 
-            if (enable_timer) {
-                (void)esp_sleep_enable_timer_wakeup((uint64_t)next_timer_ms * 1000ULL);
-            } else {
-                (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+            if (s_test_state.test_active) {
+                uint32_t next_timer_ms = node_test_mode_calculate_next_timer_ms(esp_random());
+                ESP_LOGW(TAG, "[TEST MODE] Unexpected EXT0 wakeup on GPIO %d while test active (%" PRIu32 "/%u); preserving active test and rescheduling timer in %" PRIu32 " ms.",
+                         CONFIG_NODE_BUTTON_GPIO,
+                         s_test_state.counter,
+                         (unsigned int)NODE_TEST_MODE_TARGET_EVENTS,
+                         next_timer_ms);
+                if (radio_initialized) {
+                    (void)sx1276_sleep();
+                }
+                (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT0);
+                esp_err_t wake_err = esp_sleep_enable_timer_wakeup((uint64_t)next_timer_ms * 1000ULL);
+                if (wake_err != ESP_OK) {
+                    ESP_LOGE(TAG, "[TEST MODE] Failed to arm RTC timer wakeup: %s", esp_err_to_name(wake_err));
+                    vTaskSuspend(NULL);
+                    return;
+                }
+                esp_deep_sleep_start();
+                vTaskSuspend(NULL);
+                return;
             }
-            if (s_btn_driver.is_initialized) {
-                (void)button_driver_arm_sleep(&s_btn_driver);
-            }
-            esp_deep_sleep_start();
+
+            ESP_LOGW(TAG, "[TEST MODE] EXT0 button wakeup on GPIO %d ignored while JOINED & IDLE; entering Continuous RX for RF DOWN_TEST_MODE (0x53).",
+                     CONFIG_NODE_BUTTON_GPIO);
+            node_test_mode_wait_rf_trigger_and_sleep(&radio_initialized);
             return;
         }
         case BUTTON_CAUSE_TIMER: {
@@ -494,17 +599,11 @@ void node_app_run(void)
                      s_test_state.test_active ? "true" : "false");
 
             if (!node_test_mode_can_run_cycle(&s_test_state)) {
-                ESP_LOGW(TAG, "[TEST MODE] Timer wake while test inactive/finished; disabling timer wakeup.");
-                if (radio_initialized) {
-                    (void)sx1276_sleep();
-                }
+                ESP_LOGW(TAG, "[TEST MODE] Timer wake while test inactive/finished; entering Continuous RX IDLE for RF DOWN_TEST_MODE (0x53).");
                 lora_mac_crypto_zeroize(join_cfg.k_join, sizeof(join_cfg.k_join));
                 lora_mac_crypto_zeroize(&mac_cfg, sizeof(mac_cfg));
-                (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
-                if (s_btn_driver.is_initialized) {
-                    (void)button_driver_arm_sleep(&s_btn_driver);
-                }
-                esp_deep_sleep_start();
+                (void)node_test_mode_reset_idle(&s_test_state);
+                node_test_mode_wait_rf_trigger_and_sleep(&radio_initialized);
                 return;
             }
 
@@ -572,63 +671,57 @@ void node_app_run(void)
             lora_mac_crypto_zeroize(join_cfg.k_join, sizeof(join_cfg.k_join));
             lora_mac_crypto_zeroize(&mac_cfg, sizeof(mac_cfg));
 
-            if (radio_initialized) {
-                (void)sx1276_sleep();
-            }
-
-            if (tx_res.event_acked) {
-                esp_err_t ui_err = node_ui_blink_event_ack();
-                if (ui_err != ESP_OK) {
-                    ESP_LOGW(TAG, "[TEST MODE] Event delivery feedback LED failed: %s (non-fatal)",
-                             esp_err_to_name(ui_err));
-                }
-            }
-
             if (action.end_test) {
+                if (tx_res.event_acked) {
+                    esp_err_t ui_err = node_ui_blink_event_ack();
+                    if (ui_err != ESP_OK) {
+                        ESP_LOGW(TAG, "[TEST MODE] Event delivery feedback LED failed: %s (non-fatal)",
+                                 esp_err_to_name(ui_err));
+                    }
+                }
                 node_test_mode_log_summary(&s_test_state);
-                (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
-                ESP_LOGI(TAG, "[TEST MODE] Entering Deep-Sleep. Press button on GPIO %d to start a new 100-event test.",
-                         CONFIG_NODE_BUTTON_GPIO);
+                ESP_LOGI(TAG, "[TEST MODE] End test complete. Returning to Continuous RX IDLE for next RF DOWN_TEST_MODE (0x53).");
+                node_test_mode_wait_rf_trigger_and_sleep(&radio_initialized);
+                return;
             } else if (action.enable_timer_wakeup) {
+                if (radio_initialized) {
+                    (void)sx1276_sleep();
+                }
+                if (tx_res.event_acked) {
+                    esp_err_t ui_err = node_ui_blink_event_ack();
+                    if (ui_err != ESP_OK) {
+                        ESP_LOGW(TAG, "[TEST MODE] Event delivery feedback LED failed: %s (non-fatal)",
+                                 esp_err_to_name(ui_err));
+                    }
+                }
                 ESP_LOGI(TAG, "[TEST MODE] Scheduling next wakeup in %" PRIu32 " ms (%" PRIu32 "/%u completed)",
                          action.next_timer_ms,
                          s_test_state.counter,
                          (unsigned int)NODE_TEST_MODE_TARGET_EVENTS);
-                (void)esp_sleep_enable_timer_wakeup((uint64_t)action.next_timer_ms * 1000ULL);
+                (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT0);
+                esp_err_t wake_err = esp_sleep_enable_timer_wakeup((uint64_t)action.next_timer_ms * 1000ULL);
+                if (wake_err != ESP_OK) {
+                    ESP_LOGE(TAG, "[TEST MODE] Failed to arm RTC timer wakeup: %s", esp_err_to_name(wake_err));
+                    vTaskSuspend(NULL);
+                    return;
+                }
+                esp_deep_sleep_start();
+                vTaskSuspend(NULL);
+                return;
             } else {
-                (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+                (void)node_test_mode_reset_idle(&s_test_state);
+                ESP_LOGW(TAG, "[TEST MODE] Unexpected next action state; returning to Continuous RX IDLE.");
+                node_test_mode_wait_rf_trigger_and_sleep(&radio_initialized);
+                return;
             }
-
-            if (s_btn_driver.is_initialized) {
-                (void)button_driver_arm_sleep(&s_btn_driver);
-            }
-            esp_deep_sleep_start();
-            return;
         }
         case BUTTON_CAUSE_RESET_OR_OTHER:
         default: {
-            ESP_LOGI(TAG, "[TEST MODE] Cold boot / reset with active session; resetting test state to IDLE (no RF TX).");
+            ESP_LOGI(TAG, "[TEST MODE] Cold boot / reset with active session; resetting test state to IDLE and entering Continuous RX for RF DOWN_TEST_MODE (0x53) (no RF TX).");
             (void)node_test_mode_reset_idle(&s_test_state);
-            if (!radio_initialized) {
-                esp_err_t sx_err = sx1276_init(NULL, NULL);
-                if (sx_err == ESP_OK) {
-                    radio_initialized = true;
-                } else {
-                    ESP_LOGW(TAG, "[TEST MODE] SX1276 init returned: %s (safe sleep default)", esp_err_to_name(sx_err));
-                }
-            }
-            if (radio_initialized) {
-                (void)sx1276_sleep();
-            }
             lora_mac_crypto_zeroize(join_cfg.k_join, sizeof(join_cfg.k_join));
             lora_mac_crypto_zeroize(&mac_cfg, sizeof(mac_cfg));
-            (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
-            if (s_btn_driver.is_initialized) {
-                (void)button_driver_arm_sleep(&s_btn_driver);
-            }
-            ESP_LOGI(TAG, "[TEST MODE] Ready in Deep-Sleep. Press button on GPIO %d to start 100-event test.",
-                     CONFIG_NODE_BUTTON_GPIO);
-            esp_deep_sleep_start();
+            node_test_mode_wait_rf_trigger_and_sleep(&radio_initialized);
             return;
         }
     }
