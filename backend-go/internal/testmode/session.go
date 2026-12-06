@@ -13,10 +13,12 @@ import (
 )
 
 const (
-	// SecondsPerNode is the test duration allocated per selected node.
-	SecondsPerNode = 5
+	// MaxSecondsPerPacket is the maximum inter-packet interval in seconds per sensor node (1-5s).
+	MaxSecondsPerPacket = 5
 	// ExpectedPacketsPerNode is the target number of uplink packets per selected node.
 	ExpectedPacketsPerNode = 100
+	// SessionDurationSeconds is the fixed test session duration (5s * 100 packets = 500s).
+	SessionDurationSeconds = MaxSecondsPerPacket * ExpectedPacketsPerNode
 	// MaxSelectedNodes bounds the number of unique nodes allowed in a single test session.
 	MaxSelectedNodes = 254
 	// MaxSeenEventsPerSession bounds the per-session QoS 1 event deduplication cache.
@@ -191,7 +193,7 @@ func (t *SessionTracker) StartWithPublish(
 	t.starting = false
 
 	startedAt := t.nowUTC()
-	durationSeconds := len(deduped) * SecondsPerNode
+	durationSeconds := SessionDurationSeconds
 	endsAt := startedAt.Add(time.Duration(durationSeconds) * time.Second)
 
 	nodes := make([]*nodeAccumulator, 0, len(deduped))

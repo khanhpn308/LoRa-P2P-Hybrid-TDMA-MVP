@@ -32,7 +32,9 @@ import {
   formatSignal,
   formatCompletionRate,
   buildTestResultsCsv,
+  TEST_MAX_SECONDS_PER_PACKET,
   TEST_EXPECTED_PACKETS_PER_NODE,
+  TEST_SESSION_DURATION_SECONDS,
 } from "@/lib/api/test_mode.ts";
 import { ApiClientError } from "@/lib/api/client.ts";
 
@@ -391,7 +393,7 @@ export default function AdminTestModePage() {
               </h1>
             </div>
             <p className="text-xs text-text-secondary">
-              Chọn danh sách Node, gửi lệnh kích hoạt 1-byte [0x53] xuống Gateway và thống kê tỉ lệ nhận gói (N × 5 giây, mục tiêu {TEST_EXPECTED_PACKETS_PER_NODE} gói/Node).
+              Chọn danh sách Node, gửi lệnh kích hoạt 1-byte [0x53] xuống Gateway và thống kê tỉ lệ nhận gói (tối đa lý thuyết {TEST_MAX_SECONDS_PER_PACKET} giây × {TEST_EXPECTED_PACKETS_PER_NODE} gói = {TEST_SESSION_DURATION_SECONDS}s, mục tiêu {TEST_EXPECTED_PACKETS_PER_NODE} gói/Node).
             </p>
           </div>
 
