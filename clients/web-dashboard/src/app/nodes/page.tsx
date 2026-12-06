@@ -1,12 +1,23 @@
 "use client";
 
-import React, { useState, useMemo, useEffect, useCallback, Suspense } from "react";
+import React, { useState, useMemo, useEffect, useCallback, useRef, Suspense } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
 import { AppShell } from "@/components/layout/AppShell";
 import { NavItemKey } from "@/components/layout/Sidebar";
 import { getNodes, getDeviceJoinRequests, approveDeviceJoinRequest, rejectDeviceJoinRequest, deleteNode } from "@/lib/api/nodes";
 import { ProvisionDeviceModal } from "@/components/nodes/ProvisionDeviceModal";
-import type { DeviceProvisionResponse } from "@/types/api";
+import {
+  WAITING_POLL_INTERVAL_MS,
+  normalizeNodeStatus,
+  getNodeStatusPresentation,
+  matchesNodeConnectionFilter,
+  parseNodeStatusChangedPayload,
+  applyNodeStatusToList,
+  getWaitingNodesKey,
+  isWaitingPollExhausted,
+  shouldPollWaitingTick,
+} from "@/components/nodes/nodeStatus";
+import type { DeviceProvisionResponse, NodeStatus } from "@/types/api";
 import { useAuth } from "@/lib/auth/AuthContext";
 import { useRealtime } from "@/lib/realtime/RealtimeContext";
 import { ApiClientError } from "@/lib/api/client";
@@ -32,6 +43,7 @@ export interface ConnectedNodeItem {
   node_id: number;
   gateway: string;
   area: string;
+  status: NodeStatus;
   connected: boolean;
   operating: boolean;
   state: "NORMAL" | "FAULT" | "MAINTENANCE" | "OFFLINE";
@@ -56,7 +68,7 @@ function NodesContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const { role } = useAuth();
-  const { subscribe } = useRealtime();
+  const { subscribe, connectionState } = useRealtime();
 
   // URL query params initialization (e.g. from Overview Node card click)
   const initialConn = searchParams.get("conn") || "all";
@@ -119,69 +131,154 @@ function NodesContent() {
     }
   };
 
-  const loadNodes = useCallback(async () => {
-    try {
-      const resp = await getNodes({ limit: 100 });
-      if (resp && resp.items) {
-        const mapped: ConnectedNodeItem[] = resp.items.map((n) => ({
-          id: `N-${String(n.node_id).padStart(3, "0")}`,
-          node_id: n.node_id,
-          gateway: n.gateway_id,
-          area: "Khu vực cảm biến",
-          connected: n.status === "ONLINE",
-          operating: n.status === "ONLINE",
-          state: n.status === "ONLINE" ? "NORMAL" : "OFFLINE",
-          battery_mv: 3300,
-          last_event_type: n.status === "ONLINE" ? "P2P CSMA/CAD (Sẵn sàng)" : "Ngoại tuyến",
-        }));
-        setConnectedNodes(mapped);
-      } else {
-        setConnectedNodes([]);
-      }
-    } catch {
-      setConnectedNodes([]);
-    }
+  const connectedNodesRef = useRef<ConnectedNodeItem[]>([]);
+  useEffect(() => {
+    connectedNodesRef.current = connectedNodes;
+  }, [connectedNodes]);
 
+  const isLoadingNodesRef = useRef<boolean>(false);
+  const trailingRefreshRequestedRef = useRef<boolean>(false);
+  const isMountedRef = useRef<boolean>(true);
+
+  const loadNodes: () => Promise<void> = useCallback(async () => {
+    if (isLoadingNodesRef.current) {
+      trailingRefreshRequestedRef.current = true;
+      return;
+    }
+    isLoadingNodesRef.current = true;
     try {
-      const reqs = await getDeviceJoinRequests();
-      if (reqs) {
-        const mappedReqs: NewNodeRequest[] = reqs
-          .filter((r) => r.status === "PENDING")
-          .map((r) => ({
-            id: `REQ-${r.id}`,
-            rawId: r.id,
-            device_mac: r.device_mac,
-            gateway: r.gateway_id,
-            area: "Khu vực cảm biến",
-            rssi: `${r.rssi} dBm`,
-            signalQuality: r.rssi > -80 ? "Tốt" : r.rssi > -100 ? "Khá" : "Yếu",
-            snr: `${r.snr.toFixed(1)} dB`,
-            time: new Date(r.created_at).toLocaleTimeString("vi-VN"),
-            relativeTime: new Date(r.created_at).toLocaleString("vi-VN"),
-          }));
-        setNewNodes(mappedReqs);
+      try {
+        const resp = await getNodes({ limit: 100 });
+        if (!isMountedRef.current) return;
+        if (resp && resp.items) {
+          const mapped: ConnectedNodeItem[] = resp.items.map((n) => {
+            const status = normalizeNodeStatus(n.status);
+            const pres = getNodeStatusPresentation(status);
+            return {
+              id: `N-${String(n.node_id).padStart(3, "0")}`,
+              node_id: n.node_id,
+              gateway: n.gateway_id,
+              area: "Khu vực cảm biến",
+              status,
+              connected: pres.connected,
+              operating: pres.operating,
+              state: pres.state,
+              battery_mv: n.battery_mv ?? 3300,
+              last_event_type: pres.lastEventFallback,
+            };
+          });
+          setConnectedNodes(mapped);
+        } else {
+          setConnectedNodes([]);
+        }
+      } catch {
+        // Preserve existing connectedNodes state on transient network failure
       }
-    } catch {
-      // Graceful fallback
+
+      try {
+        const reqs = await getDeviceJoinRequests();
+        if (!isMountedRef.current) return;
+        if (reqs) {
+          const mappedReqs: NewNodeRequest[] = reqs
+            .filter((r) => r.status === "PENDING")
+            .map((r) => ({
+              id: `REQ-${r.id}`,
+              rawId: r.id,
+              device_mac: r.device_mac,
+              gateway: r.gateway_id,
+              area: "Khu vực cảm biến",
+              rssi: `${r.rssi} dBm`,
+              signalQuality: r.rssi > -80 ? "Tốt" : r.rssi > -100 ? "Khá" : "Yếu",
+              snr: `${r.snr.toFixed(1)} dB`,
+              time: new Date(r.created_at).toLocaleTimeString("vi-VN"),
+              relativeTime: new Date(r.created_at).toLocaleString("vi-VN"),
+            }));
+          setNewNodes(mappedReqs);
+        }
+      } catch {
+        // Graceful fallback
+      }
+    } finally {
+      isLoadingNodesRef.current = false;
+      if (trailingRefreshRequestedRef.current && isMountedRef.current) {
+        trailingRefreshRequestedRef.current = false;
+        void loadNodes();
+      }
     }
   }, []);
 
   useEffect(() => {
-    loadNodes();
+    isMountedRef.current = true;
+    void loadNodes();
 
     const unsubscribe = subscribe((envelope) => {
       if (envelope.type === "NODE_JOIN_REQUEST") {
-        loadNodes();
+        void loadNodes();
         showToast("[Realtime] Có thiết bị mới gửi yêu cầu gia nhập mạng!");
       } else if (envelope.type === "ALERT_TRIGGERED") {
-        loadNodes();
+        void loadNodes();
+      } else if (envelope.type === "NODE_STATUS_CHANGED") {
+        const payload = parseNodeStatusChangedPayload(envelope.payload);
+        if (!payload) return;
+        const exists = connectedNodesRef.current.some(
+          (n) => n.gateway === payload.gateway_id && n.node_id === payload.node_id
+        );
+        if (exists) {
+          setConnectedNodes((prev) => {
+            const res = applyNodeStatusToList(prev, payload);
+            return res.matched ? res.nodes : prev;
+          });
+          if (isLoadingNodesRef.current) {
+            trailingRefreshRequestedRef.current = true;
+          }
+        } else {
+          void loadNodes();
+        }
       }
     });
 
     return () => {
+      isMountedRef.current = false;
+      trailingRefreshRequestedRef.current = false;
       unsubscribe();
     };
   }, [loadNodes, subscribe]);
+
+  // Reconnect reconciliation: refresh authoritative REST snapshot when WS reconnects
+  const prevConnStateRef = useRef<string>(connectionState);
+  useEffect(() => {
+    if (prevConnStateRef.current !== "CONNECTED" && connectionState === "CONNECTED") {
+      void loadNodes();
+    }
+    prevConnStateRef.current = connectionState;
+  }, [connectionState, loadNodes]);
+
+  // Bounded WAITING fallback polling (every 2.5s while visible, capped at 40s / 16 attempts per waiting set)
+  const waitingNodesKey = useMemo(() => getWaitingNodesKey(connectedNodes), [connectedNodes]);
+  useEffect(() => {
+    if (!waitingNodesKey) return;
+
+    const startedAt = Date.now();
+    let attempts = 0;
+
+    const timer = setInterval(() => {
+      const elapsedMs = Date.now() - startedAt;
+      if (isWaitingPollExhausted(elapsedMs, attempts)) {
+        clearInterval(timer);
+        return;
+      }
+      const isVisible = typeof document === "undefined" || document.visibilityState === "visible";
+      if (!shouldPollWaitingTick({ hasWaiting: true, isVisible, elapsedMs, attempts })) {
+        return;
+      }
+      attempts += 1;
+      void loadNodes();
+    }, WAITING_POLL_INTERVAL_MS);
+
+    return () => {
+      clearInterval(timer);
+    };
+  }, [waitingNodesKey, loadNodes]);
 
   const handleRouteChange = (route: NavItemKey) => {
     setActiveRoute(route);
@@ -209,8 +306,7 @@ function NodesContent() {
         return false;
       }
 
-      if (connFilter === "connected" && !node.connected) return false;
-      if (connFilter === "disconnected" && node.connected) return false;
+      if (!matchesNodeConnectionFilter(node.status, connFilter)) return false;
 
       if (opsFilter === "active" && !node.operating) return false;
       if (opsFilter === "inactive" && node.operating) return false;
@@ -487,6 +583,8 @@ function NodesContent() {
                   >
                     <option value="all">Kết nối: Tất cả</option>
                     <option value="connected">Đã kết nối</option>
+                    <option value="waiting">Đang chờ kết nối</option>
+                    <option value="handshake_fail">Bắt tay thất bại</option>
                     <option value="disconnected">Mất kết nối</option>
                   </select>
                   <ChevronDown className="w-4 h-4 text-text-secondary absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -551,9 +649,11 @@ function NodesContent() {
                         </td>
                       </tr>
                     ) : (
-                      paginatedConnectedNodes.map((node) => (
+                      paginatedConnectedNodes.map((node) => {
+                        const pres = getNodeStatusPresentation(node.status);
+                        return (
                         <tr
-                          key={node.id}
+                          key={`${node.gateway}:${node.node_id}`}
                           onClick={() => handleRowClick(node)}
                           title={`Xem chi tiết Node ${node.id}`}
                           className="h-12 hover:bg-interactive-subtle/40 transition-colors cursor-pointer group"
@@ -577,18 +677,35 @@ function NodesContent() {
 
                           {/* 4. Kết nối */}
                           <td className="py-3 px-4">
-                            {node.connected ? (
+                            {pres.tone === "connected" && (
                               <div className="inline-flex items-center gap-2">
                                 <span className="w-2 h-2 rounded-full bg-state-connected shrink-0" />
                                 <span className="text-[13px] font-medium text-state-connected">
-                                  Đã kết nối
+                                  {pres.connectionLabel}
                                 </span>
                               </div>
-                            ) : (
+                            )}
+                            {pres.tone === "waiting" && (
+                              <div className="inline-flex items-center gap-2">
+                                <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse shrink-0" />
+                                <span className="text-[13px] font-medium text-amber-600 dark:text-amber-400">
+                                  {pres.connectionLabel}
+                                </span>
+                              </div>
+                            )}
+                            {pres.tone === "handshake_fail" && (
+                              <div className="inline-flex items-center gap-2">
+                                <span className="w-2 h-2 rounded-full bg-rose-600 shrink-0" />
+                                <span className="text-[13px] font-medium text-rose-600 dark:text-rose-400">
+                                  {pres.connectionLabel}
+                                </span>
+                              </div>
+                            )}
+                            {pres.tone === "disconnected" && (
                               <div className="inline-flex items-center gap-2">
                                 <span className="w-2 h-2 rounded-full bg-state-critical shrink-0" />
                                 <span className="text-[13px] font-medium text-state-critical">
-                                  Mất kết nối
+                                  {pres.connectionLabel}
                                 </span>
                               </div>
                             )}
@@ -597,18 +714,27 @@ function NodesContent() {
                           {/* 5. Hoạt động */}
                           <td className="py-3 px-4">
                             <div className="flex items-center justify-between">
-                              {node.operating ? (
+                              {pres.tone === "connected" && (
                                 <div className="inline-flex items-center gap-2">
                                   <span className="w-2 h-2 rounded-full bg-state-active shrink-0" />
                                   <span className="text-[13px] font-medium text-state-active">
-                                    Đang hoạt động
+                                    {pres.operatingLabel}
                                   </span>
                                 </div>
-                              ) : (
+                              )}
+                              {pres.tone === "waiting" && (
+                                <div className="inline-flex items-center gap-2">
+                                  <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse shrink-0" />
+                                  <span className="text-[13px] font-medium text-amber-600 dark:text-amber-400">
+                                    {pres.operatingLabel}
+                                  </span>
+                                </div>
+                              )}
+                              {pres.tone !== "connected" && pres.tone !== "waiting" && (
                                 <div className="inline-flex items-center gap-2">
                                   <span className="w-2 h-2 rounded-full bg-text-secondary/60 shrink-0" />
                                   <span className="text-[13px] font-medium text-text-secondary">
-                                    Không hoạt động
+                                    {pres.operatingLabel}
                                   </span>
                                 </div>
                               )}
@@ -637,7 +763,8 @@ function NodesContent() {
                             </td>
                           )}
                         </tr>
-                      ))
+                        );
+                      })
                     )}
                   </tbody>
                 </table>

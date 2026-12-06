@@ -2,6 +2,8 @@ package realtime
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -208,5 +210,67 @@ func TestHub_BroadcastDomainAlert(t *testing.T) {
 		}
 	case <-time.After(200 * time.Millisecond):
 		t.Fatal("timed out waiting for domain alert broadcast")
+	}
+}
+
+func TestHub_BroadcastNodeStatus(t *testing.T) {
+	hub := NewHub()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go hub.Run(ctx)
+
+	client := NewClient("c-node-status", hub, nil, &auth.Claims{Role: auth.RoleViewer}, 5)
+	hub.Register(client)
+
+	ts := "2026-12-06T12:00:00Z"
+	err := hub.BroadcastNodeStatus(ctx, NodeStatusChangedPayload{
+		GatewayID: "gw-01",
+		NodeID:    12,
+		Status:    "ONLINE",
+		UpdatedAt: &ts,
+	})
+	if err != nil {
+		t.Fatalf("BroadcastNodeStatus failed: %v", err)
+	}
+
+	select {
+	case raw := <-client.send:
+		var env RealtimeEnvelope
+		if err := json.Unmarshal(raw, &env); err != nil {
+			t.Fatalf("failed to unmarshal envelope: %v", err)
+		}
+		if env.Type != EventTypeNodeStatusChanged {
+			t.Fatalf("expected type %q, got %q", EventTypeNodeStatusChanged, env.Type)
+		}
+		var payload NodeStatusChangedPayload
+		if err := json.Unmarshal(env.Payload, &payload); err != nil {
+			t.Fatalf("failed to unmarshal payload: %v", err)
+		}
+		if payload.GatewayID != "gw-01" || payload.NodeID != 12 || payload.Status != "ONLINE" {
+			t.Fatalf("unexpected payload: %+v", payload)
+		}
+		if payload.UpdatedAt == nil || *payload.UpdatedAt != ts {
+			t.Fatalf("expected updated_at %q, got %v", ts, payload.UpdatedAt)
+		}
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("timed out waiting for NODE_STATUS_CHANGED broadcast")
+	}
+
+	// Invalid payload returns error without broadcasting anything
+	err = hub.BroadcastNodeStatus(ctx, NodeStatusChangedPayload{
+		GatewayID: "gw-01",
+		NodeID:    12,
+		Status:    "INVALID",
+		UpdatedAt: &ts,
+	})
+	if !errors.Is(err, ErrInvalidNodeStatus) {
+		t.Fatalf("expected ErrInvalidNodeStatus, got %v", err)
+	}
+
+	select {
+	case unexpected := <-client.send:
+		t.Fatalf("expected no broadcast for invalid payload, got %s", string(unexpected))
+	case <-time.After(50 * time.Millisecond):
 	}
 }

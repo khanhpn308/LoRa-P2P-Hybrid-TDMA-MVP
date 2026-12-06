@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -21,6 +22,8 @@ const (
 	EventTypeGatewayStatusChanged = "GATEWAY_STATUS_CHANGED"
 	// EventTypeTelemetryUpdate indicates historical/deprecated telemetry playback.
 	EventTypeTelemetryUpdate = "TELEMETRY_UPDATE"
+	// EventTypeNodeStatusChanged indicates a node health/handshake lifecycle status transition.
+	EventTypeNodeStatusChanged = "NODE_STATUS_CHANGED"
 )
 
 var (
@@ -38,6 +41,8 @@ var (
 	ErrInvalidReadingID     = errors.New("invalid reading_id: must match ^(0|[1-9][0-9]{0,19})$")
 	ErrInvalidSourceEventID = errors.New("invalid source event_id format")
 	ErrInvalidEventType     = errors.New("invalid or unsupported realtime event type")
+	ErrInvalidNodeStatus    = errors.New("invalid node status: must be ONLINE, OFFLINE, UNSYNCED, UNKNOWN, WAITING, or HANDSHAKE_FAIL")
+	ErrInvalidUpdatedAt     = errors.New("invalid updated_at: must be UTC RFC3339 ending with 'Z'")
 )
 
 // RealtimeEnvelope defines the standardized WebSocket notification envelope
@@ -161,6 +166,38 @@ func (p *TelemetryUpdatePayload) Validate() error {
 	return nil
 }
 
+// NodeStatusChangedPayload defines the payload for NODE_STATUS_CHANGED events.
+type NodeStatusChangedPayload struct {
+	GatewayID string  `json:"gateway_id"`
+	NodeID    uint8   `json:"node_id"`
+	Status    string  `json:"status"`
+	UpdatedAt *string `json:"updated_at"`
+}
+
+// Validate verifies domain constraints according to realtime-event.schema.json.
+func (p *NodeStatusChangedPayload) Validate() error {
+	if !gatewayIDPattern.MatchString(p.GatewayID) {
+		return fmt.Errorf("%w: '%s'", ErrInvalidGatewayID, p.GatewayID)
+	}
+	if p.NodeID < 1 || p.NodeID > 254 {
+		return fmt.Errorf("%w: %d", ErrInvalidNodeID, p.NodeID)
+	}
+	switch p.Status {
+	case "ONLINE", "OFFLINE", "UNSYNCED", "UNKNOWN", "WAITING", "HANDSHAKE_FAIL":
+	default:
+		return fmt.Errorf("%w: '%s'", ErrInvalidNodeStatus, p.Status)
+	}
+	if p.UpdatedAt != nil {
+		if !strings.HasSuffix(*p.UpdatedAt, "Z") {
+			return fmt.Errorf("%w: '%s'", ErrInvalidUpdatedAt, *p.UpdatedAt)
+		}
+		if _, err := time.Parse(time.RFC3339Nano, *p.UpdatedAt); err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidUpdatedAt, err)
+		}
+	}
+	return nil
+}
+
 // GenerateUUIDv4 generates an RFC 4122 variant 4 UUID string.
 func GenerateUUIDv4() (string, error) {
 	var b [16]byte
@@ -230,4 +267,12 @@ func NewTelemetryUpdateEvent(payload TelemetryUpdatePayload, cursor *string) (*R
 		return nil, err
 	}
 	return BuildEnvelope(EventTypeTelemetryUpdate, payload, cursor)
+}
+
+// NewNodeStatusChangedEvent constructs and validates a NODE_STATUS_CHANGED RealtimeEnvelope.
+func NewNodeStatusChangedEvent(payload NodeStatusChangedPayload, cursor *string) (*RealtimeEnvelope, error) {
+	if err := payload.Validate(); err != nil {
+		return nil, err
+	}
+	return BuildEnvelope(EventTypeNodeStatusChanged, payload, cursor)
 }

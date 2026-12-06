@@ -22,8 +22,9 @@ Machine-readable envelope: `schema_version="1.0-draft"`, `event_id` (Backend-ori
 | `SCHEDULE_STATE_CHANGED` | `gateway_id, schedule_id, version, state` | `STAGED != ACTIVE`; only a verified Gateway `ACTIVE_REPORT` in Backend justifies `ACTIVE`. |
 | `GATEWAY_STATUS_CHANGED` | `gateway_id, mode, last_seen_at` | Retained MQTT status is not proof of live connection; trust REST/backend freshness policy. |
 | `COMMAND_STATE_CHANGED` (**PROPOSED EXTENSION**) | `gateway_id, node_id, command_id, state, state_revision` | Read after HTTP 202 from `GET /api/v1/nodes/{node_id}/commands/{command_id}`; compare revisions (decimal strings, not JS Number). `NODE_ACKED` is **not** actuator success. |
+| `NODE_STATUS_CHANGED` (**PROPOSED EXTENSION**) | `gateway_id, node_id, status, updated_at` | Keyed strictly by `(gateway_id, node_id)`. Update node health status (`ONLINE`, `OFFLINE`, `UNSYNCED`, `UNKNOWN`, `WAITING`, `HANDSHAKE_FAIL`); `updated_at` is UTC RFC3339 (`Z`) or `null`. Prefer bounded REST resync on WS reconnect or while `WAITING`. |
 
-**Compatibility:** fifth event `COMMAND_STATE_CHANGED` extends the previous four-type draft. Clients with exhaustive event-type switches may break. Frontend/Mobile reviewer must approve handling unknown `type` as ignore+telemetry/re-sync rather than crash. Do **not** claim backwards compatibility without test. MQTT v1 schema identity was refined in #14: legacy WSS example `"gw01:boot:42"` is not a valid modern source identity and is replaced by `gw01:<gateway_epoch UUID>:42`.
+**Compatibility:** `COMMAND_STATE_CHANGED` and `NODE_STATUS_CHANGED` extend the previous four-type draft. Clients with exhaustive event-type switches may break; clients MUST safely ignore unknown event `type` values (ignore + telemetry/re-sync) without crashing. Frontend/Mobile reviewer must approve handling unknown `type` as ignore+telemetry/re-sync rather than crash. Do **not** claim backwards compatibility without test. MQTT v1 schema identity was refined in #14: legacy WSS example `"gw01:boot:42"` is not a valid modern source identity and is replaced by `gw01:<gateway_epoch UUID>:42`.
 
 ## 3. Delivery, order, slow consumer, resync
 

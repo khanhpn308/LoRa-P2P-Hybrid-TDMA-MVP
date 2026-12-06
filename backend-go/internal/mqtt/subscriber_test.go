@@ -364,10 +364,15 @@ func (c *mockMqttClient) Publish(topic string, qos byte, retained bool, payload 
 }
 
 type mockHub struct {
-	envelopes []*realtime.RealtimeEnvelope
+	mu                 sync.Mutex
+	envelopes          []*realtime.RealtimeEnvelope
+	nodeStatusPayloads []realtime.NodeStatusChangedPayload
+	nodeStatusErr      error
 }
 
 func (m *mockHub) BroadcastEnvelope(ctx context.Context, env *realtime.RealtimeEnvelope) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.envelopes = append(m.envelopes, env)
 	return nil
 }
@@ -378,6 +383,24 @@ func (m *mockHub) BroadcastGatewayStatus(ctx context.Context, payload realtime.G
 
 func (m *mockHub) BroadcastAlert(ctx context.Context, payload realtime.AlertTriggeredPayload) error {
 	return nil
+}
+
+func (m *mockHub) BroadcastNodeStatus(ctx context.Context, payload realtime.NodeStatusChangedPayload) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.nodeStatusErr != nil {
+		return m.nodeStatusErr
+	}
+	m.nodeStatusPayloads = append(m.nodeStatusPayloads, payload)
+	return nil
+}
+
+func (m *mockHub) getNodeStatusPayloads() []realtime.NodeStatusChangedPayload {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]realtime.NodeStatusChangedPayload, len(m.nodeStatusPayloads))
+	copy(out, m.nodeStatusPayloads)
+	return out
 }
 
 func TestPublishJoinWait_DisconnectedClient_ReturnsError(t *testing.T) {
@@ -2091,4 +2114,124 @@ func TestHandleAlertMessage_TestMode_DeduplicatesQoS1AndExcludesBuffered(t *test
 	if n5.AvgSNRDb == nil || *n5.AvgSNRDb != 8.0 {
 		t.Errorf("expected unskewed avg_snr=8.0, got %v", n5.AvgSNRDb)
 	}
+}
+
+func TestHandleHeartbeatMessage_HandshakeDone_BroadcastsNodeStatus(t *testing.T) {
+	baseTS := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	fixedNow := time.Date(2026, 12, 6, 10, 0, 5, 0, time.UTC)
+	clock := func() time.Time { return fixedNow }
+
+	t.Run("valid 0x03 WAITING->ONLINE with CAS updated=true broadcasts ONLINE once and ignores duplicate", func(t *testing.T) {
+		tracker := presence.NewTracker(presence.WithAfterFunc(func(d time.Duration, f func()) presence.HandshakeTimer {
+			return &mockSubTimer{fn: f}
+		}))
+		mockStore := &mockJoinReqStorage{casUpdated: true}
+		mHub := &mockHub{}
+		sub := NewGatewayStatusSubscriber("tcp://localhost:1883", nil, nil, nil, mockStore, tracker, WithClock(clock))
+		sub.hub = mHub
+
+		tracker.StartHandshake("gw-01", 5, 30*time.Second, baseTS, nil)
+
+		sub.handleHeartbeatMessage(nil, &mockMessage{
+			topic:   "iot/v1/gw/gw-01/uplink/heartbeat",
+			payload: []byte{0x03, 5},
+		})
+
+		got := mHub.getNodeStatusPayloads()
+		if len(got) != 1 {
+			t.Fatalf("expected 1 NODE_STATUS_CHANGED broadcast, got %d", len(got))
+		}
+		if got[0].GatewayID != "gw-01" || got[0].NodeID != 5 || got[0].Status != string(domain.HealthStatusOnline) {
+			t.Fatalf("unexpected broadcast payload: %+v", got[0])
+		}
+		expectedTS := realtime.FormatUTCZ(fixedNow)
+		if got[0].UpdatedAt == nil || *got[0].UpdatedAt != expectedTS {
+			t.Fatalf("expected updated_at %q, got %v", expectedTS, got[0].UpdatedAt)
+		}
+
+		// Duplicate QoS 1 0x03 (HandshakeAlreadyOnline) MUST NOT broadcast again
+		sub.handleHeartbeatMessage(nil, &mockMessage{
+			topic:   "iot/v1/gw/gw-01/uplink/heartbeat",
+			payload: []byte{0x03, 5},
+		})
+		if len(mHub.getNodeStatusPayloads()) != 1 {
+			t.Fatalf("expected duplicate 0x03 not to broadcast again, got %d", len(mHub.getNodeStatusPayloads()))
+		}
+	})
+
+	t.Run("late 0x03 after HANDSHAKE_FAIL does not broadcast", func(t *testing.T) {
+		var timers []*mockSubTimer
+		tracker := presence.NewTracker(presence.WithAfterFunc(func(d time.Duration, f func()) presence.HandshakeTimer {
+			tm := &mockSubTimer{fn: f}
+			timers = append(timers, tm)
+			return tm
+		}))
+		mockStore := &mockJoinReqStorage{casUpdated: true}
+		mHub := &mockHub{}
+		sub := NewGatewayStatusSubscriber("tcp://localhost:1883", nil, nil, nil, mockStore, tracker, WithClock(clock))
+		sub.hub = mHub
+
+		tracker.StartHandshake("gw-01", 7, 30*time.Second, baseTS, nil)
+		timers[0].fire()
+
+		sub.handleHeartbeatMessage(nil, &mockMessage{
+			topic:   "iot/v1/gw/gw-01/uplink/heartbeat",
+			payload: []byte{0x03, 7},
+		})
+		if len(mHub.getNodeStatusPayloads()) != 0 {
+			t.Fatalf("expected 0 broadcasts on late 0x03, got %+v", mHub.getNodeStatusPayloads())
+		}
+	})
+
+	t.Run("unmatched 0x03 does not broadcast", func(t *testing.T) {
+		tracker := presence.NewTracker()
+		mockStore := &mockJoinReqStorage{casUpdated: true}
+		mHub := &mockHub{}
+		sub := NewGatewayStatusSubscriber("tcp://localhost:1883", nil, nil, nil, mockStore, tracker, WithClock(clock))
+		sub.hub = mHub
+
+		sub.handleHeartbeatMessage(nil, &mockMessage{
+			topic:   "iot/v1/gw/gw-01/uplink/heartbeat",
+			payload: []byte{0x03, 9},
+		})
+		if len(mHub.getNodeStatusPayloads()) != 0 {
+			t.Fatalf("expected 0 broadcasts on unmatched 0x03, got %+v", mHub.getNodeStatusPayloads())
+		}
+	})
+
+	t.Run("DB error or ABA-fenced CAS updated=false suppresses broadcast", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			casUpdated bool
+			casErr     error
+		}{
+			{name: "CAS updated=false (ABA fenced)", casUpdated: false, casErr: nil},
+			{name: "DB error", casUpdated: false, casErr: errors.New("db unavailable")},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				tracker := presence.NewTracker(presence.WithAfterFunc(func(d time.Duration, f func()) presence.HandshakeTimer {
+					return &mockSubTimer{fn: f}
+				}))
+				mockStore := &mockJoinReqStorage{
+					casUpdated: tc.casUpdated,
+					casErr:     tc.casErr,
+				}
+				mHub := &mockHub{}
+				sub := NewGatewayStatusSubscriber("tcp://localhost:1883", nil, nil, nil, mockStore, tracker, WithClock(clock))
+				sub.hub = mHub
+
+				tracker.StartHandshake("gw-01", 11, 30*time.Second, baseTS, nil)
+
+				sub.handleHeartbeatMessage(nil, &mockMessage{
+					topic:   "iot/v1/gw/gw-01/uplink/heartbeat",
+					payload: []byte{0x03, 11},
+				})
+				if len(mHub.getNodeStatusPayloads()) != 0 {
+					t.Fatalf("expected 0 broadcasts when %s, got %+v", tc.name, mHub.getNodeStatusPayloads())
+				}
+			})
+		}
+	})
 }

@@ -163,6 +163,7 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 	if joinReqStore != nil {
 		joinReqHandler = api.NewJoinRequestHandler(joinReqStore, statusSub, jwtAuth)
 		joinReqHandler.SetPresenceTracker(presenceTracker)
+		joinReqHandler.SetNodeStatusBroadcaster(hub)
 	}
 
 	var provisionHandler *api.ProvisionHandler

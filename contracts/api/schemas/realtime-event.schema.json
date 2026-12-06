@@ -28,7 +28,8 @@
         "ALERT_TRIGGERED",
         "SCHEDULE_STATE_CHANGED",
         "GATEWAY_STATUS_CHANGED",
-        "COMMAND_STATE_CHANGED"
+        "COMMAND_STATE_CHANGED",
+        "NODE_STATUS_CHANGED"
       ]
     },
     "emitted_at": {
@@ -368,6 +369,62 @@
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 64
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "NODE_STATUS_CHANGED"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "gateway_id",
+              "node_id",
+              "status",
+              "updated_at"
+            ],
+            "properties": {
+              "gateway_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,32}$"
+              },
+              "node_id": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 254
+              },
+              "status": {
+                "enum": [
+                  "ONLINE",
+                  "OFFLINE",
+                  "UNSYNCED",
+                  "UNKNOWN",
+                  "WAITING",
+                  "HANDSHAKE_FAIL"
+                ]
+              },
+              "updated_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time",
+                "pattern": "Z$",
+                "description": "UTC RFC3339 status transition timestamp ending with 'Z', or null if unknown."
               }
             }
           }

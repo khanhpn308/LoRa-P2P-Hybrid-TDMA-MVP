@@ -13,8 +13,16 @@ import (
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/auth"
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/domain"
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/presence"
+	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/realtime"
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/storage"
 )
+
+const nodeStatusBroadcastTimeout = 2 * time.Second
+
+// NodeStatusBroadcaster broadcasts node status transitions to connected realtime clients.
+type NodeStatusBroadcaster interface {
+	BroadcastNodeStatus(ctx context.Context, payload realtime.NodeStatusChangedPayload) error
+}
 
 // DownlinkPublisher publishes downlinks to Gateways.
 type DownlinkPublisher interface {
@@ -35,6 +43,7 @@ type JoinRequestHandler struct {
 	publisher       DownlinkPublisher
 	authenticator   Authenticator
 	presenceTracker *presence.Tracker
+	broadcaster     NodeStatusBroadcaster
 }
 
 // NewJoinRequestHandler constructs a new JoinRequestHandler with optional Authenticator.
@@ -52,6 +61,11 @@ func NewJoinRequestHandler(store storage.JoinRequestStorage, publisher DownlinkP
 // SetPresenceTracker attaches a presence.Tracker to manage 30s join handshake windows.
 func (h *JoinRequestHandler) SetPresenceTracker(tracker *presence.Tracker) {
 	h.presenceTracker = tracker
+}
+
+// SetNodeStatusBroadcaster attaches a realtime broadcaster for node status transitions.
+func (h *JoinRequestHandler) SetNodeStatusBroadcaster(b NodeStatusBroadcaster) {
+	h.broadcaster = b
 }
 
 // RegisterRoutes registers the join request routes on a ServeMux.
@@ -173,12 +187,13 @@ func (h *JoinRequestHandler) handleApprove(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	broadcaster := h.broadcaster
+
 	// Start 30s handshake window before publishing join-grant downlink
 	if h.presenceTracker != nil && req.AssignedNodeID != nil && *req.AssignedNodeID >= 1 && *req.AssignedNodeID <= 254 {
 		h.presenceTracker.StartHandshake(req.GatewayID, *req.AssignedNodeID, presence.DefaultHandshakeTimeout, req.UpdatedAt, func(timedOutGw string, timedOutNode int, attemptUpdatedAt time.Time) {
 			if updater, ok := h.store.(storage.NodeHandshakeStatusUpdater); ok {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
 				updated, err := updater.TransitionNodeHealthStatus(
 					ctx,
 					timedOutGw,
@@ -187,15 +202,53 @@ func (h *JoinRequestHandler) handleApprove(w http.ResponseWriter, r *http.Reques
 					domain.HealthStatusHandshakeFail,
 					attemptUpdatedAt,
 				)
+				cancel()
 				if err != nil {
 					log.Printf("[JoinRequestHandler] Failed to persist HANDSHAKE_FAIL for gw=%s node_id=%d: %v", timedOutGw, timedOutNode, err)
 					return
 				}
 				if updated {
 					log.Printf("[JoinRequestHandler] Node handshake timed out (30s): gw=%s node_id=%d -> HANDSHAKE_FAIL", timedOutGw, timedOutNode)
+					if broadcaster != nil && timedOutNode >= 1 && timedOutNode <= 254 {
+						ts := realtime.FormatUTCZ(time.Now())
+						bCtx, bCancel := context.WithTimeout(context.Background(), nodeStatusBroadcastTimeout)
+						bErr := broadcaster.BroadcastNodeStatus(bCtx, realtime.NodeStatusChangedPayload{
+							GatewayID: timedOutGw,
+							NodeID:    uint8(timedOutNode),
+							Status:    string(domain.HealthStatusHandshakeFail),
+							UpdatedAt: &ts,
+						})
+						bCancel()
+						if bErr != nil {
+							log.Printf("[JoinRequestHandler] Warning: failed to broadcast NODE_STATUS_CHANGED (HANDSHAKE_FAIL) for gw=%s node_id=%d: %v", timedOutGw, timedOutNode, bErr)
+						}
+					}
 				}
 			}
 		})
+	}
+
+	// Broadcast WAITING status so other open dashboard tabs stay synchronized.
+	// context.WithoutCancel(r.Context()) preserves request-scoped context values while ensuring
+	// other open dashboard tabs stay synchronized even if the approving HTTP connection closes
+	// immediately after DB commit.
+	if broadcaster != nil && req.AssignedNodeID != nil && *req.AssignedNodeID >= 1 && *req.AssignedNodeID <= 254 {
+		waitingAt := req.UpdatedAt
+		if waitingAt.IsZero() {
+			waitingAt = time.Now()
+		}
+		ts := realtime.FormatUTCZ(waitingAt)
+		bCtx, bCancel := context.WithTimeout(context.WithoutCancel(r.Context()), nodeStatusBroadcastTimeout)
+		bErr := broadcaster.BroadcastNodeStatus(bCtx, realtime.NodeStatusChangedPayload{
+			GatewayID: req.GatewayID,
+			NodeID:    uint8(*req.AssignedNodeID),
+			Status:    string(domain.HealthStatusWaiting),
+			UpdatedAt: &ts,
+		})
+		bCancel()
+		if bErr != nil {
+			log.Printf("[JoinRequestHandler] Warning: failed to broadcast NODE_STATUS_CHANGED (WAITING) for gw=%s node_id=%d: %v", req.GatewayID, *req.AssignedNodeID, bErr)
+		}
 	}
 
 	// Dispatch downlink to Gateway if publisher configured
