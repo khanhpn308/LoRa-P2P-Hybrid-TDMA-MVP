@@ -165,6 +165,8 @@ PROVISION_PASSWORD=<ADMIN_PASSWORD>
 PROVISION_NETWORK_ID=1
 PROVISION_BUILD_DIR=firmware/sensor_node/build
 PROVISION_PORT=/dev/ttyUSB0
+# Optional: disable esptool RAM stub flasher for WSL2 vhci_hcd / CH340 compatibility (default: false)
+# PROVISION_NO_STUB=1
 EOF
 chmod 600 .env.provision
 ```
@@ -207,7 +209,7 @@ export PROVISION_TOKEN="<ADMIN_BEARER_TOKEN>"
   - Explicitly passing a CLI flag (even if its value matches the default, e.g. `-n 1` or `--backend-url http://localhost:8080`) always overrides env vars and `--env-file`.
 - **Short flags:** `-p` (`--port`), `-b` (`--build-dir`), `-u` (`--username`), `-n` (`--network-id`), `-e` (`--env-file`).
 - **Supported env vars & `--env-file` allowlist:**
-  - `PROVISION_BACKEND_URL`, `PROVISION_TOKEN`, `PROVISION_USERNAME`, `PROVISION_PASSWORD`, `PROVISION_NETWORK_ID`, `PROVISION_PORT` (takes precedence over `ESPPORT`), `ESPPORT`, `PROVISION_BUILD_DIR`, `PROVISION_FIRMWARE_BIN`.
+  - `PROVISION_BACKEND_URL`, `PROVISION_TOKEN`, `PROVISION_USERNAME`, `PROVISION_PASSWORD`, `PROVISION_NETWORK_ID`, `PROVISION_PORT` (takes precedence over `ESPPORT`), `ESPPORT`, `PROVISION_BUILD_DIR`, `PROVISION_FIRMWARE_BIN`, `PROVISION_NO_STUB` (fail-closed boolean: `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`; default `false`).
   - `PROVISION_ENV_FILE` (environment variable fallback when `-e` / `--env-file` is omitted).
   - `--env-file` is fail-closed: rejects symlinks, parent traversal (`..`), leading-`-` filenames, malformed lines, non-allowlisted keys, and performs zero shell expansion.
 - **Fail-closed transport security for credentials & device keys:**
@@ -232,6 +234,19 @@ Running the exact same 1-command invocation on a node that already has valid `nv
 
 - If `esptool read_flash` fails or the NVS partition contains non-empty unrecognized/corrupt bytes, the tool **aborts fail-closed** before prompting, logging in, calling Backend, or flashing.
 - Only when `--force-reprovision` is explicitly passed will the tool bypass the `DEC-SEC-06` protection gate and overwrite `nvs_sec` (note: Backend still enforces conflict rules unless the device record is intentionally re-provisioned/rotated).
+
+### 4.6 Troubleshooting WSL2 (`vhci_hcd`) / CH340 Stub Failures (`--no-stub`)
+
+When flashing ESP32 nodes over USB/IP in WSL2 (`vhci_hcd`) with CH340 USB-to-UART bridges, `esptool` RAM stub uploads or `read_flash`/`write_flash` operations can fail with `Corrupt data` or kernel `urb->status -104` resets.
+
+- Pass `--no-stub` (often combined with `--baud 115200`) to bypass the RAM stub and communicate directly with the ESP32 ROM bootloader across `read_flash`, `read_mac`, and `write_flash`:
+
+```bash
+./tools/provisioning/flash_provision.py node -e .env.provision --baud 115200 --no-stub
+```
+
+- Alternatively, set `PROVISION_NO_STUB=1` in the environment or `.env.provision` (precedence: `--no-stub` > `PROVISION_NO_STUB` env > `--env-file` > default `no_stub=False`). Invalid boolean values fail closed with exit code `1`.
+- Default behavior remains `no_stub=False` (stub enabled) for native Linux/macOS hosts.
 
 ---
 

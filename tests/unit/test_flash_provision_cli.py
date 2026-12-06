@@ -53,6 +53,7 @@ _NODE_PROVISION_ENV_KEYS = (
     "PROVISION_BUILD_DIR",
     "PROVISION_FIRMWARE_BIN",
     "PROVISION_ENV_FILE",
+    "PROVISION_NO_STUB",
 )
 
 
@@ -498,6 +499,55 @@ class TestUnifiedFlashProvisionCLI(unittest.TestCase):
                 )
             self.assertEqual(rc, EXIT_SUCCESS)
             mock_gw_run.assert_not_called()
+
+    def test_node_subcommand_no_stub_cli_env_file_and_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            env_file = root / ".env.provision"
+            env_file.write_text("PROVISION_NO_STUB=1\n", encoding="utf-8")
+
+            # 1) Default omits --no-stub -> config.no_stub is False
+            with (
+                patch.dict(os.environ, _clean_env(), clear=True),
+                patch("tools.provisioning.provision_node.run_provisioning", return_value=EXIT_SUCCESS) as mock_run,
+            ):
+                rc_default = flash_provision_main(["node", "--dry-run", "--mock-backend", "--mac", "001122334455"])
+            self.assertEqual(rc_default, EXIT_SUCCESS)
+            mock_run.assert_called_once()
+            self.assertIs(mock_run.call_args.args[0].no_stub, False)
+
+            # 2) Explicit CLI --no-stub -> config.no_stub is True
+            with (
+                patch.dict(os.environ, _clean_env(), clear=True),
+                patch("tools.provisioning.provision_node.run_provisioning", return_value=EXIT_SUCCESS) as mock_run,
+            ):
+                rc_cli = flash_provision_main(
+                    ["node", "--no-stub", "--dry-run", "--mock-backend", "--mac", "001122334455"]
+                )
+            self.assertEqual(rc_cli, EXIT_SUCCESS)
+            mock_run.assert_called_once()
+            self.assertIs(mock_run.call_args.args[0].no_stub, True)
+
+            # 3) -e <env_file> with PROVISION_NO_STUB=1 -> config.no_stub is True
+            with (
+                patch.dict(os.environ, _clean_env(), clear=True),
+                patch("tools.provisioning.provision_node.run_provisioning", return_value=EXIT_SUCCESS) as mock_run,
+            ):
+                rc_env_file = flash_provision_main(
+                    ["node", "-e", str(env_file), "--dry-run", "--mock-backend", "--mac", "001122334455"]
+                )
+            self.assertEqual(rc_env_file, EXIT_SUCCESS)
+            mock_run.assert_called_once()
+            self.assertIs(mock_run.call_args.args[0].no_stub, True)
+
+            # 4) Invalid PROVISION_NO_STUB fails closed with EXIT_ERROR (1) without calling run_provisioning
+            with (
+                patch.dict(os.environ, _clean_env({"PROVISION_NO_STUB": "maybe"}), clear=True),
+                patch("tools.provisioning.provision_node.run_provisioning", return_value=EXIT_SUCCESS) as mock_run,
+            ):
+                rc_invalid = flash_provision_main(["node", "--dry-run", "--mock-backend", "--mac", "001122334455"])
+            self.assertEqual(rc_invalid, EXIT_ERROR)
+            mock_run.assert_not_called()
 
 
 if __name__ == "__main__":
