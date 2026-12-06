@@ -36,6 +36,11 @@ esp_err_t node_event_fifo_ack(node_event_fifo_t *fifo, uint32_t event_ref);
  * Advances the ring-buffer head past the head item, decrements count, increments
  * dropped_event_count, and cascades past any subsequent already-acked items.
  *
+ * Execution context: Task-context only (non-ISR); single-owner / caller-synchronized
+ * (not thread-safe without external synchronization).
+ * Ownership & lifetime: Caller owns @p fifo and must keep it valid for the duration
+ * of the call; this function does not retain the pointer or allocate memory.
+ *
  * @param[in,out] fifo Pointer to initialized node event FIFO (non-NULL).
  * @return ESP_OK on discard,
  *         ESP_ERR_INVALID_ARG if fifo is NULL,

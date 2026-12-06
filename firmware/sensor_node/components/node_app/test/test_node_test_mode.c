@@ -2,7 +2,7 @@
  * @file test_node_test_mode.c
  * @brief Host unit tests for Sensor Node automated 100-event Lab Test Mode.
  *
- * Authority: Issue #485, C Coding Standard v2.
+ * Authority: Issue #485, Issue #488, C Coding Standard v2.
  */
 
 #include <stdio.h>
@@ -55,17 +55,17 @@ static int test_timer_range_and_step_500ms(void)
     };
 
     for (uint32_t i = 0U; i < NODE_TEST_MODE_TIMER_STEP_COUNT; i++) {
-        ASSERT_EQUAL_U32(expected_steps[i], node_test_mode_next_timer_ms(i));
+        ASSERT_EQUAL_U32(expected_steps[i], node_test_mode_calculate_next_timer_ms(i));
     }
 
     for (uint32_t r = 0U; r <= 1000U; r++) {
-        uint32_t ms = node_test_mode_next_timer_ms(r);
+        uint32_t ms = node_test_mode_calculate_next_timer_ms(r);
         ASSERT_TRUE(ms >= NODE_TEST_MODE_TIMER_MIN_MS);
         ASSERT_TRUE(ms <= NODE_TEST_MODE_TIMER_MAX_MS);
         ASSERT_EQUAL_U32(0U, (ms - NODE_TEST_MODE_TIMER_MIN_MS) % NODE_TEST_MODE_TIMER_STEP_MS);
     }
 
-    uint32_t max_ms = node_test_mode_next_timer_ms(UINT32_MAX);
+    uint32_t max_ms = node_test_mode_calculate_next_timer_ms(UINT32_MAX);
     ASSERT_TRUE(max_ms >= NODE_TEST_MODE_TIMER_MIN_MS && max_ms <= NODE_TEST_MODE_TIMER_MAX_MS);
     ASSERT_EQUAL_U32(0U, (max_ms - NODE_TEST_MODE_TIMER_MIN_MS) % NODE_TEST_MODE_TIMER_STEP_MS);
 
@@ -130,7 +130,7 @@ static int test_exact_100_events_stop_condition(void)
     uint32_t expected_tx_attempts = 0U;
 
     for (uint32_t i = 1U; i <= NODE_TEST_MODE_TARGET_EVENTS; i++) {
-        ASSERT_TRUE(node_test_mode_should_run_cycle(&state));
+        ASSERT_TRUE(node_test_mode_can_run_cycle(&state));
 
         uint32_t ref = 0U;
         ASSERT_EQUAL_INT(ESP_OK, node_test_mode_prepare_event(&state, &fifo, 1000U + i, &ref));
@@ -184,7 +184,7 @@ static int test_exact_100_events_stop_condition(void)
     }
 
     /* Event #101 must fail closed */
-    ASSERT_TRUE(!node_test_mode_should_run_cycle(&state));
+    ASSERT_TRUE(!node_test_mode_can_run_cycle(&state));
     uint32_t extra_ref = 0U;
     ASSERT_EQUAL_INT(ESP_ERR_INVALID_STATE, node_test_mode_prepare_event(&state, &fifo, 9999U, &extra_ref));
     ASSERT_EQUAL_U32(NODE_TEST_MODE_TARGET_EVENTS, state.counter);
@@ -284,7 +284,7 @@ static int test_restart_after_end_test(void)
     ASSERT_EQUAL_U32(0U, state.failed_count);
     ASSERT_EQUAL_U32(0U, state.tx_attempts_total);
     ASSERT_EQUAL_U32(5000U, timer_ms);
-    ASSERT_TRUE(node_test_mode_should_run_cycle(&state));
+    ASSERT_TRUE(node_test_mode_can_run_cycle(&state));
 
     return 0;
 }
@@ -300,7 +300,7 @@ static int test_cold_boot_reset_idle_and_null_args(void)
 
     ASSERT_EQUAL_INT(ESP_OK, node_test_mode_reset_idle(&state));
     ASSERT_TRUE(!state.test_active);
-    ASSERT_TRUE(!node_test_mode_should_run_cycle(&state));
+    ASSERT_TRUE(!node_test_mode_can_run_cycle(&state));
 
     /* NULL argument checks */
     node_event_tx_result_t tx_res;
@@ -310,7 +310,7 @@ static int test_cold_boot_reset_idle_and_null_args(void)
     ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, node_test_mode_reset_idle(NULL));
     ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, node_test_mode_start(NULL, &fifo, 0U, &timer_ms));
     ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, node_test_mode_start(&state, &fifo, 0U, NULL));
-    ASSERT_TRUE(!node_test_mode_should_run_cycle(NULL));
+    ASSERT_TRUE(!node_test_mode_can_run_cycle(NULL));
     ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, node_test_mode_prepare_event(NULL, &fifo, 0U, NULL));
     ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, node_test_mode_prepare_event(&state, NULL, 0U, NULL));
     ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, node_test_mode_complete_cycle(NULL, &tx_res, 0U, &action));

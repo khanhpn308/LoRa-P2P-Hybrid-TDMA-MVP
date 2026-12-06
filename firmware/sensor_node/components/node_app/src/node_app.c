@@ -445,7 +445,7 @@ void node_app_run(void)
                         ESP_LOGE(TAG, "[TEST MODE] Failed to start test mode: %s", esp_err_to_name(start_err));
                     }
                 } else {
-                    next_timer_ms = node_test_mode_next_timer_ms(esp_random());
+                    next_timer_ms = node_test_mode_calculate_next_timer_ms(esp_random());
                     enable_timer = true;
                     ESP_LOGI(TAG, "[TEST MODE] Test already active (%" PRIu32 "/%u). Rescheduling timer in %" PRIu32 " ms.",
                              s_test_state.counter,
@@ -461,7 +461,7 @@ void node_app_run(void)
             } else {
                 ESP_LOGW(TAG, "[TEST MODE] Transient button wake without qualified press (bounce/noise filtered)");
                 if (s_test_state.test_active) {
-                    next_timer_ms = node_test_mode_next_timer_ms(esp_random());
+                    next_timer_ms = node_test_mode_calculate_next_timer_ms(esp_random());
                     enable_timer = true;
                     ESP_LOGI(TAG, "[TEST MODE] Active test preserved (%" PRIu32 "/%u); re-enabling timer in %" PRIu32 " ms.",
                              s_test_state.counter,
@@ -493,7 +493,7 @@ void node_app_run(void)
                      (unsigned int)NODE_TEST_MODE_TARGET_EVENTS,
                      s_test_state.test_active ? "true" : "false");
 
-            if (!node_test_mode_should_run_cycle(&s_test_state)) {
+            if (!node_test_mode_can_run_cycle(&s_test_state)) {
                 ESP_LOGW(TAG, "[TEST MODE] Timer wake while test inactive/finished; disabling timer wakeup.");
                 if (radio_initialized) {
                     (void)sx1276_sleep();

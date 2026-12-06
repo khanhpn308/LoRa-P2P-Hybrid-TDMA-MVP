@@ -56,7 +56,7 @@ typedef struct {
  * @param[in] random_value Caller-supplied 32-bit uniform random value (e.g. esp_random()).
  * @return Wakeup delay in milliseconds, strictly in {1000, 1500, 2000, 2500, 3000, 3500, 4000, 4500, 5000}.
  */
-uint32_t node_test_mode_next_timer_ms(uint32_t random_value);
+uint32_t node_test_mode_calculate_next_timer_ms(uint32_t random_value);
 
 /**
  * @brief Reset test mode to idle (inactive) state on cold boot or non-button reset.
@@ -91,12 +91,12 @@ esp_err_t node_test_mode_start(node_test_mode_state_t *state,
  * @return true iff state is non-NULL, test_active is true, test_finished is false,
  *         and counter < NODE_TEST_MODE_TARGET_EVENTS.
  */
-bool node_test_mode_should_run_cycle(const node_test_mode_state_t *state);
+bool node_test_mode_can_run_cycle(const node_test_mode_state_t *state);
 
 /**
  * @brief Prepare and enqueue the next test-mode UP_EVENT into the persistent FIFO.
  *
- * Verifies node_test_mode_should_run_cycle(state), pushes an event with code 0x01 and
+ * Verifies node_test_mode_can_run_cycle(state), pushes an event with code 0x01 and
  * value = saturated int16_t(state->failed_count), and increments state->counter (1..100).
  *
  * @param[in,out] state          Pointer to test mode state (non-NULL).
