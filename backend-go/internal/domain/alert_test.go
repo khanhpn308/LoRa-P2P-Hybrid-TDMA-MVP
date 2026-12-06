@@ -13,6 +13,13 @@ func TestAlertFilter_Validate(t *testing.T) {
 	nodeIDMax := uint8(254)
 	nodeIDOver := uint8(255)
 
+	t1 := time.Date(2026, 11, 8, 1, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 11, 8, 2, 0, 0, 0, time.UTC)
+	tzPlus7 := time.FixedZone("ICT", 7*3600)
+	t1Plus7SameInstant := time.Date(2026, 11, 8, 8, 0, 0, 0, tzPlus7)
+	t1Plus7OneSecLater := time.Date(2026, 11, 8, 8, 0, 1, 0, tzPlus7)
+	t1Plus7OneSecEarlier := time.Date(2026, 11, 8, 7, 59, 59, 0, tzPlus7)
+
 	tests := []struct {
 		name    string
 		filter  domain.AlertFilter
@@ -92,6 +99,68 @@ func TestAlertFilter_Validate(t *testing.T) {
 				AckStatus: "ACKNOWLEDGED",
 			},
 			wantErr: false,
+		},
+		{
+			name: "valid from only",
+			filter: domain.AlertFilter{
+				From: &t1,
+			},
+			wantErr: false,
+		},
+		{
+			name: "valid to only",
+			filter: domain.AlertFilter{
+				To: &t2,
+			},
+			wantErr: false,
+		},
+		{
+			name: "valid from before to",
+			filter: domain.AlertFilter{
+				From: &t1,
+				To:   &t2,
+			},
+			wantErr: false,
+		},
+		{
+			name: "valid from equal to",
+			filter: domain.AlertFilter{
+				From: &t1,
+				To:   &t1,
+			},
+			wantErr: false,
+		},
+		{
+			name: "invalid from after to",
+			filter: domain.AlertFilter{
+				From: &t2,
+				To:   &t1,
+			},
+			wantErr: true,
+		},
+		{
+			name: "valid timezone-offset same instant",
+			filter: domain.AlertFilter{
+				From: &t1Plus7SameInstant,
+				To:   &t1,
+			},
+			wantErr: false,
+		},
+		{
+			name: "valid timezone-offset earlier instant",
+			filter: domain.AlertFilter{
+				From: &t1Plus7OneSecEarlier,
+				To:   &t1,
+			},
+			wantErr: false,
+		},
+		{
+			name: "invalid timezone-offset later instant",
+			filter: domain.AlertFilter{
+				From: &t1Plus7OneSecLater,
+				To:   &t1,
+			},
+			wantErr: true,
 		},
 	}
 

@@ -682,34 +682,74 @@ func (s *PostgresEventStorage) ListAlerts(ctx context.Context, filter domain.Ale
 		cursorID = parsed
 	}
 
-	var conditions []string
-	var args []any
+	var filterConditions []string
+	var filterArgs []any
 	argIdx := 1
 
-	if cursorID > 0 {
-		conditions = append(conditions, fmt.Sprintf("id < $%d", argIdx))
-		args = append(args, cursorID)
-		argIdx++
-	}
 	if filter.Severity != "" {
-		conditions = append(conditions, fmt.Sprintf("severity = $%d", argIdx))
-		args = append(args, filter.Severity)
+		filterConditions = append(filterConditions, fmt.Sprintf("severity = $%d", argIdx))
+		filterArgs = append(filterArgs, filter.Severity)
 		argIdx++
 	}
 	if filter.NodeID != nil {
-		conditions = append(conditions, fmt.Sprintf("node_id = $%d", argIdx))
-		args = append(args, *filter.NodeID)
+		filterConditions = append(filterConditions, fmt.Sprintf("node_id = $%d", argIdx))
+		filterArgs = append(filterArgs, *filter.NodeID)
 		argIdx++
 	}
 	if filter.GatewayID != "" {
-		conditions = append(conditions, fmt.Sprintf("gateway_id = $%d", argIdx))
-		args = append(args, filter.GatewayID)
+		filterConditions = append(filterConditions, fmt.Sprintf("gateway_id = $%d", argIdx))
+		filterArgs = append(filterArgs, filter.GatewayID)
 		argIdx++
 	}
 	if filter.AckStatus != "" {
-		conditions = append(conditions, fmt.Sprintf("ack_status = $%d", argIdx))
-		args = append(args, filter.AckStatus)
+		filterConditions = append(filterConditions, fmt.Sprintf("ack_status = $%d", argIdx))
+		filterArgs = append(filterArgs, filter.AckStatus)
 		argIdx++
+	}
+	if filter.From != nil {
+		filterConditions = append(filterConditions, fmt.Sprintf("COALESCE(observed_at, ingested_at) >= $%d", argIdx))
+		filterArgs = append(filterArgs, filter.From.UTC())
+		argIdx++
+	}
+	if filter.To != nil {
+		filterConditions = append(filterConditions, fmt.Sprintf("COALESCE(observed_at, ingested_at) <= $%d", argIdx))
+		filterArgs = append(filterArgs, filter.To.UTC())
+		argIdx++
+	}
+
+	countQuery := "SELECT COUNT(*) FROM events"
+	if len(filterConditions) > 0 {
+		countQuery += " WHERE " + strings.Join(filterConditions, " AND ")
+	}
+	countQuery += ";"
+
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{
+		Isolation: sql.LevelRepeatableRead,
+		ReadOnly:  true,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to begin list alerts transaction: %w", err)
+	}
+	defer func() {
+		// Read-only snapshot transaction; rollback releases the snapshot on return.
+		_ = tx.Rollback()
+	}()
+
+	var totalCount int64
+	if err := tx.QueryRowContext(ctx, countQuery, filterArgs...).Scan(&totalCount); err != nil {
+		return nil, fmt.Errorf("failed to count alerts: %w", err)
+	}
+
+	pageConditions := make([]string, len(filterConditions), len(filterConditions)+1)
+	copy(pageConditions, filterConditions)
+	pageArgs := make([]any, len(filterArgs), len(filterArgs)+2)
+	copy(pageArgs, filterArgs)
+	pageArgIdx := argIdx
+
+	if cursorID > 0 {
+		pageConditions = append(pageConditions, fmt.Sprintf("id < $%d", pageArgIdx))
+		pageArgs = append(pageArgs, cursorID)
+		pageArgIdx++
 	}
 
 	query := `
@@ -720,13 +760,13 @@ func (s *PostgresEventStorage) ListAlerts(ctx context.Context, filter domain.Ale
 			raw_payload_sha256, ingested_at, ack_status, acknowledged_at, acknowledged_by
 		FROM events
 	`
-	if len(conditions) > 0 {
-		query += " WHERE " + strings.Join(conditions, " AND ")
+	if len(pageConditions) > 0 {
+		query += " WHERE " + strings.Join(pageConditions, " AND ")
 	}
-	query += fmt.Sprintf(" ORDER BY id DESC LIMIT $%d;", argIdx)
-	args = append(args, limit+1)
+	query += fmt.Sprintf(" ORDER BY id DESC LIMIT $%d;", pageArgIdx)
+	pageArgs = append(pageArgs, limit+1)
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := tx.QueryContext(ctx, query, pageArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query alerts: %w", err)
 	}
@@ -813,6 +853,7 @@ func (s *PostgresEventStorage) ListAlerts(ctx context.Context, filter domain.Ale
 	return &domain.AlertPage{
 		Items:      items,
 		NextCursor: nextCursor,
+		TotalCount: totalCount,
 	}, nil
 }
 

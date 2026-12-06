@@ -203,6 +203,20 @@ paths:
           "$ref": "#/components/parameters/Cursor"
         -
           "$ref": "#/components/parameters/Limit"
+        -
+          name: "from"
+          in: "query"
+          required: false
+          schema:
+            type: "string"
+            format: "date-time"
+        -
+          name: "to"
+          in: "query"
+          required: false
+          schema:
+            type: "string"
+            format: "date-time"
       responses:
         "200":
           description: "Successful operation"
@@ -1225,6 +1239,9 @@ components:
           minLength: 1
           maxLength: 512
           nullable: true
+        total_count:
+          type: "integer"
+          minimum: 0
     AuditPage:
       type: "object"
       additionalProperties: false

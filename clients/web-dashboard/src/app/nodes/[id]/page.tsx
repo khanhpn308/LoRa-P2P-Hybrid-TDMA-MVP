@@ -5,7 +5,15 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { AppShell } from "@/components/layout/AppShell";
 import { getNode, deleteNode } from "@/lib/api/nodes";
-import { getAlerts } from "@/lib/api/alerts";
+import {
+  getAlerts,
+  resolveAlertTimeRangeFrom,
+  isAlertTimestampInRange,
+  formatAlertCountLabel,
+  ALERT_TIME_RANGE_LABELS,
+  type AlertTimeRange,
+  type ListAlertsParams,
+} from "@/lib/api/alerts";
 import { useAuth } from "@/lib/auth/AuthContext";
 import { useRealtime } from "@/lib/realtime/RealtimeContext";
 import { NodeRfQualityCard } from "@/components/rf/NodeRfQualityCard";
@@ -47,6 +55,9 @@ interface NodeDetailView extends NodeSummary {
   firmware_version: string;
 }
 
+const MAX_DISPLAYED_EVENTS = 50;
+const MAX_SEEN_ALERT_IDS = 500;
+
 function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
   const unwrappedParams = use(params);
   const rawId = decodeURIComponent(unwrappedParams.id || "N-012");
@@ -81,122 +92,191 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
 
   const [node, setNode] = useState<NodeDetailView>(initialNode);
   const [events, setEvents] = useState<Alert[]>([]);
-  const [selectedTimeRange, setSelectedTimeRange] = useState<string>("all");
+  const [totalEvents, setTotalEvents] = useState<number>(0);
+  const [selectedTimeRange, setSelectedTimeRange] = useState<AlertTimeRange>("all");
 
   const nodeRef = useRef<NodeDetailView>(initialNode);
   useEffect(() => {
     nodeRef.current = node;
   }, [node]);
 
+  const selectedTimeRangeRef = useRef<AlertTimeRange>("all");
+  const prevTimeRangeRef = useRef<AlertTimeRange>("all");
+  const seenAlertIdsRef = useRef<Set<string>>(new Set());
+  const alertsAbortControllerRef = useRef<AbortController | null>(null);
+  const alertsRequestSeqRef = useRef<number>(0);
+
   const inFlightRef = useRef<boolean>(false);
   const trailingRefreshRequestedRef = useRef<boolean>(false);
+  const trailingRefreshAlertsRef = useRef<boolean>(false);
   const abortControllerRef = useRef<AbortController | null>(null);
   const isMountedRef = useRef<boolean>(true);
 
-  const loadRealNode = useCallback(async (silent = false) => {
-    if (inFlightRef.current) {
-      trailingRefreshRequestedRef.current = true;
-      return;
-    }
-    inFlightRef.current = true;
+  const loadNodeAlerts = useCallback(
+    async (
+      resolvedGwId: string | undefined,
+      timeRange: AlertTimeRange,
+      options?: { silent?: boolean }
+    ) => {
+      const silent = options?.silent ?? false;
+      alertsAbortControllerRef.current?.abort();
+      const ac = new AbortController();
+      alertsAbortControllerRef.current = ac;
+      const reqSeq = ++alertsRequestSeqRef.current;
 
-    abortControllerRef.current?.abort();
-    const ac = new AbortController();
-    abortControllerRef.current = ac;
-
-    const currentGwId = nodeRef.current.gateway_id;
-    const effectiveGwId = currentGwId && currentGwId !== "--" ? currentGwId.trim() : undefined;
-    const numId = parseInt(rawId.replace(/\D/g, "") || "1", 10);
-
-    try {
-      const realNode = await getNode(rawId, {
-        gatewayId: effectiveGwId,
-        signal: ac.signal,
-      });
-
-      if (!isMountedRef.current || ac.signal.aborted) return;
-
-      let resolvedGwId = effectiveGwId || "";
-      if (realNode) {
-        resolvedGwId = realNode.gateway_id || resolvedGwId;
-        const normalizedStatus = normalizeNodeStatus(realNode.status);
-        const pres = getNodeStatusPresentation(normalizedStatus);
-        setNode((prev) => ({
-          ...prev,
-          node_id: realNode.node_id,
-          gateway_id: realNode.gateway_id,
-          name: realNode.name || prev.name,
-          last_seen_at: realNode.last_seen_at,
-          last_rssi_dbm: realNode.last_rssi_dbm !== undefined ? realNode.last_rssi_dbm : prev.last_rssi_dbm,
-          last_snr_db: realNode.last_snr_db !== undefined ? realNode.last_snr_db : prev.last_snr_db,
-          last_rf_at: realNode.last_rf_at !== undefined ? realNode.last_rf_at : prev.last_rf_at,
-          rf_age_seconds: realNode.rf_age_seconds !== undefined ? realNode.rf_age_seconds : prev.rf_age_seconds,
-          rf_source: realNode.rf_source !== undefined ? realNode.rf_source : prev.rf_source,
-          rf_stale: realNode.rf_stale !== undefined ? realNode.rf_stale : prev.rf_stale,
-          status: normalizedStatus,
-          connected: pres.connected,
-          operating: pres.operating,
-          state: pres.state,
-        }));
-      } else {
-        // Backend returned null or failed fetch; mark stale if mounted and not aborted
-        setNode((prev) => ({
-          ...prev,
-          rf_stale: true,
-        }));
+      const numId = parseInt(rawId.replace(/\D/g, "") || "1", 10);
+      const alertsParams: ListAlertsParams = {
+        node_id: numId,
+        limit: MAX_DISPLAYED_EVENTS,
+      };
+      const trimmedGwId = resolvedGwId?.trim();
+      if (trimmedGwId && trimmedGwId !== "--") {
+        alertsParams.gateway_id = trimmedGwId;
+      }
+      const fromIso = resolveAlertTimeRangeFrom(timeRange);
+      if (fromIso) {
+        alertsParams.from = fromIso;
       }
 
-      if (!silent) {
-        try {
-          const alertsParams: { node_id: number; gateway_id?: string } = { node_id: numId };
-          if (resolvedGwId && resolvedGwId !== "--" && resolvedGwId.trim() !== "") {
-            alertsParams.gateway_id = resolvedGwId.trim();
-          }
-          const alertsResp = await getAlerts(alertsParams);
-          if (isMountedRef.current && !ac.signal.aborted) {
-            if (alertsResp && alertsResp.items) {
-              setEvents(alertsResp.items);
-            } else {
-              setEvents([]);
-            }
-          }
-        } catch {
-          if (isMountedRef.current && !ac.signal.aborted) {
-            setEvents([]);
-          }
+      try {
+        const alertsResp = await getAlerts(alertsParams, { signal: ac.signal });
+        if (
+          !isMountedRef.current ||
+          ac.signal.aborted ||
+          reqSeq !== alertsRequestSeqRef.current
+        ) {
+          return;
+        }
+
+        const items = Array.isArray(alertsResp?.items)
+          ? alertsResp.items.slice(0, MAX_DISPLAYED_EVENTS)
+          : [];
+        const nextTotal =
+          typeof alertsResp?.total_count === "number" &&
+          alertsResp.total_count >= 0
+            ? Math.max(alertsResp.total_count, items.length)
+            : items.length;
+
+        seenAlertIdsRef.current = new Set(
+          items.slice(0, MAX_SEEN_ALERT_IDS).map((e) => e.alert_id)
+        );
+        setEvents(items);
+        setTotalEvents(nextTotal);
+      } catch {
+        if (
+          !isMountedRef.current ||
+          ac.signal.aborted ||
+          reqSeq !== alertsRequestSeqRef.current
+        ) {
+          return;
+        }
+        if (!silent) {
+          seenAlertIdsRef.current = new Set();
+          setEvents([]);
+          setTotalEvents(0);
         }
       }
-    } catch {
-      // On network/API failure, preserve last known values as stale; do not mark online
-      if (isMountedRef.current && !ac.signal.aborted) {
-        setNode((prev) => ({
-          ...prev,
-          rf_stale: true,
-        }));
+    },
+    [rawId]
+  );
+
+  const loadRealNode = useCallback(
+    async (options?: { silent?: boolean; refreshAlerts?: boolean }) => {
+      const silent = options?.silent ?? false;
+      const refreshAlerts = options?.refreshAlerts ?? true;
+
+      if (inFlightRef.current) {
+        trailingRefreshRequestedRef.current = true;
+        if (refreshAlerts) {
+          trailingRefreshAlertsRef.current = true;
+        }
+        return;
       }
-    } finally {
-      inFlightRef.current = false;
-      if (trailingRefreshRequestedRef.current && isMountedRef.current) {
-        trailingRefreshRequestedRef.current = false;
-        loadRealNode(true);
+      inFlightRef.current = true;
+
+      abortControllerRef.current?.abort();
+      const ac = new AbortController();
+      abortControllerRef.current = ac;
+
+      const currentGwId = nodeRef.current.gateway_id;
+      const effectiveGwId = currentGwId && currentGwId !== "--" ? currentGwId.trim() : undefined;
+
+      try {
+        const realNode = await getNode(rawId, {
+          gatewayId: effectiveGwId,
+          signal: ac.signal,
+        });
+
+        if (!isMountedRef.current || ac.signal.aborted) return;
+
+        let resolvedGwId = effectiveGwId || "";
+        if (realNode) {
+          resolvedGwId = realNode.gateway_id || resolvedGwId;
+          const normalizedStatus = normalizeNodeStatus(realNode.status);
+          const pres = getNodeStatusPresentation(normalizedStatus);
+          setNode((prev) => ({
+            ...prev,
+            node_id: realNode.node_id,
+            gateway_id: realNode.gateway_id,
+            name: realNode.name || prev.name,
+            last_seen_at: realNode.last_seen_at,
+            last_rssi_dbm: realNode.last_rssi_dbm !== undefined ? realNode.last_rssi_dbm : prev.last_rssi_dbm,
+            last_snr_db: realNode.last_snr_db !== undefined ? realNode.last_snr_db : prev.last_snr_db,
+            last_rf_at: realNode.last_rf_at !== undefined ? realNode.last_rf_at : prev.last_rf_at,
+            rf_age_seconds: realNode.rf_age_seconds !== undefined ? realNode.rf_age_seconds : prev.rf_age_seconds,
+            rf_source: realNode.rf_source !== undefined ? realNode.rf_source : prev.rf_source,
+            rf_stale: realNode.rf_stale !== undefined ? realNode.rf_stale : prev.rf_stale,
+            status: normalizedStatus,
+            connected: pres.connected,
+            operating: pres.operating,
+            state: pres.state,
+          }));
+        } else {
+          // Backend returned null or failed fetch; mark stale if mounted and not aborted
+          setNode((prev) => ({
+            ...prev,
+            rf_stale: true,
+          }));
+        }
+
+        if (refreshAlerts) {
+          await loadNodeAlerts(resolvedGwId, selectedTimeRangeRef.current, { silent });
+        }
+      } catch {
+        // On network/API failure, preserve last known values as stale; do not mark online
+        if (isMountedRef.current && !ac.signal.aborted) {
+          setNode((prev) => ({
+            ...prev,
+            rf_stale: true,
+          }));
+        }
+      } finally {
+        inFlightRef.current = false;
+        if (trailingRefreshRequestedRef.current && isMountedRef.current) {
+          const shouldRefreshAlerts = trailingRefreshAlertsRef.current;
+          trailingRefreshRequestedRef.current = false;
+          trailingRefreshAlertsRef.current = false;
+          loadRealNode({ silent: true, refreshAlerts: shouldRefreshAlerts });
+        }
       }
-    }
-  }, [rawId]);
+    },
+    [rawId, loadNodeAlerts]
+  );
 
   // Initial load and bounded 30s polling when page is visible
   useEffect(() => {
     isMountedRef.current = true;
-    loadRealNode(false);
+    loadRealNode({ silent: false, refreshAlerts: true });
 
     const timer = setInterval(() => {
       if (typeof document !== "undefined" && document.visibilityState === "visible") {
-        loadRealNode(true);
+        loadRealNode({ silent: true, refreshAlerts: true });
       }
     }, 30_000);
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === "visible") {
-        loadRealNode(true);
+        loadRealNode({ silent: true, refreshAlerts: true });
       }
     };
 
@@ -207,19 +287,33 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
     return () => {
       isMountedRef.current = false;
       trailingRefreshRequestedRef.current = false;
+      trailingRefreshAlertsRef.current = false;
       clearInterval(timer);
       abortControllerRef.current?.abort();
+      alertsAbortControllerRef.current?.abort();
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", handleVisibilityChange);
       }
     };
   }, [loadRealNode]);
 
-  // Reconnect reconciliation: when WebSocket reconnects, refresh node metrics
+  // Reload alerts from Backend whenever the user changes the selected time range
+  useEffect(() => {
+    selectedTimeRangeRef.current = selectedTimeRange;
+    if (prevTimeRangeRef.current === selectedTimeRange) {
+      return;
+    }
+    prevTimeRangeRef.current = selectedTimeRange;
+    const currentGwId = nodeRef.current.gateway_id;
+    const effectiveGwId = currentGwId && currentGwId !== "--" ? currentGwId.trim() : undefined;
+    loadNodeAlerts(effectiveGwId, selectedTimeRange, { silent: false });
+  }, [selectedTimeRange, loadNodeAlerts]);
+
+  // Reconnect reconciliation: when WebSocket reconnects, refresh node metrics and alerts
   const prevConnStateRef = useRef<string>(connectionState);
   useEffect(() => {
     if (prevConnStateRef.current !== "CONNECTED" && connectionState === "CONNECTED") {
-      loadRealNode(true);
+      loadRealNode({ silent: true, refreshAlerts: true });
     }
     prevConnStateRef.current = connectionState;
   }, [connectionState, loadRealNode]);
@@ -243,7 +337,7 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
         return;
       }
       attempts += 1;
-      void loadRealNode(true);
+      void loadRealNode({ silent: true, refreshAlerts: false });
     }, WAITING_POLL_INTERVAL_MS);
 
     return () => {
@@ -261,21 +355,39 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
         const matchesGateway = !currentGwId || currentGwId === "--" || currentGwId === payload.gateway_id;
 
         if (payload.node_id === currentNumId && matchesGateway) {
-          // Prepend new realtime alert
-          const newAlert: Alert = {
-            alert_id: payload.alert_id,
-            node_id: payload.node_id,
-            gateway_id: payload.gateway_id,
-            event_ref: payload.event_ref || 0,
-            event_code: payload.event_code,
-            event_value: payload.event_value,
-            severity: payload.severity,
-            ack_status: "UNACKNOWLEDGED",
-            triggered_at: payload.triggered_at || new Date().toISOString(),
-            received_at: payload.triggered_at || new Date().toISOString(),
-            acked_at: null,
-          };
-          setEvents((prev) => [newAlert, ...prev]);
+          const alertId = String(payload.alert_id);
+          const now = new Date();
+          const nowIso = now.toISOString();
+          const effectiveTimestamp =
+            payload.triggered_at && !Number.isNaN(Date.parse(payload.triggered_at))
+              ? payload.triggered_at
+              : nowIso;
+          if (
+            !seenAlertIdsRef.current.has(alertId) &&
+            isAlertTimestampInRange(effectiveTimestamp, selectedTimeRangeRef.current, now)
+          ) {
+            seenAlertIdsRef.current.add(alertId);
+            while (seenAlertIdsRef.current.size > MAX_SEEN_ALERT_IDS) {
+              const oldest = seenAlertIdsRef.current.values().next().value;
+              if (oldest === undefined) break;
+              seenAlertIdsRef.current.delete(oldest);
+            }
+            const newAlert: Alert = {
+              alert_id: alertId,
+              node_id: payload.node_id,
+              gateway_id: payload.gateway_id,
+              event_ref: payload.event_ref || 0,
+              event_code: payload.event_code,
+              event_value: payload.event_value,
+              severity: payload.severity,
+              ack_status: "UNACKNOWLEDGED",
+              triggered_at: effectiveTimestamp,
+              received_at: effectiveTimestamp,
+              acked_at: null,
+            };
+            setEvents((prev) => [newAlert, ...prev].slice(0, MAX_DISPLAYED_EVENTS));
+            setTotalEvents((prev) => prev + 1);
+          }
           setNode((prev) => ({
             ...prev,
             status: "ONLINE",
@@ -285,8 +397,8 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
             last_seen_at: null,
             last_event_type: `Mã ${payload.event_code} (Giá trị: ${payload.event_value})`,
           }));
-          // Trigger bounded REST refresh for latest RF quality without deriving presence from RF
-          loadRealNode(true);
+          // Trigger bounded REST refresh for latest RF quality without racing optimistic +1
+          loadRealNode({ silent: true, refreshAlerts: false });
         }
       } else if (envelope.type === "NODE_STATUS_CHANGED") {
         const payload = parseNodeStatusChangedPayload(envelope.payload);
@@ -295,7 +407,7 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
         if (!matchCheck.matched) return;
         setNode((prev) => applyNodeStatusToDetail(prev, payload).node);
         if (payload.status === "ONLINE") {
-          void loadRealNode(true);
+          void loadRealNode({ silent: true, refreshAlerts: true });
         } else if (inFlightRef.current) {
           trailingRefreshRequestedRef.current = true;
         }
@@ -307,55 +419,8 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
     };
   }, [rawId, subscribe, loadRealNode]);
 
-  const filteredEvents = useMemo(() => {
-    if (selectedTimeRange === "all") return events;
-    const nowMs = Date.now();
-    let cutoffMs: number | null = null;
-    switch (selectedTimeRange) {
-      case "1h":
-        cutoffMs = nowMs - 1 * 60 * 60 * 1000;
-        break;
-      case "4h":
-        cutoffMs = nowMs - 4 * 60 * 60 * 1000;
-        break;
-      case "8h":
-        cutoffMs = nowMs - 8 * 60 * 60 * 1000;
-        break;
-      case "12h":
-        cutoffMs = nowMs - 12 * 60 * 60 * 1000;
-        break;
-      case "24h":
-        cutoffMs = nowMs - 24 * 60 * 60 * 1000;
-        break;
-      case "today": {
-        const todayStart = new Date();
-        todayStart.setHours(0, 0, 0, 0);
-        cutoffMs = todayStart.getTime();
-        break;
-      }
-      case "7d":
-        cutoffMs = nowMs - 7 * 24 * 60 * 60 * 1000;
-        break;
-      case "30d":
-        cutoffMs = nowMs - 30 * 24 * 60 * 60 * 1000;
-        break;
-      default:
-        cutoffMs = null;
-        break;
-    }
-
-    if (cutoffMs === null) return events;
-
-    return events.filter((ev) => {
-      const timeStr = ev.triggered_at || ev.received_at;
-      if (!timeStr) return false;
-      const t = new Date(timeStr).getTime();
-      return !isNaN(t) && t >= cutoffMs;
-    });
-  }, [events, selectedTimeRange]);
-
   const chartData: TimeSeriesPoint[] = useMemo(() => {
-    return filteredEvents.map((ev) => ({
+    return events.map((ev) => ({
       id: ev.alert_id,
       timestamp: ev.triggered_at || ev.received_at,
       value: ev.event_value,
@@ -363,7 +428,7 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
       name: ev.event_code === 1 ? "Báo động nút nhấn (0x01)" : `Sự kiện 0x${ev.event_code.toString(16).padStart(2, "0").toUpperCase()}`,
       severity: ev.severity,
     }));
-  }, [filteredEvents]);
+  }, [events]);
 
   const getSeverityBadge = (severity: AlertSeverity) => {
     switch (severity) {
@@ -569,11 +634,13 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
           </div>
           <div className="my-2">
             <span className="text-2xl font-bold font-mono tabular-nums text-text-primary">
-              {events.length}
+              {totalEvents}
             </span>
           </div>
           <div className="text-xs text-text-secondary font-mono truncate">
-            {events.length > 0 ? "Thu nhận sự kiện realtime" : "Chưa có sự kiện"}
+            {totalEvents > 0
+              ? `Bộ lọc: ${ALERT_TIME_RANGE_LABELS[selectedTimeRange]}`
+              : `Chưa có sự kiện (${ALERT_TIME_RANGE_LABELS[selectedTimeRange]})`}
           </div>
         </div>
       </div>
@@ -604,7 +671,7 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
               id="node-filter-time"
               aria-label="Khoảng thời gian"
               value={selectedTimeRange}
-              onChange={(e) => setSelectedTimeRange(e.target.value)}
+              onChange={(e) => setSelectedTimeRange(e.target.value as AlertTimeRange)}
               className="w-full h-10 appearance-none bg-surface border border-border rounded-md pl-9 pr-8 text-sm text-text-primary font-medium focus:outline-none focus:border-interactive focus:ring-1 focus:ring-interactive cursor-pointer tabular-nums"
             >
               <option value="all">Tất cả thời gian</option>
@@ -628,8 +695,9 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
           title="Biểu đồ sự kiện đo cảm biến theo thời gian"
           description={`Chuỗi dữ liệu thu nhận qua LoRa P2P từ Node #${node.node_id}`}
           data={chartData}
+          totalCount={totalEvents}
           emptyMessage={
-            events.length === 0
+            selectedTimeRange === "all"
               ? "Chưa có dữ liệu sự kiện nào được ghi nhận cho thiết bị này."
               : "Không có dữ liệu sự kiện nào trong khoảng thời gian đã chọn."
           }
@@ -651,7 +719,7 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
             </div>
           </div>
           <span className="text-xs font-mono px-2 py-0.5 rounded bg-canvas border border-border text-text-secondary">
-            {filteredEvents.length} sự kiện ghi nhận
+            {formatAlertCountLabel(events.length, totalEvents)}
           </span>
         </div>
 
@@ -680,16 +748,16 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
               </tr>
             </thead>
             <tbody className="divide-y divide-border text-sm">
-              {filteredEvents.length === 0 ? (
+              {events.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="h-28 text-center text-text-secondary text-sm">
-                    {events.length === 0
+                    {selectedTimeRange === "all"
                       ? "Không có sự kiện cảnh báo bất thường nào được ghi nhận cho thiết bị này."
                       : "Không có sự kiện cảnh báo nào trong khoảng thời gian đã chọn."}
                   </td>
                 </tr>
               ) : (
-                filteredEvents.map((ev) => (
+                events.map((ev) => (
                   <tr key={ev.alert_id} className="h-12 hover:bg-canvas/50 transition-colors">
                     <td className="pl-6 pr-3 py-2 font-mono tabular-nums text-text-primary font-medium">
                       #{ev.alert_id}

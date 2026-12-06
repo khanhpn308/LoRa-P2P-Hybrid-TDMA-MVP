@@ -66,7 +66,41 @@ func (m *mockAlertRepo) ListAlerts(ctx context.Context, filter domain.AlertFilte
 		if filter.AckStatus != "" && string(a.AckStatus) != filter.AckStatus {
 			continue
 		}
+		if filter.From != nil || filter.To != nil {
+			tsStr := a.ReceivedAt
+			if a.TriggeredAt != nil && *a.TriggeredAt != "" {
+				tsStr = *a.TriggeredAt
+			}
+			ts, err := time.Parse(time.RFC3339, tsStr)
+			if err != nil {
+				continue
+			}
+			if filter.From != nil && ts.Before(*filter.From) {
+				continue
+			}
+			if filter.To != nil && ts.After(*filter.To) {
+				continue
+			}
+		}
 		filtered = append(filtered, a)
+	}
+
+	totalCount := int64(len(filtered))
+
+	paged := filtered
+	if filter.Cursor != "" {
+		cursorID, err := strconv.ParseInt(filter.Cursor, 10, 64)
+		if err != nil {
+			return nil, domain.ErrInvalidAlertFilter
+		}
+		var afterCursor []domain.AlertView
+		for _, a := range paged {
+			id, err := strconv.ParseInt(a.AlertID, 10, 64)
+			if err == nil && id < cursorID {
+				afterCursor = append(afterCursor, a)
+			}
+		}
+		paged = afterCursor
 	}
 
 	limit := filter.Limit
@@ -74,14 +108,18 @@ func (m *mockAlertRepo) ListAlerts(ctx context.Context, filter domain.AlertFilte
 		limit = 50
 	}
 	var nextCursor *string
-	if len(filtered) > limit {
-		filtered = filtered[:limit]
-		c := filtered[len(filtered)-1].AlertID
+	if len(paged) > limit {
+		paged = paged[:limit]
+		c := paged[len(paged)-1].AlertID
 		nextCursor = &c
 	}
+	if paged == nil {
+		paged = []domain.AlertView{}
+	}
 	return &domain.AlertPage{
-		Items:      filtered,
+		Items:      paged,
 		NextCursor: nextCursor,
+		TotalCount: totalCount,
 	}, nil
 }
 
@@ -122,60 +160,128 @@ func TestAlertHandler_ListAlerts_Table(t *testing.T) {
 	router := setupAlertRouter(repo)
 
 	tests := []struct {
-		name       string
-		query      string
-		wantCode   int
-		wantItems  int
-		wantCursor bool
+		name           string
+		query          string
+		wantCode       int
+		wantItems      int
+		wantTotalCount int64
+		wantCursor     bool
 	}{
 		{
-			name:       "positive default first page",
-			query:      "",
-			wantCode:   http.StatusOK,
-			wantItems:  2,
-			wantCursor: false,
+			name:           "positive default first page",
+			query:          "",
+			wantCode:       http.StatusOK,
+			wantItems:      2,
+			wantTotalCount: 2,
+			wantCursor:     false,
 		},
 		{
-			name:       "positive with limit 10",
-			query:      "?limit=10",
-			wantCode:   http.StatusOK,
-			wantItems:  2,
-			wantCursor: false,
+			name:           "positive with limit 10",
+			query:          "?limit=10",
+			wantCode:       http.StatusOK,
+			wantItems:      2,
+			wantTotalCount: 2,
+			wantCursor:     false,
 		},
 		{
-			name:       "positive filtered by severity",
-			query:      "?severity=P0_EMERGENCY",
-			wantCode:   http.StatusOK,
-			wantItems:  1,
-			wantCursor: false,
+			name:           "positive filtered by severity",
+			query:          "?severity=P0_EMERGENCY",
+			wantCode:       http.StatusOK,
+			wantItems:      1,
+			wantTotalCount: 1,
+			wantCursor:     false,
 		},
 		{
-			name:       "positive filtered by node_id",
-			query:      "?node_id=2",
-			wantCode:   http.StatusOK,
-			wantItems:  1,
-			wantCursor: false,
+			name:           "positive filtered by node_id",
+			query:          "?node_id=2",
+			wantCode:       http.StatusOK,
+			wantItems:      1,
+			wantTotalCount: 1,
+			wantCursor:     false,
 		},
 		{
-			name:       "positive filtered by gateway_id",
-			query:      "?gateway_id=gw01",
-			wantCode:   http.StatusOK,
-			wantItems:  2,
-			wantCursor: false,
+			name:           "positive filtered by gateway_id",
+			query:          "?gateway_id=gw01",
+			wantCode:       http.StatusOK,
+			wantItems:      2,
+			wantTotalCount: 2,
+			wantCursor:     false,
 		},
 		{
-			name:       "positive filtered by ack_status",
-			query:      "?ack_status=UNACKNOWLEDGED",
-			wantCode:   http.StatusOK,
-			wantItems:  2,
-			wantCursor: false,
+			name:           "positive filtered by ack_status",
+			query:          "?ack_status=UNACKNOWLEDGED",
+			wantCode:       http.StatusOK,
+			wantItems:      2,
+			wantTotalCount: 2,
+			wantCursor:     false,
 		},
 		{
-			name:       "pagination with cursor and limit=1",
-			query:      "?cursor=105&limit=1",
-			wantCode:   http.StatusOK,
-			wantItems:  1,
-			wantCursor: true,
+			name:           "pagination with cursor and limit=1",
+			query:          "?cursor=105&limit=1",
+			wantCode:       http.StatusOK,
+			wantItems:      1,
+			wantTotalCount: 2,
+			wantCursor:     true,
+		},
+		{
+			name:           "positive valid from",
+			query:          "?from=2026-11-08T00:00:00Z",
+			wantCode:       http.StatusOK,
+			wantItems:      2,
+			wantTotalCount: 2,
+			wantCursor:     false,
+		},
+		{
+			name:           "positive valid to",
+			query:          "?to=2026-11-08T02:00:00Z",
+			wantCode:       http.StatusOK,
+			wantItems:      2,
+			wantTotalCount: 2,
+			wantCursor:     false,
+		},
+		{
+			name:           "positive from equal to",
+			query:          "?from=2026-11-08T01:00:00Z&to=2026-11-08T01:00:00Z",
+			wantCode:       http.StatusOK,
+			wantItems:      2,
+			wantTotalCount: 2,
+			wantCursor:     false,
+		},
+		{
+			name:           "positive JS fractional-seconds RFC3339 from",
+			query:          "?from=2026-11-08T01:00:00.123Z",
+			wantCode:       http.StatusOK,
+			wantItems:      0,
+			wantTotalCount: 0,
+			wantCursor:     false,
+		},
+		{
+			name:           "positive timezone offset RFC3339 from",
+			query:          "?from=2026-11-08T08:00:00%2B07:00",
+			wantCode:       http.StatusOK,
+			wantItems:      2,
+			wantTotalCount: 2,
+			wantCursor:     false,
+		},
+		{
+			name:     "invalid from timestamp",
+			query:    "?from=not-a-timestamp",
+			wantCode: http.StatusUnprocessableEntity,
+		},
+		{
+			name:     "invalid to timestamp",
+			query:    "?to=not-a-timestamp",
+			wantCode: http.StatusUnprocessableEntity,
+		},
+		{
+			name:     "invalid date-only from",
+			query:    "?from=2026-11-08",
+			wantCode: http.StatusUnprocessableEntity,
+		},
+		{
+			name:     "invalid from after to",
+			query:    "?from=2026-11-08T02:00:00Z&to=2026-11-08T01:00:00Z",
+			wantCode: http.StatusUnprocessableEntity,
 		},
 		{
 			name:     "invalid negative limit",
@@ -253,11 +359,157 @@ func TestAlertHandler_ListAlerts_Table(t *testing.T) {
 				if len(page.Items) != tc.wantItems {
 					t.Errorf("expected %d items, got %d", tc.wantItems, len(page.Items))
 				}
+				if page.TotalCount != tc.wantTotalCount {
+					t.Errorf("expected TotalCount %d, got %d", tc.wantTotalCount, page.TotalCount)
+				}
 				if (page.NextCursor != nil) != tc.wantCursor {
 					t.Errorf("expected NextCursor != nil to be %v, got %v", tc.wantCursor, page.NextCursor)
 				}
 			}
 		})
+	}
+}
+
+func TestAlertHandler_ListAlerts_Over50TotalCountByTimeRange(t *testing.T) {
+	base := time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)
+	alerts := make([]domain.AlertView, 0, 120)
+
+	// 40 alerts within 1h (IDs 1120..1081)
+	for i := 0; i < 40; i++ {
+		ts := base.Add(-time.Duration(i+1) * time.Minute).Format(time.RFC3339)
+		var trig *string
+		if i%5 != 0 {
+			s := ts
+			trig = &s
+		}
+		alerts = append(alerts, domain.AlertView{
+			AlertID:     strconv.Itoa(1120 - i),
+			NodeID:      1,
+			GatewayID:   "gw01",
+			EventRef:    uint32(1120 - i),
+			EventCode:   1,
+			EventValue:  1,
+			Severity:    domain.SeverityP1High,
+			TriggeredAt: trig,
+			ReceivedAt:  ts,
+			AckStatus:   domain.AckStatusUnacknowledged,
+		})
+	}
+	// 45 alerts between 1h and 24h (IDs 1080..1036) -> 85 total within 24h
+	for i := 0; i < 45; i++ {
+		ts := base.Add(-2*time.Hour - time.Duration(i)*25*time.Minute).Format(time.RFC3339)
+		s := ts
+		alerts = append(alerts, domain.AlertView{
+			AlertID:     strconv.Itoa(1080 - i),
+			NodeID:      1,
+			GatewayID:   "gw01",
+			EventRef:    uint32(1080 - i),
+			EventCode:   1,
+			EventValue:  1,
+			Severity:    domain.SeverityP1High,
+			TriggeredAt: &s,
+			ReceivedAt:  ts,
+			AckStatus:   domain.AckStatusUnacknowledged,
+		})
+	}
+	// 35 alerts between 24h and 30d (IDs 1035..1001) -> 120 total across 30d
+	for i := 0; i < 35; i++ {
+		ts := base.Add(-time.Duration(26+i*18) * time.Hour).Format(time.RFC3339)
+		s := ts
+		alerts = append(alerts, domain.AlertView{
+			AlertID:     strconv.Itoa(1035 - i),
+			NodeID:      1,
+			GatewayID:   "gw01",
+			EventRef:    uint32(1035 - i),
+			EventCode:   1,
+			EventValue:  1,
+			Severity:    domain.SeverityP1High,
+			TriggeredAt: &s,
+			ReceivedAt:  ts,
+			AckStatus:   domain.AckStatusUnacknowledged,
+		})
+	}
+
+	repo := &mockAlertRepo{
+		alerts:       alerts,
+		acknowledged: make(map[int64]bool),
+	}
+	router := setupAlertRouter(repo)
+
+	doGet := func(query string) (*httptest.ResponseRecorder, domain.AlertPage) {
+		t.Helper()
+		req := httptest.NewRequest("GET", "/api/v1/alerts"+query, nil)
+		req.Header.Set("Authorization", "Bearer test-tok")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: expected 200, got %d (%s)", query, rec.Code, rec.Body.String())
+		}
+		var page domain.AlertPage
+		if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+			t.Fatalf("GET %s: failed to decode AlertPage: %v", query, err)
+		}
+		return rec, page
+	}
+
+	// 1. All time, limit 50 -> 50 items, total_count 120
+	_, allPage := doGet("?node_id=1&gateway_id=gw01&limit=50")
+	if len(allPage.Items) != 50 {
+		t.Fatalf("all-time: expected 50 items, got %d", len(allPage.Items))
+	}
+	if allPage.NextCursor == nil {
+		t.Fatalf("all-time: expected non-nil next_cursor")
+	}
+	if allPage.TotalCount != 120 {
+		t.Fatalf("all-time: expected total_count 120, got %d", allPage.TotalCount)
+	}
+
+	// 2. Page 2 with cursor -> still total_count 120
+	_, page2 := doGet("?node_id=1&gateway_id=gw01&limit=50&cursor=" + *allPage.NextCursor)
+	if len(page2.Items) != 50 {
+		t.Fatalf("page2: expected 50 items, got %d", len(page2.Items))
+	}
+	if page2.TotalCount != 120 {
+		t.Fatalf("page2: expected cursor-independent total_count 120, got %d", page2.TotalCount)
+	}
+
+	// 3. Last 24h -> 50 items, total_count 85
+	from24h := base.Add(-24 * time.Hour).Format(time.RFC3339)
+	_, page24h := doGet("?node_id=1&gateway_id=gw01&limit=50&from=" + from24h)
+	if len(page24h.Items) != 50 {
+		t.Fatalf("24h: expected 50 items, got %d", len(page24h.Items))
+	}
+	if page24h.NextCursor == nil {
+		t.Fatalf("24h: expected non-nil next_cursor")
+	}
+	if page24h.TotalCount != 85 {
+		t.Fatalf("24h: expected total_count 85, got %d", page24h.TotalCount)
+	}
+
+	// 4. Last 1h -> 40 items, total_count 40, nil next_cursor
+	from1h := base.Add(-1 * time.Hour).Format(time.RFC3339)
+	_, page1h := doGet("?node_id=1&gateway_id=gw01&limit=50&from=" + from1h)
+	if len(page1h.Items) != 40 {
+		t.Fatalf("1h: expected 40 items, got %d", len(page1h.Items))
+	}
+	if page1h.NextCursor != nil {
+		t.Fatalf("1h: expected nil next_cursor, got %v", *page1h.NextCursor)
+	}
+	if page1h.TotalCount != 40 {
+		t.Fatalf("1h: expected total_count 40, got %d", page1h.TotalCount)
+	}
+
+	// 5. Empty window -> 0 items, total_count 0, JSON explicitly includes "total_count":0
+	fromFuture := base.Add(1 * time.Hour).Format(time.RFC3339)
+	recEmpty, pageEmpty := doGet("?node_id=1&gateway_id=gw01&limit=50&from=" + fromFuture)
+	if len(pageEmpty.Items) != 0 {
+		t.Fatalf("empty: expected 0 items, got %d", len(pageEmpty.Items))
+	}
+	if pageEmpty.TotalCount != 0 {
+		t.Fatalf("empty: expected total_count 0, got %d", pageEmpty.TotalCount)
+	}
+	if !strings.Contains(recEmpty.Body.String(), `"total_count":0`) {
+		t.Fatalf("empty: expected JSON body to explicitly serialize \"total_count\":0, got %s", recEmpty.Body.String())
 	}
 }
 
