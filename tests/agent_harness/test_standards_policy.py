@@ -1473,5 +1473,166 @@ class PlacementUnificationTests(PolicyFixture):
             policy.verify_selection(self.root, tampered)
 
 
+class ImpactBudgetAndIsolationTests(PolicyFixture):
+    """Issue #523: per-component impact isolation and bounded inspection budgets."""
+
+    def test_go_only_task_isolates_from_c_ambiguous_headers_and_c_budget(self):
+        self.write("firmware/components/a/dup.h", "int a(void);\n")
+        self.write("firmware/components/b/dup.h", "int b(void);\n")
+        self.write("firmware/components/caller/caller.c", '#include "dup.h"\nint call(void){return 0;}\n')
+        big_c = self.write("firmware/components/big/big.c", "/* " + ("x" * 50_000) + " */\nint big(void){return 1;}\n")
+        self.write("backend-go/internal/plain/plain.go", "package plain\nfunc Value() int { return 1 }\n")
+        self.commit()
+        self.base = git(self.root, "rev-parse", "HEAD")
+
+        with patch.object(policy, "MAX_CODE_BYTES", 16_384), \
+             patch.object(policy, "MAX_IMPACT_TOTAL_BYTES", 32_768):
+            go_sel = self.select(["backend-go/internal/plain/plain.go"])
+            self.assertEqual(set(go_sel["standards"]), {"GO"})
+            self.assertFalse(any(p.startswith("firmware/") for p in go_sel["impact_paths"]))
+            self.assertIn("backend-go/internal/plain/plain.go", go_sel["impact_paths"])
+
+            with self.assertRaises(policy.StandardsError):
+                self.select(["firmware/components/caller/caller.c"])
+
+        # Without oversized file, ambiguous C header still fails closed when C is active
+        big_c.unlink()
+        self.commit()
+        self.base = git(self.root, "rev-parse", "HEAD")
+
+        go_sel = self.select(["backend-go/internal/plain/plain.go"])
+        self.assertEqual(set(go_sel["standards"]), {"GO"})
+        self.assertFalse(any(p.startswith("firmware/") for p in go_sel["impact_paths"]))
+
+        with self.assertRaises(policy.StandardsError) as ctx:
+            self.select(["firmware/components/caller/caller.c"])
+        self.assertIn("Ambiguous local C include mapping", str(ctx.exception))
+
+    def test_c_only_task_isolates_from_go_unresolved_imports_missing_gomod_and_go_budget(self):
+        self.write("firmware/components/plain/plain.c", "int plain(void) { return 1; }\n")
+        self.write("backend-go/internal/broken/broken.go",
+                   'package broken\nimport "example.org/project/internal/nonexistent"\n')
+        big_go = self.write("backend-go/internal/big/big.go",
+                            "package big\n// " + ("y" * 50_000) + "\nfunc Big() int { return 1 }\n")
+        self.commit()
+        self.base = git(self.root, "rev-parse", "HEAD")
+
+        with patch.object(policy, "MAX_CODE_BYTES", 16_384), \
+             patch.object(policy, "MAX_IMPACT_TOTAL_BYTES", 32_768):
+            c_sel = self.select(["firmware/components/plain/plain.c"])
+            self.assertEqual(set(c_sel["standards"]), {"C"})
+            self.assertFalse(any(p.startswith("backend-go/") for p in c_sel["impact_paths"]))
+            self.assertIn("firmware/components/plain/plain.c", c_sel["impact_paths"])
+
+            with self.assertRaises(policy.StandardsError):
+                self.select(["backend-go/internal/broken/broken.go"])
+
+        # Missing backend-go/go.mod does not block C-only selection, but fails closed for GO
+        big_go.unlink()
+        go_mod = self.root / "backend-go/go.mod"
+        go_mod_text = go_mod.read_text()
+        go_mod.unlink()
+        self.commit()
+        self.base = git(self.root, "rev-parse", "HEAD")
+
+        c_sel = self.select(["firmware/components/plain/plain.c"])
+        self.assertEqual(set(c_sel["standards"]), {"C"})
+        self.assertFalse(any(p.startswith("backend-go/") for p in c_sel["impact_paths"]))
+        with self.assertRaises(policy.StandardsError):
+            self.select(["backend-go/internal/broken/broken.go"])
+
+        # Restore go.mod: unresolved Go import still fails closed when GO is active, C stays isolated
+        self.write("backend-go/go.mod", go_mod_text)
+        self.commit()
+        self.base = git(self.root, "rev-parse", "HEAD")
+
+        c_sel = self.select(["firmware/components/plain/plain.c"])
+        self.assertEqual(set(c_sel["standards"]), {"C"})
+        with self.assertRaises(policy.StandardsError) as ctx:
+            self.select(["backend-go/internal/broken/broken.go"])
+        self.assertIn("Unresolved local Go import mapping", str(ctx.exception))
+
+    def test_cross_component_exceeding_legacy_2mb_succeeds_and_preserves_transitive_closure(self):
+        pad = "a" * 600_000
+        self.write("firmware/components/shared/shared.h", "int shared_value(void);\n")
+        self.write("firmware/components/sx1276_driver/caller.c",
+                   f'#include "shared.h"\n/* {pad} */\nint radio_call(void) {{ return shared_value(); }}\n')
+        self.write("firmware/components/other/pad.c", f"/* {pad} */\nint pad_c(void) {{ return 0; }}\n")
+        self.write("backend-go/internal/lib/lib.go", "package lib\nfunc Value() int { return 1 }\n")
+        self.write("backend-go/internal/api/consumer.go",
+                   f'package api\nimport "example.org/project/internal/lib"\n// {pad}\nfunc Use() int {{ return lib.Value() }}\n')
+        self.write("backend-go/internal/other/pad.go", f"package other\n// {pad}\nfunc Pad() int {{ return 0 }}\n")
+        self.commit()
+        self.base = git(self.root, "rev-parse", "HEAD")
+
+        # Combined C + Go size is ~2.4 MB (> legacy MAX_CODE_BYTES = 2,000,000), each file <= MAX_CODE_BYTES
+        total_bytes = sum(
+            (self.root / p).stat().st_size
+            for p in (
+                "firmware/components/shared/shared.h",
+                "firmware/components/sx1276_driver/caller.c",
+                "firmware/components/other/pad.c",
+                "backend-go/internal/lib/lib.go",
+                "backend-go/internal/api/consumer.go",
+                "backend-go/internal/other/pad.go",
+            )
+        )
+        self.assertGreater(total_bytes, policy.MAX_CODE_BYTES)
+        self.assertLessEqual(total_bytes, policy.MAX_IMPACT_TOTAL_BYTES)
+
+        selection = self.select([
+            "firmware/components/shared/shared.h",
+            "backend-go/internal/lib/lib.go",
+        ])
+        self.assertEqual(set(selection["standards"]), {"C", "GO"})
+        self.assertIn("firmware/components/sx1276_driver/caller.c", selection["impact_paths"])
+        self.assertIn("backend-go/internal/api/consumer.go", selection["impact_paths"])
+        self.assertEqual(policy.verify_selection(self.root, selection), selection)
+
+    def test_impact_bounded_limits_fail_closed(self):
+        self.write("backend-go/internal/a/a.go", "package a\n// " + ("a" * 200) + "\nfunc A() int { return 1 }\n")
+        self.write("backend-go/internal/b/b.go", "package b\n// " + ("b" * 200) + "\nfunc B() int { return 2 }\n")
+        self.write("backend-go/internal/c/c.go", "package c\n// " + ("c" * 200) + "\nfunc C() int { return 3 }\n")
+        self.commit()
+        self.base = git(self.root, "rev-parse", "HEAD")
+
+        # 1. Exceeding MAX_IMPACT_TOTAL_BYTES fails closed
+        with patch.object(policy, "MAX_IMPACT_TOTAL_BYTES", 300):
+            with self.assertRaises(policy.StandardsError) as ctx:
+                self.select(["backend-go/internal/a/a.go"])
+            self.assertIn("Code dependency inspection exceeds bounded budget", str(ctx.exception))
+
+        # 2. Exceeding MAX_IMPACT_FILES fails closed (and exact boundary succeeds)
+        with patch.object(policy, "MAX_IMPACT_FILES", 2):
+            with self.assertRaises(policy.StandardsError) as ctx:
+                self.select(["backend-go/internal/a/a.go"])
+            self.assertIn("Code dependency inspection exceeds bounded budget", str(ctx.exception))
+        with patch.object(policy, "MAX_IMPACT_FILES", 3):
+            ok = self.select(["backend-go/internal/a/a.go"])
+            self.assertEqual(set(ok["standards"]), {"GO"})
+
+        # 3. Single file exceeding MAX_CODE_BYTES fails closed in _impact()
+        self.write("backend-go/internal/a/big.go", "package a\n// " + ("z" * 20_000) + "\nfunc Big() {}\n")
+        self.commit()
+        self.base = git(self.root, "rev-parse", "HEAD")
+        with patch.object(policy, "MAX_CODE_BYTES", 16_384):
+            with self.assertRaises(policy.StandardsError) as ctx:
+                self.select(["backend-go/internal/a/a.go"])
+            self.assertIn("oversized", str(ctx.exception).lower())
+
+    def test_adr_0005_budget_constants_unchanged(self):
+        self.assertEqual(policy.MAX_STANDARD_BYTES, 120_000)
+        self.assertEqual(policy.MAX_PROMPT_BYTES, 48_000)
+        self.assertEqual(policy.MAX_RULES, 128)
+        self.assertEqual(policy.MAX_CODE_BYTES, 2_000_000)
+        self.assertEqual(policy.MAX_PARTITION_RULES, 128)
+        self.assertEqual(policy.MAX_PARTITION_PROMPT_BYTES, 48_000)
+        self.assertEqual(policy.MAX_PARTITIONS, 4)
+        self.assertEqual(policy.MAX_AGGREGATE_RULES, 256)
+        self.assertEqual(policy.MAX_AGGREGATE_BYTES, 192_000)
+        self.assertGreaterEqual(policy.MAX_IMPACT_TOTAL_BYTES, 16_000_000)
+        self.assertEqual(policy.MAX_IMPACT_FILES, 2000)
+
+
 if __name__ == "__main__":
     unittest.main()

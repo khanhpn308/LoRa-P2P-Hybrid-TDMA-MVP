@@ -34,11 +34,17 @@ MAX_STANDARD_BYTES = 120_000
 MAX_PROMPT_BYTES = 48_000
 MAX_RULES = 128
 MAX_CODE_BYTES = 2_000_000
+MAX_IMPACT_TOTAL_BYTES = 16_000_000
+MAX_IMPACT_FILES = 2000
 MAX_PARTITION_RULES = 128
 MAX_PARTITION_PROMPT_BYTES = 48_000
 MAX_PARTITIONS = 4
 MAX_AGGREGATE_RULES = 256
 MAX_AGGREGATE_BYTES = 192_000
+COMPONENT_EXTENSIONS = {
+    "C": (".c", ".h"),
+    "GO": (".go", ".sql"),
+}
 RULE_ID = re.compile(r"[A-Z]+-[0-9]{3}")
 BASELINE = {
     "C": {*(f"CPL-{n:03}" for n in range(1, 9)), *(f"GOV-{n:03}" for n in range(1, 11)), "C-001",
@@ -337,41 +343,49 @@ def _component(path):
     return None
 
 
-def _impact(repo, paths):
+def _impact(repo, paths, components=None):
     """Conservative transitive C include and local Go import caller/consumer closure."""
+    active = set(components) if components is not None else {c for p in paths if (c := _component(p))}
+    if not active:
+        return sorted(set(paths)), {}
     names = _git(repo, "ls-files", "-z").decode().split("\0")
     names += _git(repo, "ls-files", "--others", "--exclude-standard", "-z").decode().split("\0")
     code = {}
     total = 0
     for name in sorted(set(filter(None, names))):
-        if not _component(name) or not name.endswith((".c", ".h", ".go", ".sql")):
+        comp = _component(name)
+        if comp not in active or not name.endswith(COMPONENT_EXTENSIONS.get(comp, ())):
             continue
         if not (repo / name).exists() and not (repo / name).is_symlink():
             continue
+        if len(code) >= MAX_IMPACT_FILES:
+            raise StandardsError("Code dependency inspection exceeds bounded budget")
         raw = _read(repo, name, MAX_CODE_BYTES)
         total += len(raw)
-        if total > MAX_CODE_BYTES or len(code) >= 2000:
+        if total > MAX_IMPACT_TOTAL_BYTES:
             raise StandardsError("Code dependency inspection exceeds bounded budget")
         code[name] = raw
     edges = {name: set() for name in code}
     by_header = {}
-    for name in code:
-        if name.endswith(".h"):
-            by_header.setdefault(PurePosixPath(name).name, set()).add(name)
+    if "C" in active:
+        for name in code:
+            if name.endswith(".h"):
+                by_header.setdefault(PurePosixPath(name).name, set()).add(name)
     module = None
-    if any(name.endswith(".go") for name in code):
-        data = _read(repo, "backend-go/go.mod")
-        match = re.search(rb"(?m)^module\s+(\S+)\s*$", data)
-        if not match:
-            raise StandardsError("Cannot resolve Go module dependency mapping")
-        module = match[1].decode()
     packages = {}
-    for name in code:
-        if name.endswith(".go"):
-            packages.setdefault(str(PurePosixPath(name).parent), set()).add(name)
+    if "GO" in active:
+        if any(name.endswith(".go") for name in code):
+            data = _read(repo, "backend-go/go.mod")
+            match = re.search(rb"(?m)^module\s+(\S+)\s*$", data)
+            if not match:
+                raise StandardsError("Cannot resolve Go module dependency mapping")
+            module = match[1].decode()
+        for name in code:
+            if name.endswith(".go"):
+                packages.setdefault(str(PurePosixPath(name).parent), set()).add(name)
     for name, raw in code.items():
         text = raw.decode()
-        if name.endswith((".c", ".h")):
+        if "C" in active and name.endswith((".c", ".h")):
             for include in re.findall(r'(?m)^\s*#\s*include\s*[<"]([^>"\n]+)[>"]', text):
                 matches = by_header.get(PurePosixPath(include).name, set())
                 if len(matches) > 1:
@@ -382,7 +396,7 @@ def _impact(repo, paths):
             if counterpart in code:
                 edges[name].add(counterpart)
                 edges[counterpart].add(name)
-        elif name.endswith(".go"):
+        elif "GO" in active and name.endswith(".go"):
             if name.endswith("_test.go"):
                 base_source = str(PurePosixPath(name).with_name(PurePosixPath(name).name[:-8] + ".go"))
                 if base_source in code:
@@ -576,7 +590,7 @@ def select_rules(repo: Path, allowed_paths=(), changed_paths=None, requested_ids
         components = {c for p in paths if (c := _component(p))}
         components.update(known[r] for r in requested)
         impact_seeds = current if current else allowed
-        impact, code = _impact(repo, impact_seeds) if components else (paths, {})
+        impact, code = _impact(repo, impact_seeds, components) if components else (paths, {})
         components.update(c for p in impact if (c := _component(p)))
         selected = set(requested)
         standards = {}
