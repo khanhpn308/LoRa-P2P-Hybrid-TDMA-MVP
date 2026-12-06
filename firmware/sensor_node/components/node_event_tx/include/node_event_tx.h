@@ -23,6 +23,62 @@ typedef struct {
 } node_mac_config_t;
 
 /**
+ * @brief Terminal outcome classification for an extended CAD + ARQ event TX session.
+ */
+typedef enum {
+    NODE_EVENT_TX_OUTCOME_NONE = 0,       /**< No pending event in FIFO */
+    NODE_EVENT_TX_OUTCOME_ACKED,          /**< Verified DOWN_EVENT_ACK received and dequeued */
+    NODE_EVENT_TX_OUTCOME_REVOKED,        /**< Verified DOWN_REVOKE received (Normal mode only) */
+    NODE_EVENT_TX_OUTCOME_CAD_EXHAUSTED,  /**< Channel persistently busy across CAD retries */
+    NODE_EVENT_TX_OUTCOME_TX_EXHAUSTED,   /**< ARQ tx_max attempts exhausted without valid ACK */
+    NODE_EVENT_TX_OUTCOME_ERROR,          /**< Encryption, FIFO, counter rollover, or internal error */
+} node_event_tx_outcome_t;
+
+/**
+ * @brief Optional behavior overrides for node_cad_event_tx_and_ack_ex().
+ *
+ * Passing NULL uses Normal mode defaults (ack_only_downlink = false,
+ * discard_head_on_failure = false).
+ */
+typedef struct {
+    bool ack_only_downlink;        /**< Accept only verified DOWN_EVENT_ACK; drop all other downlinks */
+    bool discard_head_on_failure;  /**< Discard FIFO head on CAD/TX/crypto failure instead of retaining */
+} node_event_tx_options_t;
+
+/**
+ * @brief Detailed telemetry and outcome for node_cad_event_tx_and_ack_ex().
+ */
+typedef struct {
+    bool event_acked;                 /**< True ONLY if DOWN_EVENT_ACK verified and dequeued from FIFO */
+    node_event_tx_outcome_t outcome;  /**< Terminal outcome of the TX session */
+    uint32_t tx_attempts;             /**< Number of RF TX attempts executed in this session */
+    uint32_t cad_attempts;            /**< Number of CAD probes executed in this session */
+} node_event_tx_result_t;
+
+/**
+ * @brief Extended CAD CSMA/CA + Stop-and-Wait ARQ event transmission with selectable policy and detailed result.
+ *
+ * Task-context only (calls SX1276 Radio Owner APIs and backoff sleep). Caller retains ownership
+ * of cfg, fifo, inout_uplink_counter, options, and out_result for the duration of the call.
+ *
+ * @param[in]     cfg                  Pointer to node MAC configuration (non-NULL).
+ * @param[in,out] fifo                 Pointer to persistent node event FIFO (non-NULL).
+ * @param[in,out] inout_uplink_counter Pointer to monotonic uplink frame counter (non-NULL, incremented once per session).
+ * @param[in]     options              Optional behavioral overrides (NULL => Normal mode defaults).
+ * @param[out]    out_result           Pointer to session result struct, always zero-initialized (non-NULL).
+ * @return ESP_OK on valid ACK received and dequeued or when FIFO has no pending event,
+ *         ESP_ERR_INVALID_ARG if required pointer arguments are NULL,
+ *         ESP_ERR_INVALID_STATE if revoked in Normal mode or uplink counter would roll over,
+ *         ESP_ERR_TIMEOUT if CAD or ARQ retries exhausted without valid ACK,
+ *         or underlying error code on crypto/FIFO failure.
+ */
+esp_err_t node_cad_event_tx_and_ack_ex(const node_mac_config_t *cfg,
+                                       node_event_fifo_t *fifo,
+                                       uint32_t *inout_uplink_counter,
+                                       const node_event_tx_options_t *options,
+                                       node_event_tx_result_t *out_result);
+
+/**
  * @brief Transmit pending event via CAD CSMA/CA and wait for DOWN_EVENT_ACK with Stop-and-Wait ARQ.
  *
  * Encapsulates UP_EVENT assembly, AES-CCM* encryption, exponential random CAD backoff,
