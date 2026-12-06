@@ -61,16 +61,41 @@ export function resolveAlertTimeRangeFrom(
 }
 
 /**
+ * Checks whether an alert ISO timestamp falls within the active time-range preset.
+ */
+export function isAlertTimestampInRange(
+  timestampIso: string | null | undefined,
+  range: AlertTimeRange | string,
+  now: Date = new Date()
+): boolean {
+  const fromIso = resolveAlertTimeRangeFrom(range, now);
+  if (!fromIso) {
+    return true;
+  }
+  if (!timestampIso) {
+    return false;
+  }
+  const tsMs = Date.parse(timestampIso);
+  const fromMs = Date.parse(fromIso);
+  if (Number.isNaN(tsMs) || Number.isNaN(fromMs)) {
+    return false;
+  }
+  return tsMs >= fromMs;
+}
+
+/**
  * Formats the displayed vs total event count label for charts and event logs.
  */
 export function formatAlertCountLabel(
   displayedCount: number,
   totalCount: number
 ): string {
-  if (totalCount > displayedCount) {
-    return `Hiển thị ${displayedCount} / ${totalCount} sự kiện gần nhất`;
+  const safeDisplayed = Math.max(0, displayedCount);
+  const safeTotal = Math.max(safeDisplayed, totalCount);
+  if (safeTotal > safeDisplayed) {
+    return `Hiển thị ${safeDisplayed} / ${safeTotal} sự kiện gần nhất`;
   }
-  return `${totalCount} sự kiện`;
+  return `${safeTotal} sự kiện`;
 }
 
 export interface ListAlertsParams {

@@ -240,7 +240,33 @@ func (c *mockConn) Begin() (driver.Tx, error) {
 	return &mockTx{}, nil
 }
 
+var (
+	mockTxOptsMu   sync.Mutex
+	lastMockTxOpts driver.TxOptions
+	hasMockTxOpts  bool
+)
+
+func resetMockTxOpts() {
+	mockTxOptsMu.Lock()
+	defer mockTxOptsMu.Unlock()
+	lastMockTxOpts = driver.TxOptions{}
+	hasMockTxOpts = false
+}
+
+func getLastMockTxOpts() (driver.TxOptions, bool) {
+	mockTxOptsMu.Lock()
+	defer mockTxOptsMu.Unlock()
+	return lastMockTxOpts, hasMockTxOpts
+}
+
 func (c *mockConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	mockTxOptsMu.Lock()
+	lastMockTxOpts = opts
+	hasMockTxOpts = true
+	mockTxOptsMu.Unlock()
+	if c.name == "events_tx_err" {
+		return nil, errors.New("mock begin tx failure")
+	}
 	return &mockTx{}, nil
 }
 

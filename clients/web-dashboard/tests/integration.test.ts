@@ -6,6 +6,7 @@ import {
   getAlerts,
   acknowledgeAlert,
   resolveAlertTimeRangeFrom,
+  isAlertTimestampInRange,
   formatAlertCountLabel,
 } from "../src/lib/api/alerts.ts";
 import { getGatewayStatus, getChannels, getGateways } from "../src/lib/api/gateways.ts";
@@ -232,13 +233,70 @@ describe("Web Integration Services & Realtime Contracts", () => {
     assert.strictEqual(resolveAlertTimeRangeFrom("unknown-preset", fixedNow), undefined);
   });
 
-  test("formatAlertCountLabel formats truncated and exact event counts", () => {
+  test("formatAlertCountLabel formats truncated, exact, and clamped event counts", () => {
     assert.strictEqual(
       formatAlertCountLabel(50, 195),
       "Hiển thị 50 / 195 sự kiện gần nhất"
     );
     assert.strictEqual(formatAlertCountLabel(12, 12), "12 sự kiện");
     assert.strictEqual(formatAlertCountLabel(0, 0), "0 sự kiện");
+    assert.strictEqual(formatAlertCountLabel(5, 3), "5 sự kiện");
+    assert.strictEqual(formatAlertCountLabel(5, 0), "5 sự kiện");
+    assert.strictEqual(formatAlertCountLabel(0, -1), "0 sự kiện");
+    assert.strictEqual(formatAlertCountLabel(-2, -1), "0 sự kiện");
+  });
+
+  test("isAlertTimestampInRange validates active time-range presets and edge cases", () => {
+    const fixedNow = new Date("2026-11-08T15:30:45.500Z");
+    const todayStart = new Date(fixedNow);
+    todayStart.setHours(0, 0, 0, 0);
+
+    // "all" accepts any event (no lower bound)
+    assert.strictEqual(isAlertTimestampInRange("2025-01-01T00:00:00.000Z", "all", fixedNow), true);
+    assert.strictEqual(isAlertTimestampInRange(null, "all", fixedNow), true);
+    assert.strictEqual(isAlertTimestampInRange(undefined, "all", fixedNow), true);
+
+    // "1h" exact boundary, in-window, and delayed/buffered out-of-window historical alert
+    const from1h = resolveAlertTimeRangeFrom("1h", fixedNow)!;
+    assert.strictEqual(isAlertTimestampInRange(from1h, "1h", fixedNow), true);
+    assert.strictEqual(isAlertTimestampInRange("2026-11-08T15:00:00.000Z", "1h", fixedNow), true);
+    assert.strictEqual(
+      isAlertTimestampInRange(new Date(Date.parse(from1h) - 1).toISOString(), "1h", fixedNow),
+      false
+    );
+    assert.strictEqual(isAlertTimestampInRange("2026-11-08T13:00:00.000Z", "1h", fixedNow), false);
+
+    // "24h"
+    const from24h = resolveAlertTimeRangeFrom("24h", fixedNow)!;
+    assert.strictEqual(isAlertTimestampInRange(from24h, "24h", fixedNow), true);
+    assert.strictEqual(isAlertTimestampInRange("2026-11-08T00:00:00.000Z", "24h", fixedNow), true);
+    assert.strictEqual(
+      isAlertTimestampInRange(new Date(Date.parse(from24h) - 1000).toISOString(), "24h", fixedNow),
+      false
+    );
+
+    // "today"
+    assert.strictEqual(isAlertTimestampInRange(todayStart.toISOString(), "today", fixedNow), true);
+    assert.strictEqual(isAlertTimestampInRange(fixedNow.toISOString(), "today", fixedNow), true);
+    assert.strictEqual(
+      isAlertTimestampInRange(new Date(todayStart.getTime() - 1).toISOString(), "today", fixedNow),
+      false
+    );
+
+    // "30d"
+    const from30d = resolveAlertTimeRangeFrom("30d", fixedNow)!;
+    assert.strictEqual(isAlertTimestampInRange(from30d, "30d", fixedNow), true);
+    assert.strictEqual(isAlertTimestampInRange("2026-10-20T00:00:00.000Z", "30d", fixedNow), true);
+    assert.strictEqual(
+      isAlertTimestampInRange(new Date(Date.parse(from30d) - 1).toISOString(), "30d", fixedNow),
+      false
+    );
+
+    // Missing or invalid timestamps under bounded preset
+    assert.strictEqual(isAlertTimestampInRange(null, "1h", fixedNow), false);
+    assert.strictEqual(isAlertTimestampInRange(undefined, "1h", fixedNow), false);
+    assert.strictEqual(isAlertTimestampInRange("", "1h", fixedNow), false);
+    assert.strictEqual(isAlertTimestampInRange("not-a-timestamp", "1h", fixedNow), false);
   });
 
   test("POST /api/v1/devices/provision submits key registration payload", async () => {

@@ -71,7 +71,9 @@ export function TimeSeriesChart({
   }, [sortedData]);
 
   const effectiveTotal =
-    typeof totalCount === "number" && totalCount >= 0 ? totalCount : stats.total;
+    typeof totalCount === "number" && totalCount >= 0
+      ? Math.max(totalCount, stats.total)
+      : stats.total;
   const eventCountBadge =
     effectiveTotal > stats.total
       ? `Hiển thị ${stats.total} / ${effectiveTotal} sự kiện gần nhất`

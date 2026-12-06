@@ -723,8 +723,20 @@ func (s *PostgresEventStorage) ListAlerts(ctx context.Context, filter domain.Ale
 	}
 	countQuery += ";"
 
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{
+		Isolation: sql.LevelRepeatableRead,
+		ReadOnly:  true,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to begin list alerts transaction: %w", err)
+	}
+	defer func() {
+		// Read-only snapshot transaction; rollback releases the snapshot on return.
+		_ = tx.Rollback()
+	}()
+
 	var totalCount int64
-	if err := s.db.QueryRowContext(ctx, countQuery, filterArgs...).Scan(&totalCount); err != nil {
+	if err := tx.QueryRowContext(ctx, countQuery, filterArgs...).Scan(&totalCount); err != nil {
 		return nil, fmt.Errorf("failed to count alerts: %w", err)
 	}
 
@@ -754,7 +766,7 @@ func (s *PostgresEventStorage) ListAlerts(ctx context.Context, filter domain.Ale
 	query += fmt.Sprintf(" ORDER BY id DESC LIMIT $%d;", pageArgIdx)
 	pageArgs = append(pageArgs, limit+1)
 
-	rows, err := s.db.QueryContext(ctx, query, pageArgs...)
+	rows, err := tx.QueryContext(ctx, query, pageArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query alerts: %w", err)
 	}

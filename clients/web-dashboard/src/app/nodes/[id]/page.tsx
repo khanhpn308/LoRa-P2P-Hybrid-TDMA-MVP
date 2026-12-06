@@ -8,6 +8,7 @@ import { getNode, deleteNode } from "@/lib/api/nodes";
 import {
   getAlerts,
   resolveAlertTimeRangeFrom,
+  isAlertTimestampInRange,
   formatAlertCountLabel,
   ALERT_TIME_RANGE_LABELS,
   type AlertTimeRange,
@@ -46,6 +47,7 @@ interface NodeDetailView extends NodeSummary {
 }
 
 const MAX_DISPLAYED_EVENTS = 50;
+const MAX_SEEN_ALERT_IDS = 500;
 
 function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
   const unwrappedParams = use(params);
@@ -143,10 +145,12 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
         const nextTotal =
           typeof alertsResp?.total_count === "number" &&
           alertsResp.total_count >= 0
-            ? alertsResp.total_count
+            ? Math.max(alertsResp.total_count, items.length)
             : items.length;
 
-        seenAlertIdsRef.current = new Set(items.map((e) => e.alert_id));
+        seenAlertIdsRef.current = new Set(
+          items.slice(0, MAX_SEEN_ALERT_IDS).map((e) => e.alert_id)
+        );
         setEvents(items);
         setTotalEvents(nextTotal);
       } catch {
@@ -314,9 +318,22 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
 
         if (payload.node_id === currentNumId && matchesGateway) {
           const alertId = String(payload.alert_id);
-          if (!seenAlertIdsRef.current.has(alertId)) {
+          const now = new Date();
+          const nowIso = now.toISOString();
+          const effectiveTimestamp =
+            payload.triggered_at && !Number.isNaN(Date.parse(payload.triggered_at))
+              ? payload.triggered_at
+              : nowIso;
+          if (
+            !seenAlertIdsRef.current.has(alertId) &&
+            isAlertTimestampInRange(effectiveTimestamp, selectedTimeRangeRef.current, now)
+          ) {
             seenAlertIdsRef.current.add(alertId);
-            const nowIso = new Date().toISOString();
+            while (seenAlertIdsRef.current.size > MAX_SEEN_ALERT_IDS) {
+              const oldest = seenAlertIdsRef.current.values().next().value;
+              if (oldest === undefined) break;
+              seenAlertIdsRef.current.delete(oldest);
+            }
             const newAlert: Alert = {
               alert_id: alertId,
               node_id: payload.node_id,
@@ -326,8 +343,8 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
               event_value: payload.event_value,
               severity: payload.severity,
               ack_status: "UNACKNOWLEDGED",
-              triggered_at: payload.triggered_at || nowIso,
-              received_at: payload.triggered_at || nowIso,
+              triggered_at: effectiveTimestamp,
+              received_at: effectiveTimestamp,
               acked_at: null,
             };
             setEvents((prev) => [newAlert, ...prev].slice(0, MAX_DISPLAYED_EVENTS));
