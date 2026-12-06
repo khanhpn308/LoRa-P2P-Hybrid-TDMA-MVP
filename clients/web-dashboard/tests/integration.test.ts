@@ -5,6 +5,8 @@ import { getNodes, getNode } from "../src/lib/api/nodes.ts";
 import {
   getAlerts,
   getAllAlerts,
+  reconcileAlertPageUpdates,
+  buildSeenAlertIdSet,
   DEFAULT_ALERT_PAGE_LIMIT,
   DEFAULT_MAX_FETCHED_ALERTS,
   acknowledgeAlert,
@@ -565,6 +567,132 @@ describe("Web Integration Services & Realtime Contracts", () => {
     assert.strictEqual(emptyPageCalls, 1);
     assert.strictEqual(emptyFollowup.items.length, 2);
     assert.strictEqual(emptyFollowup.pages_fetched, 2);
+  });
+
+  test("reconcileAlertPageUpdates applies page-1 field changes, preserves older alerts, and keeps reference when unchanged", () => {
+    const baseAlerts = [
+      {
+        alert_id: "300",
+        node_id: 12,
+        gateway_id: "GW-01",
+        event_ref: 3,
+        event_code: 1,
+        event_value: 850,
+        severity: "P0_EMERGENCY" as const,
+        triggered_at: "2026-11-08T03:02:00Z",
+        received_at: "2026-11-08T03:02:01Z",
+        ack_status: "UNACKNOWLEDGED" as const,
+        acked_at: null,
+        trigger: { channel: 1, observed_raw: 850, threshold_raw: 800 },
+      },
+      {
+        alert_id: "299",
+        node_id: 12,
+        gateway_id: "GW-01",
+        event_ref: 2,
+        event_code: 1,
+        event_value: 620,
+        severity: "P1_HIGH" as const,
+        triggered_at: "2026-11-08T03:01:00Z",
+        received_at: "2026-11-08T03:01:01Z",
+        ack_status: "UNACKNOWLEDGED" as const,
+        acked_at: null,
+      },
+      {
+        alert_id: "150",
+        node_id: 12,
+        gateway_id: "GW-01",
+        event_ref: 1,
+        event_code: 1,
+        event_value: 410,
+        severity: "P2_MEDIUM" as const,
+        triggered_at: "2026-11-08T02:00:00Z",
+        received_at: "2026-11-08T02:00:01Z",
+        ack_status: "UNACKNOWLEDGED" as const,
+        acked_at: null,
+      },
+    ];
+
+    // Empty inputs preserve reference safely
+    const emptyArr: typeof baseAlerts = [];
+    assert.strictEqual(reconcileAlertPageUpdates(emptyArr, baseAlerts), emptyArr);
+    assert.strictEqual(reconcileAlertPageUpdates(baseAlerts, []), baseAlerts);
+
+    // Identical page-1 items return exact same array reference (no unnecessary re-render)
+    const unchangedPage1 = [
+      { ...baseAlerts[0], trigger: { channel: 1, observed_raw: 850, threshold_raw: 800 } },
+      { ...baseAlerts[1] },
+    ];
+    assert.strictEqual(reconcileAlertPageUpdates(baseAlerts, unchangedPage1), baseAlerts);
+
+    // Ack update on page 1 reconciles matching alert while preserving order and untouched page-2 alert
+    const updatedPage1 = [
+      {
+        ...baseAlerts[0],
+        ack_status: "ACKNOWLEDGED" as const,
+        acked_at: "2026-11-08T03:05:00Z",
+      },
+      { ...baseAlerts[1] },
+    ];
+    const reconciled = reconcileAlertPageUpdates(baseAlerts, updatedPage1);
+    assert.notStrictEqual(reconciled, baseAlerts);
+    assert.deepStrictEqual(
+      reconciled.map((a) => a.alert_id),
+      ["300", "299", "150"]
+    );
+    assert.strictEqual(reconciled[0].ack_status, "ACKNOWLEDGED");
+    assert.strictEqual(reconciled[0].acked_at, "2026-11-08T03:05:00Z");
+    assert.strictEqual(reconciled[1], baseAlerts[1]);
+    assert.strictEqual(reconciled[2], baseAlerts[2]);
+
+    // Trigger field change is detected
+    const triggerUpdatedPage1 = [
+      {
+        ...baseAlerts[0],
+        trigger: { channel: 1, observed_raw: 860, threshold_raw: 800 },
+      },
+    ];
+    const triggerReconciled = reconcileAlertPageUpdates(baseAlerts, triggerUpdatedPage1);
+    assert.notStrictEqual(triggerReconciled, baseAlerts);
+    assert.strictEqual(triggerReconciled[0].trigger?.observed_raw, 860);
+  });
+
+  test("buildSeenAlertIdSet inserts newest-first items oldest-to-newest and preserves FIFO eviction order", () => {
+    // Edge cases: empty items, 0 / negative / NaN maxSize
+    assert.strictEqual(buildSeenAlertIdSet([], 10).size, 0);
+    assert.strictEqual(buildSeenAlertIdSet([{ alert_id: "1" }], 0).size, 0);
+    assert.strictEqual(buildSeenAlertIdSet([{ alert_id: "1" }], -5).size, 0);
+    assert.strictEqual(buildSeenAlertIdSet([{ alert_id: "1" }], Number.NaN).size, 0);
+
+    // Backend order is newest-first: A5 (newest) -> A1 (oldest)
+    const backendNewestFirst = [
+      { alert_id: "A5" },
+      { alert_id: "A4" },
+      { alert_id: "A3" },
+      { alert_id: "A2" },
+      { alert_id: "A1" },
+    ];
+
+    const maxSize = 3;
+    const seen = buildSeenAlertIdSet(backendNewestFirst, maxSize);
+
+    // Capped to newest 3 items (A5, A4, A3), stored oldest -> newest: A3, A4, A5
+    assert.deepStrictEqual(Array.from(seen), ["A3", "A4", "A5"]);
+
+    // Subsequent WS arrivals + FIFO eviction evict oldest REST alerts first and retain newest REST alert (A5)
+    for (const incomingWsId of ["A6", "A7"]) {
+      seen.add(incomingWsId);
+      while (seen.size > maxSize) {
+        const oldest = seen.values().next().value;
+        if (oldest === undefined) break;
+        seen.delete(oldest);
+      }
+    }
+
+    assert.deepStrictEqual(Array.from(seen), ["A5", "A6", "A7"]);
+    assert.strictEqual(seen.has("A5"), true);
+    assert.strictEqual(seen.has("A3"), false);
+    assert.strictEqual(seen.has("A4"), false);
   });
 
   test("POST /api/v1/devices/provision submits key registration payload", async () => {

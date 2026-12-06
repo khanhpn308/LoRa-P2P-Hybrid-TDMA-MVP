@@ -101,6 +101,104 @@ export function formatAlertCountLabel(
 export const DEFAULT_ALERT_PAGE_LIMIT = 100;
 export const DEFAULT_MAX_FETCHED_ALERTS = 2000;
 
+function hasAlertChanged(current: Alert, updated: Alert): boolean {
+  if (
+    current.ack_status !== updated.ack_status ||
+    current.acked_at !== updated.acked_at ||
+    current.severity !== updated.severity ||
+    current.event_value !== updated.event_value ||
+    current.event_code !== updated.event_code ||
+    current.event_ref !== updated.event_ref ||
+    current.triggered_at !== updated.triggered_at ||
+    current.received_at !== updated.received_at
+  ) {
+    return true;
+  }
+
+  const curTrigger = current.trigger;
+  const updTrigger = updated.trigger;
+  if (curTrigger === updTrigger) {
+    return false;
+  }
+  if (!curTrigger || !updTrigger) {
+    return true;
+  }
+  return (
+    curTrigger.channel !== updTrigger.channel ||
+    curTrigger.observed_raw !== updTrigger.observed_raw ||
+    curTrigger.threshold_raw !== updTrigger.threshold_raw
+  );
+}
+
+/**
+ * Reconciles field updates (e.g. ack_status, acked_at, severity, trigger) from a fresh page
+ * into an existing alert list without altering order or touching older-page entries.
+ * Preserves referential stability when no items changed.
+ */
+export function reconcileAlertPageUpdates(
+  existing: readonly Alert[],
+  pageItems: readonly Alert[]
+): Alert[] {
+  if (existing.length === 0 || pageItems.length === 0) {
+    return existing as Alert[];
+  }
+
+  const updatesById = new Map<string, Alert>();
+  for (const item of pageItems) {
+    if (!item || item.alert_id === undefined || item.alert_id === null) {
+      continue;
+    }
+    const alertKey = String(item.alert_id);
+    if (!updatesById.has(alertKey)) {
+      updatesById.set(alertKey, item);
+    }
+  }
+
+  if (updatesById.size === 0) {
+    return existing as Alert[];
+  }
+
+  let changed = false;
+  const next = existing.map((current) => {
+    if (!current || current.alert_id === undefined || current.alert_id === null) {
+      return current;
+    }
+    const updated = updatesById.get(String(current.alert_id));
+    if (!updated || !hasAlertChanged(current, updated)) {
+      return current;
+    }
+    changed = true;
+    return updated;
+  });
+
+  return changed ? next : (existing as Alert[]);
+}
+
+/**
+ * Builds a bounded deduplication Set from newest-first alert items in oldest-to-newest
+ * insertion order so FIFO Set eviction removes the oldest alerts first.
+ */
+export function buildSeenAlertIdSet(
+  items: readonly Pick<Alert, "alert_id">[],
+  maxSize: number
+): Set<string> {
+  const safeMax = Number.isFinite(maxSize) ? Math.max(0, Math.floor(maxSize)) : 0;
+  const seen = new Set<string>();
+  if (safeMax === 0 || items.length === 0) {
+    return seen;
+  }
+
+  const bounded = items.slice(0, safeMax);
+  for (let i = bounded.length - 1; i >= 0; i -= 1) {
+    const item = bounded[i];
+    if (!item || item.alert_id === undefined || item.alert_id === null) {
+      continue;
+    }
+    seen.add(String(item.alert_id));
+  }
+  return seen;
+}
+
 export interface ListAlertsParams {
   limit?: number;
   cursor?: string;

@@ -8,6 +8,8 @@ import { getNode, deleteNode } from "@/lib/api/nodes";
 import {
   getAlerts,
   getAllAlerts,
+  reconcileAlertPageUpdates,
+  buildSeenAlertIdSet,
   DEFAULT_ALERT_PAGE_LIMIT,
   DEFAULT_MAX_FETCHED_ALERTS,
   resolveAlertTimeRangeFrom,
@@ -172,10 +174,14 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
             ? Math.floor(firstPage.total_count)
             : null;
         const firstLatestAlertId = firstItems[0]?.alert_id ?? null;
+        const hasMorePages =
+          typeof firstPage?.next_cursor === "string" &&
+          firstPage.next_cursor.trim().length > 0;
 
         const snap = alertsSnapshotRef.current;
         if (
           silent &&
+          hasMorePages &&
           snap !== null &&
           backendTotal !== null &&
           snap.gatewayId === normalizedGwId &&
@@ -184,6 +190,9 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
           snap.latestAlertId === firstLatestAlertId &&
           snap.loadedCount >= Math.min(backendTotal, MAX_CLIENT_ALERTS)
         ) {
+          if (firstItems.length > 0) {
+            setEvents((prev) => reconcileAlertPageUpdates(prev, firstItems));
+          }
           return;
         }
 
@@ -204,9 +213,7 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
         const items = collection.items;
         const nextTotal = collection.total_count;
 
-        seenAlertIdsRef.current = new Set(
-          items.slice(0, MAX_SEEN_ALERT_IDS).map((e) => e.alert_id)
-        );
+        seenAlertIdsRef.current = buildSeenAlertIdSet(items, MAX_SEEN_ALERT_IDS);
         alertsSnapshotRef.current = {
           gatewayId: normalizedGwId,
           timeRange,
