@@ -147,6 +147,19 @@ describe("Node Status Presentation, WS Reconciliation & Bounded WAITING Polling 
         status: "WAITING",
         updated_at: null,
       });
+
+      const validWithFraction = parseNodeStatusChangedPayload({
+        gateway_id: "gw-01",
+        node_id: 5,
+        status: "HANDSHAKE_FAIL",
+        updated_at: "2026-12-06T12:00:00.123456Z",
+      });
+      assert.deepStrictEqual(validWithFraction, {
+        gateway_id: "gw-01",
+        node_id: 5,
+        status: "HANDSHAKE_FAIL",
+        updated_at: "2026-12-06T12:00:00.123456Z",
+      });
     });
 
     test("rejects malformed or out-of-range payloads", () => {
@@ -166,6 +179,10 @@ describe("Node Status Presentation, WS Reconciliation & Bounded WAITING Polling 
         { gateway_id: "gw-01", node_id: 5, status: "ONLINE", updated_at: 12345 },
         { gateway_id: "gw-01", node_id: 5, status: "ONLINE", updated_at: "2026-12-06T19:00:00+07:00" },
         { gateway_id: "gw-01", node_id: 5, status: "ONLINE", updated_at: "not-a-dateZ" },
+        { gateway_id: "gw-01", node_id: 5, status: "ONLINE", updated_at: " 2026-12-06T12:00:00Z" },
+        { gateway_id: "gw-01", node_id: 5, status: "ONLINE", updated_at: "2026-12-06 12:00:00Z" },
+        { gateway_id: "gw-01", node_id: 5, status: "ONLINE", updated_at: "2026-12-06T12:00:00.Z" },
+        { gateway_id: "gw-01", node_id: 5, status: "ONLINE", updated_at: "2026-13-01T00:00:00Z" },
       ];
 
       for (const raw of invalidCases) {

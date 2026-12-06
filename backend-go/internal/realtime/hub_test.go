@@ -222,7 +222,6 @@ func TestHub_BroadcastNodeStatus(t *testing.T) {
 
 	client := NewClient("c-node-status", hub, nil, &auth.Claims{Role: auth.RoleViewer}, 5)
 	hub.Register(client)
-	time.Sleep(20 * time.Millisecond)
 
 	ts := "2026-12-06T12:00:00Z"
 	err := hub.BroadcastNodeStatus(ctx, NodeStatusChangedPayload{

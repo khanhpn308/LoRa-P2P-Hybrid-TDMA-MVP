@@ -8,6 +8,8 @@ export const WAITING_POLL_MAX_DURATION_MS = 40_000;
 export const WAITING_POLL_MAX_ATTEMPTS = 16;
 
 const GATEWAY_ID_PATTERN = /^[A-Za-z0-9_-]{1,32}$/;
+const UTC_RFC3339_PATTERN =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
 
 const VALID_NODE_STATUS_SET: ReadonlySet<string> = new Set<NodeStatus>([
   "ONLINE",
@@ -184,8 +186,7 @@ export function parseNodeStatusChangedPayload(
   if (obj.updated_at !== null) {
     if (
       typeof obj.updated_at !== "string" ||
-      obj.updated_at.trim() === "" ||
-      !obj.updated_at.endsWith("Z") ||
+      !UTC_RFC3339_PATTERN.test(obj.updated_at) ||
       Number.isNaN(Date.parse(obj.updated_at))
     ) {
       return null;

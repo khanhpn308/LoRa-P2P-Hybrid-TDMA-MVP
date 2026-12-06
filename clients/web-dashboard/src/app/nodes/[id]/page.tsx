@@ -296,6 +296,8 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
         setNode((prev) => applyNodeStatusToDetail(prev, payload).node);
         if (payload.status === "ONLINE") {
           void loadRealNode(true);
+        } else if (inFlightRef.current) {
+          trailingRefreshRequestedRef.current = true;
         }
       }
     });
