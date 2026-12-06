@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -20,7 +21,202 @@ import (
 var (
 	driverOnce sync.Once
 	wsRegex    = regexp.MustCompile(`\s+`)
+
+	mockEventsBaseTime = time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)
+
+	reSeverityParam  = regexp.MustCompile(`severity = \$(\d+)`)
+	reNodeIDParam    = regexp.MustCompile(`node_id = \$(\d+)`)
+	reGatewayIDParam = regexp.MustCompile(`gateway_id = \$(\d+)`)
+	reAckStatusParam = regexp.MustCompile(`ack_status = \$(\d+)`)
+	reFromParam      = regexp.MustCompile(`coalesce\(observed_at, ingested_at\) >= \$(\d+)`)
+	reToParam        = regexp.MustCompile(`coalesce\(observed_at, ingested_at\) <= \$(\d+)`)
+	reCursorParam    = regexp.MustCompile(`id < \$(\d+)`)
+	reLimitParam     = regexp.MustCompile(`limit \$(\d+)`)
 )
+
+type mockOver50Event struct {
+	id         int64
+	gatewayID  string
+	nodeID     int64
+	severity   string
+	ackStatus  string
+	observedAt *time.Time
+	ingestedAt time.Time
+}
+
+func (e mockOver50Event) effectiveTime() time.Time {
+	if e.observedAt != nil {
+		return e.observedAt.UTC()
+	}
+	return e.ingestedAt.UTC()
+}
+
+// buildMockOver50Events returns a deterministic 120-event dataset ordered by id DESC (1120..1001):
+//   - 40 events within 1h of mockEventsBaseTime (IDs 1120..1081, [base-40m, base-1m])
+//   - 45 events between 1h and 24h (IDs 1080..1036, [base-20h20m, base-2h]) -> 85 total within 24h
+//   - 35 events between 24h and 30d (IDs 1035..1001, [base-638h, base-26h]) -> 120 total across 30d
+//
+// Every 5th event in each bucket has NULL observed_at to verify COALESCE(observed_at, ingested_at).
+func buildMockOver50Events() []mockOver50Event {
+	events := make([]mockOver50Event, 0, 120)
+
+	for i := 0; i < 40; i++ {
+		ts := mockEventsBaseTime.Add(-time.Duration(i+1) * time.Minute)
+		var obs *time.Time
+		ing := ts
+		if i%5 != 0 {
+			t := ts
+			obs = &t
+			ing = ts.Add(time.Second)
+		}
+		events = append(events, mockOver50Event{
+			id:         int64(1120 - i),
+			gatewayID:  "gw01",
+			nodeID:     2,
+			severity:   "P1_HIGH",
+			ackStatus:  "UNACKNOWLEDGED",
+			observedAt: obs,
+			ingestedAt: ing,
+		})
+	}
+
+	for i := 0; i < 45; i++ {
+		ts := mockEventsBaseTime.Add(-2*time.Hour - time.Duration(i)*25*time.Minute)
+		var obs *time.Time
+		ing := ts
+		if i%5 != 0 {
+			t := ts
+			obs = &t
+			ing = ts.Add(time.Second)
+		}
+		events = append(events, mockOver50Event{
+			id:         int64(1080 - i),
+			gatewayID:  "gw01",
+			nodeID:     2,
+			severity:   "P1_HIGH",
+			ackStatus:  "UNACKNOWLEDGED",
+			observedAt: obs,
+			ingestedAt: ing,
+		})
+	}
+
+	for i := 0; i < 35; i++ {
+		ts := mockEventsBaseTime.Add(-time.Duration(26+i*18) * time.Hour)
+		var obs *time.Time
+		ing := ts
+		if i%5 != 0 {
+			t := ts
+			obs = &t
+			ing = ts.Add(time.Second)
+		}
+		events = append(events, mockOver50Event{
+			id:         int64(1035 - i),
+			gatewayID:  "gw01",
+			nodeID:     2,
+			severity:   "P1_HIGH",
+			ackStatus:  "UNACKNOWLEDGED",
+			observedAt: obs,
+			ingestedAt: ing,
+		})
+	}
+
+	return events
+}
+
+func extractArg(q string, re *regexp.Regexp, args []driver.Value) (driver.Value, bool, error) {
+	m := re.FindStringSubmatch(q)
+	if len(m) != 2 {
+		return nil, false, nil
+	}
+	idx, err := strconv.Atoi(m[1])
+	if err != nil || idx < 1 || idx > len(args) {
+		return nil, false, fmt.Errorf("invalid placeholder index %s for args len %d", m[1], len(args))
+	}
+	return args[idx-1], true, nil
+}
+
+func filterMockOver50Events(q string, args []driver.Value, includeCursor bool) ([]mockOver50Event, int, error) {
+	sevVal, hasSev, err := extractArg(q, reSeverityParam, args)
+	if err != nil {
+		return nil, 0, err
+	}
+	nodeVal, hasNode, err := extractArg(q, reNodeIDParam, args)
+	if err != nil {
+		return nil, 0, err
+	}
+	gwVal, hasGw, err := extractArg(q, reGatewayIDParam, args)
+	if err != nil {
+		return nil, 0, err
+	}
+	ackVal, hasAck, err := extractArg(q, reAckStatusParam, args)
+	if err != nil {
+		return nil, 0, err
+	}
+	fromVal, hasFrom, err := extractArg(q, reFromParam, args)
+	if err != nil {
+		return nil, 0, err
+	}
+	toVal, hasTo, err := extractArg(q, reToParam, args)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	var cursorID int64
+	hasCursor := false
+	if includeCursor {
+		curVal, ok, err := extractArg(q, reCursorParam, args)
+		if err != nil {
+			return nil, 0, err
+		}
+		if ok {
+			cursorID = curVal.(int64)
+			hasCursor = true
+		}
+	}
+
+	limit := -1
+	if limVal, ok, err := extractArg(q, reLimitParam, args); err != nil {
+		return nil, 0, err
+	} else if ok {
+		limit = int(limVal.(int64))
+	}
+
+	all := buildMockOver50Events()
+	matched := make([]mockOver50Event, 0, len(all))
+	for _, ev := range all {
+		if hasSev && ev.severity != sevVal.(string) {
+			continue
+		}
+		if hasNode && ev.nodeID != nodeVal.(int64) {
+			continue
+		}
+		if hasGw && ev.gatewayID != gwVal.(string) {
+			continue
+		}
+		if hasAck && ev.ackStatus != ackVal.(string) {
+			continue
+		}
+		eff := ev.effectiveTime()
+		if hasFrom {
+			fromTime := fromVal.(time.Time).UTC()
+			if eff.Before(fromTime) {
+				continue
+			}
+		}
+		if hasTo {
+			toTime := toVal.(time.Time).UTC()
+			if eff.After(toTime) {
+				continue
+			}
+		}
+		if hasCursor && ev.id >= cursorID {
+			continue
+		}
+		matched = append(matched, ev)
+	}
+
+	return matched, limit, nil
+}
 
 type mockDriver struct{}
 
@@ -366,9 +562,68 @@ func (s *mockStmt) Query(args []driver.Value) (driver.Rows, error) {
 		}, nil
 	}
 
+	if strings.Contains(q, "select count(*) from events") {
+		if strings.Contains(q, "id <") || strings.Contains(q, "limit") {
+			return nil, fmt.Errorf("COUNT query must not contain cursor or limit: %s", s.query)
+		}
+		if state == "events_empty" {
+			return &mockRows{
+				columns: []string{"count"},
+				rows:    [][]driver.Value{{int64(0)}},
+			}, nil
+		}
+		if state == "events_over_50_time_filtered" {
+			matched, _, err := filterMockOver50Events(q, args, false)
+			if err != nil {
+				return nil, err
+			}
+			return &mockRows{
+				columns: []string{"count"},
+				rows:    [][]driver.Value{{int64(len(matched))}},
+			}, nil
+		}
+		return &mockRows{
+			columns: []string{"count"},
+			rows:    [][]driver.Value{{int64(2)}},
+		}, nil
+	}
+
 	if strings.Contains(q, "from events") && strings.Contains(q, "order by id desc limit") {
 		if state == "events_empty" {
 			return &mockRows{columns: []string{"id"}, rows: nil}, nil
+		}
+		if state == "events_over_50_time_filtered" {
+			matched, limit, err := filterMockOver50Events(q, args, true)
+			if err != nil {
+				return nil, err
+			}
+			if limit >= 0 && len(matched) > limit {
+				matched = matched[:limit]
+			}
+			rows := make([][]driver.Value, 0, len(matched))
+			for _, ev := range matched {
+				var obsVal driver.Value
+				if ev.observedAt != nil {
+					obsVal = *ev.observedAt
+				}
+				seqStr := strconv.FormatInt(ev.id, 10)
+				rows = append(rows, []driver.Value{
+					ev.id, fmt.Sprintf("%s:550e8400-e29b-41d4-a716-446655440000:%s", ev.gatewayID, seqStr),
+					ev.gatewayID, "550e8400-e29b-41d4-a716-446655440000", seqStr, ev.nodeID,
+					ev.id, int64(ev.id % 256), int64(1), ev.severity, obsVal, "gateway_utc",
+					"123456789", false, true, ev.id, int64(1), int64(100),
+					[]byte("test-matching-hash-32-bytes!!!"), ev.ingestedAt, ev.ackStatus, nil, nil,
+				})
+			}
+			return &mockRows{
+				columns: []string{
+					"id", "event_id", "gateway_id", "gateway_epoch", "event_seq", "node_id",
+					"superframe_seq", "seq_num", "schedule_version", "severity", "observed_at", "observed_time_source",
+					"radio_rx_monotonic_us", "buffered", "radio_ack_sent", "event_ref", "event_code", "event_value",
+					"raw_payload_sha256", "ingested_at", "ack_status", "acknowledged_at", "acknowledged_by",
+				},
+				rows: rows,
+			}, nil
 		}
 		now := time.Now().UTC()
 		return &mockRows{

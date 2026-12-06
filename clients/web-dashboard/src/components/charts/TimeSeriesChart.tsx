@@ -17,6 +17,7 @@ interface TimeSeriesChartProps {
   title?: string;
   description?: string;
   data: TimeSeriesPoint[];
+  totalCount?: number;
   unit?: string;
   height?: number;
   emptyMessage?: string;
@@ -26,6 +27,7 @@ export function TimeSeriesChart({
   title = "Biểu đồ biến thiên sự kiện cảm biến",
   description = "Theo dõi chuỗi giá trị cảm biến theo thời gian từ các bản tin UP_EVENT",
   data = [],
+  totalCount,
   unit = "",
   height = 240,
   emptyMessage = "Chưa có dữ liệu sự kiện nào được ghi nhận cho thiết bị này.",
@@ -67,6 +69,13 @@ export function TimeSeriesChart({
       total: sortedData.length,
     };
   }, [sortedData]);
+
+  const effectiveTotal =
+    typeof totalCount === "number" && totalCount >= 0 ? totalCount : stats.total;
+  const eventCountBadge =
+    effectiveTotal > stats.total
+      ? `Hiển thị ${stats.total} / ${effectiveTotal} sự kiện gần nhất`
+      : `${effectiveTotal} sự kiện`;
 
   // Chart Dimensions
   const svgWidth = 800;
@@ -179,7 +188,7 @@ export function TimeSeriesChart({
               </strong>
             </div>
             <div className="px-2.5 py-1 rounded bg-interactive/10 border border-interactive/20 text-interactive font-medium">
-              <span>{stats.total} sự kiện</span>
+              <span>{eventCountBadge}</span>
             </div>
           </div>
         )}

@@ -266,14 +266,17 @@ func TestListNodeHealth_Success(t *testing.T) {
 func TestListAlerts_Table(t *testing.T) {
 	nodeIDValid := uint8(2)
 	nodeIDInvalid := uint8(0)
+	fromLater := time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)
+	toEarlier := time.Date(2026, 11, 8, 11, 0, 0, 0, time.UTC)
 
 	tests := []struct {
-		name       string
-		state      string
-		filter     domain.AlertFilter
-		wantErr    bool
-		wantCount  int
-		wantCursor bool
+		name           string
+		state          string
+		filter         domain.AlertFilter
+		wantErr        bool
+		wantCount      int
+		wantTotalCount int64
+		wantCursor     bool
 	}{
 		{
 			name:  "positive default list",
@@ -281,9 +284,10 @@ func TestListAlerts_Table(t *testing.T) {
 			filter: domain.AlertFilter{
 				Limit: 50,
 			},
-			wantErr:    false,
-			wantCount:  2,
-			wantCursor: false, // 2 items with limit 50 -> next_cursor == nil
+			wantErr:        false,
+			wantCount:      2,
+			wantTotalCount: 2,
+			wantCursor:     false, // 2 items with limit 50 -> next_cursor == nil
 		},
 		{
 			name:  "positive filtered by severity and node_id",
@@ -295,9 +299,10 @@ func TestListAlerts_Table(t *testing.T) {
 				GatewayID: "gw01",
 				AckStatus: "UNACKNOWLEDGED",
 			},
-			wantErr:    false,
-			wantCount:  2,
-			wantCursor: false,
+			wantErr:        false,
+			wantCount:      2,
+			wantTotalCount: 2,
+			wantCursor:     false,
 		},
 		{
 			name:  "empty list when no events",
@@ -305,9 +310,10 @@ func TestListAlerts_Table(t *testing.T) {
 			filter: domain.AlertFilter{
 				Limit: 50,
 			},
-			wantErr:    false,
-			wantCount:  0,
-			wantCursor: false,
+			wantErr:        false,
+			wantCount:      0,
+			wantTotalCount: 0,
+			wantCursor:     false,
 		},
 		{
 			name:  "invalid limit negative",
@@ -350,15 +356,25 @@ func TestListAlerts_Table(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:  "invalid from after to",
+			state: "events_ok",
+			filter: domain.AlertFilter{
+				From: &fromLater,
+				To:   &toEarlier,
+			},
+			wantErr: true,
+		},
+		{
 			name:  "valid decimal cursor",
 			state: "events_ok",
 			filter: domain.AlertFilter{
 				Cursor: "105",
 				Limit:  1,
 			},
-			wantErr:    false,
-			wantCount:  1,
-			wantCursor: true, // 2 items returned, limit=1 -> items[0], nextCursor = "102"
+			wantErr:        false,
+			wantCount:      1,
+			wantTotalCount: 2,
+			wantCursor:     true, // 2 items returned, limit=1 -> items[0], nextCursor = "102"
 		},
 	}
 
@@ -372,16 +388,167 @@ func TestListAlerts_Table(t *testing.T) {
 				t.Fatalf("ListAlerts() error = %v, wantErr %v", err, tc.wantErr)
 			}
 			if err != nil {
+				if !errors.Is(err, storage.ErrInvalidAlertFilter) {
+					t.Errorf("expected ErrInvalidAlertFilter, got %v", err)
+				}
 				return
 			}
 			if len(page.Items) != tc.wantCount {
 				t.Errorf("expected %d items, got %d", tc.wantCount, len(page.Items))
+			}
+			if page.TotalCount != tc.wantTotalCount {
+				t.Errorf("expected TotalCount %d, got %d", tc.wantTotalCount, page.TotalCount)
 			}
 			if (page.NextCursor != nil) != tc.wantCursor {
 				t.Errorf("expected NextCursor != nil to be %v, got %v", tc.wantCursor, page.NextCursor)
 			}
 		})
 	}
+}
+
+func TestListAlerts_TimeRangeAndTotalCountOver50(t *testing.T) {
+	db := initMockDB("events_over_50_time_filtered")
+	repo := storage.NewPostgresEventStorage(db)
+	nodeID := uint8(2)
+
+	t.Run("all time with limit 50 returns 50 items and TotalCount 120", func(t *testing.T) {
+		page, err := repo.ListAlerts(context.Background(), domain.AlertFilter{
+			NodeID:    &nodeID,
+			GatewayID: "gw01",
+			Limit:     50,
+		})
+		if err != nil {
+			t.Fatalf("ListAlerts() unexpected error: %v", err)
+		}
+		if len(page.Items) != 50 {
+			t.Errorf("expected 50 items, got %d", len(page.Items))
+		}
+		if page.NextCursor == nil {
+			t.Fatalf("expected non-nil NextCursor when total exceeds limit")
+		}
+		if page.TotalCount != 120 {
+			t.Errorf("expected TotalCount 120, got %d", page.TotalCount)
+		}
+
+		// Page 2 with cursor MUST keep TotalCount cursor-independent (still 120)
+		page2, err := repo.ListAlerts(context.Background(), domain.AlertFilter{
+			NodeID:    &nodeID,
+			GatewayID: "gw01",
+			Limit:     50,
+			Cursor:    *page.NextCursor,
+		})
+		if err != nil {
+			t.Fatalf("ListAlerts() page 2 unexpected error: %v", err)
+		}
+		if len(page2.Items) != 50 {
+			t.Errorf("expected 50 items on page 2, got %d", len(page2.Items))
+		}
+		if page2.NextCursor == nil {
+			t.Errorf("expected non-nil NextCursor on page 2")
+		}
+		if page2.TotalCount != 120 {
+			t.Errorf("expected cursor-independent TotalCount 120 on page 2, got %d", page2.TotalCount)
+		}
+	})
+
+	t.Run("from 24h ago returns 50 items and TotalCount 85", func(t *testing.T) {
+		from24h := mockEventsBaseTime.Add(-24 * time.Hour)
+		page, err := repo.ListAlerts(context.Background(), domain.AlertFilter{
+			NodeID:    &nodeID,
+			GatewayID: "gw01",
+			Limit:     50,
+			From:      &from24h,
+		})
+		if err != nil {
+			t.Fatalf("ListAlerts() unexpected error: %v", err)
+		}
+		if len(page.Items) != 50 {
+			t.Errorf("expected 50 items, got %d", len(page.Items))
+		}
+		if page.NextCursor == nil {
+			t.Errorf("expected non-nil NextCursor when 85 items match limit 50")
+		}
+		if page.TotalCount != 85 {
+			t.Errorf("expected TotalCount 85, got %d", page.TotalCount)
+		}
+	})
+
+	t.Run("from 1h ago returns 40 items, nil NextCursor, and TotalCount 40", func(t *testing.T) {
+		from1h := mockEventsBaseTime.Add(-1 * time.Hour)
+		page, err := repo.ListAlerts(context.Background(), domain.AlertFilter{
+			NodeID:    &nodeID,
+			GatewayID: "gw01",
+			Limit:     50,
+			From:      &from1h,
+		})
+		if err != nil {
+			t.Fatalf("ListAlerts() unexpected error: %v", err)
+		}
+		if len(page.Items) != 40 {
+			t.Errorf("expected 40 items, got %d", len(page.Items))
+		}
+		if page.NextCursor != nil {
+			t.Errorf("expected nil NextCursor, got %v", *page.NextCursor)
+		}
+		if page.TotalCount != 40 {
+			t.Errorf("expected TotalCount 40, got %d", page.TotalCount)
+		}
+	})
+
+	t.Run("bounded from..to window returns accurate TotalCount including NULL observed_at fallback", func(t *testing.T) {
+		from24h := mockEventsBaseTime.Add(-24 * time.Hour)
+		to1h := mockEventsBaseTime.Add(-1 * time.Hour)
+		page, err := repo.ListAlerts(context.Background(), domain.AlertFilter{
+			NodeID:    &nodeID,
+			GatewayID: "gw01",
+			Limit:     50,
+			From:      &from24h,
+			To:        &to1h,
+		})
+		if err != nil {
+			t.Fatalf("ListAlerts() unexpected error: %v", err)
+		}
+		if len(page.Items) != 45 {
+			t.Errorf("expected 45 items, got %d", len(page.Items))
+		}
+		if page.NextCursor != nil {
+			t.Errorf("expected nil NextCursor, got %v", *page.NextCursor)
+		}
+		if page.TotalCount != 45 {
+			t.Errorf("expected TotalCount 45, got %d", page.TotalCount)
+		}
+		nullObservedCount := 0
+		for _, item := range page.Items {
+			if item.TriggeredAt == nil {
+				nullObservedCount++
+			}
+		}
+		if nullObservedCount == 0 {
+			t.Errorf("expected at least one event with NULL observed_at matched via ingested_at fallback")
+		}
+	})
+
+	t.Run("empty future window returns 0 items and TotalCount 0", func(t *testing.T) {
+		fromFuture := mockEventsBaseTime.Add(1 * time.Hour)
+		page, err := repo.ListAlerts(context.Background(), domain.AlertFilter{
+			NodeID:    &nodeID,
+			GatewayID: "gw01",
+			Limit:     50,
+			From:      &fromFuture,
+		})
+		if err != nil {
+			t.Fatalf("ListAlerts() unexpected error: %v", err)
+		}
+		if len(page.Items) != 0 {
+			t.Errorf("expected 0 items, got %d", len(page.Items))
+		}
+		if page.NextCursor != nil {
+			t.Errorf("expected nil NextCursor, got %v", *page.NextCursor)
+		}
+		if page.TotalCount != 0 {
+			t.Errorf("expected TotalCount 0, got %d", page.TotalCount)
+		}
+	})
 }
 
 func TestAcknowledgeAlert_Table(t *testing.T) {

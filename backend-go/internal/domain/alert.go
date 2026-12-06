@@ -38,6 +38,7 @@ type AlertView struct {
 type AlertPage struct {
 	Items      []AlertView `json:"items"`
 	NextCursor *string     `json:"next_cursor"`
+	TotalCount int64       `json:"total_count"`
 }
 
 // AlertFilter defines the query parameters for filtering and cursor-paginating alerts.
@@ -48,6 +49,8 @@ type AlertFilter struct {
 	NodeID    *uint8
 	GatewayID string
 	AckStatus string
+	From      *time.Time
+	To        *time.Time
 }
 
 // Validate validates filter constraints according to OpenAPI specification.
@@ -71,6 +74,9 @@ func (f *AlertFilter) Validate() error {
 		default:
 			return errors.New("invalid ack_status enum")
 		}
+	}
+	if f.From != nil && f.To != nil && f.From.After(*f.To) {
+		return errors.New("from must be less than or equal to to")
 	}
 	return nil
 }

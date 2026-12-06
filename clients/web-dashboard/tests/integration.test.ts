@@ -2,7 +2,12 @@ import { test, describe, beforeEach, mock } from "node:test";
 import assert from "node:assert/strict";
 import { login, getWsTicket } from "../src/lib/api/auth.ts";
 import { getNodes, getNode } from "../src/lib/api/nodes.ts";
-import { getAlerts, acknowledgeAlert } from "../src/lib/api/alerts.ts";
+import {
+  getAlerts,
+  acknowledgeAlert,
+  resolveAlertTimeRangeFrom,
+  formatAlertCountLabel,
+} from "../src/lib/api/alerts.ts";
 import { getGatewayStatus, getChannels, getGateways } from "../src/lib/api/gateways.ts";
 import { provisionDevice } from "../src/lib/api/provisioning.ts";
 import { getUsers, getUser, createUser } from "../src/lib/api/users.ts";
@@ -151,6 +156,89 @@ describe("Web Integration Services & Realtime Contracts", () => {
 
     const acked = await acknowledgeAlert("101", "operator");
     assert.strictEqual(acked.ack_status, "ACKNOWLEDGED");
+  });
+
+  test("GET /api/v1/alerts forwards from/to query params, omits when absent, and parses total_count", async () => {
+    const capturedUrls: string[] = [];
+    let capturedSignal: AbortSignal | null | undefined;
+    const fiftyItems = Array.from({ length: 50 }, (_, idx) => ({
+      alert_id: String(1000 - idx),
+      node_id: 12,
+      gateway_id: "GW-01",
+      event_ref: idx + 1,
+      event_code: 1,
+      event_value: 1,
+      severity: "P1_HIGH",
+      triggered_at: "2026-11-08T03:00:00Z",
+      received_at: "2026-11-08T03:00:01Z",
+      ack_status: "UNACKNOWLEDGED",
+      acked_at: null,
+    }));
+
+    globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      capturedUrls.push(String(input));
+      capturedSignal = init?.signal;
+      return new Response(
+        JSON.stringify({
+          items: fiftyItems,
+          next_cursor: "951",
+          total_count: 195,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+
+    const ac = new AbortController();
+    const withRange = await getAlerts(
+      {
+        node_id: 12,
+        gateway_id: "GW-01",
+        limit: 50,
+        from: "2026-11-07T03:00:00.000Z",
+        to: "2026-11-08T03:00:00.000Z",
+      },
+      { signal: ac.signal }
+    );
+    assert.strictEqual(withRange.items.length, 50);
+    assert.strictEqual(withRange.total_count, 195);
+    assert.strictEqual(withRange.next_cursor, "951");
+    assert.strictEqual(capturedSignal, ac.signal);
+
+    const parsedWithRange = new URL(capturedUrls[0]);
+    assert.strictEqual(parsedWithRange.searchParams.get("from"), "2026-11-07T03:00:00.000Z");
+    assert.strictEqual(parsedWithRange.searchParams.get("to"), "2026-11-08T03:00:00.000Z");
+    assert.strictEqual(parsedWithRange.searchParams.get("limit"), "50");
+
+    await getAlerts({ node_id: 12, limit: 50 });
+    const parsedWithoutRange = new URL(capturedUrls[1]);
+    assert.strictEqual(parsedWithoutRange.searchParams.has("from"), false);
+    assert.strictEqual(parsedWithoutRange.searchParams.has("to"), false);
+  });
+
+  test("resolveAlertTimeRangeFrom computes exact UTC ISO bounds for all presets", () => {
+    const fixedNow = new Date("2026-11-08T15:30:45.500Z");
+    const expectedTodayStart = new Date(fixedNow);
+    expectedTodayStart.setHours(0, 0, 0, 0);
+
+    assert.strictEqual(resolveAlertTimeRangeFrom("all", fixedNow), undefined);
+    assert.strictEqual(resolveAlertTimeRangeFrom("1h", fixedNow), "2026-11-08T14:30:45.500Z");
+    assert.strictEqual(resolveAlertTimeRangeFrom("4h", fixedNow), "2026-11-08T11:30:45.500Z");
+    assert.strictEqual(resolveAlertTimeRangeFrom("8h", fixedNow), "2026-11-08T07:30:45.500Z");
+    assert.strictEqual(resolveAlertTimeRangeFrom("12h", fixedNow), "2026-11-08T03:30:45.500Z");
+    assert.strictEqual(resolveAlertTimeRangeFrom("24h", fixedNow), "2026-11-07T15:30:45.500Z");
+    assert.strictEqual(resolveAlertTimeRangeFrom("today", fixedNow), expectedTodayStart.toISOString());
+    assert.strictEqual(resolveAlertTimeRangeFrom("7d", fixedNow), "2026-11-01T15:30:45.500Z");
+    assert.strictEqual(resolveAlertTimeRangeFrom("30d", fixedNow), "2026-10-09T15:30:45.500Z");
+    assert.strictEqual(resolveAlertTimeRangeFrom("unknown-preset", fixedNow), undefined);
+  });
+
+  test("formatAlertCountLabel formats truncated and exact event counts", () => {
+    assert.strictEqual(
+      formatAlertCountLabel(50, 195),
+      "Hiển thị 50 / 195 sự kiện gần nhất"
+    );
+    assert.strictEqual(formatAlertCountLabel(12, 12), "12 sự kiện");
+    assert.strictEqual(formatAlertCountLabel(0, 0), "0 sự kiện");
   });
 
   test("POST /api/v1/devices/provision submits key registration payload", async () => {

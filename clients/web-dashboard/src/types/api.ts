@@ -303,6 +303,10 @@ export interface PageResponse<T> {
   next_cursor: string | null;
 }
 
+export interface AlertPageResponse extends PageResponse<Alert> {
+  total_count?: number;
+}
+
 // ==========================================
 // 10. ADMIN RF Test-Mode Contracts (Issue #491)
 // ==========================================

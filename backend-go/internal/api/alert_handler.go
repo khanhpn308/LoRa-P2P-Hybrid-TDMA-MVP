@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/auth"
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/domain"
@@ -158,6 +159,33 @@ func (h *AlertHandler) handleListAlerts(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
+	var fromPtr *time.Time
+	if fromStr := query.Get("from"); fromStr != "" {
+		parsed, err := time.Parse(time.RFC3339, fromStr)
+		if err != nil {
+			writeError(w, http.StatusUnprocessableEntity, "INVALID_FROM", "from must be a valid RFC3339 date-time string")
+			return
+		}
+		t := parsed.UTC()
+		fromPtr = &t
+	}
+
+	var toPtr *time.Time
+	if toStr := query.Get("to"); toStr != "" {
+		parsed, err := time.Parse(time.RFC3339, toStr)
+		if err != nil {
+			writeError(w, http.StatusUnprocessableEntity, "INVALID_TO", "to must be a valid RFC3339 date-time string")
+			return
+		}
+		t := parsed.UTC()
+		toPtr = &t
+	}
+
+	if fromPtr != nil && toPtr != nil && fromPtr.After(*toPtr) {
+		writeError(w, http.StatusUnprocessableEntity, "INVALID_TIME_RANGE", "from must be less than or equal to to")
+		return
+	}
+
 	filter := domain.AlertFilter{
 		Cursor:    cursor,
 		Limit:     limit,
@@ -165,6 +193,8 @@ func (h *AlertHandler) handleListAlerts(w http.ResponseWriter, r *http.Request) 
 		NodeID:    nodeIDPtr,
 		GatewayID: gatewayID,
 		AckStatus: ackStatus,
+		From:      fromPtr,
+		To:        toPtr,
 	}
 
 	page, err := h.repo.ListAlerts(r.Context(), filter)
