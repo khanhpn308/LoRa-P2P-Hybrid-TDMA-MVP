@@ -74,7 +74,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             return EXIT_ERROR
 
     if args.role == "node":
-        config = provision_node.config_from_args(args)
+        try:
+            config = provision_node.config_from_args(args)
+        except (ProvisioningError, ValueError, OSError) as exc:
+            logger.error("Node flash & provisioning configuration failed: %s", exc)
+            return EXIT_ERROR
         return provision_node.run_provisioning(config)
 
     logger.error("Unsupported provisioning role: %s", args.role)

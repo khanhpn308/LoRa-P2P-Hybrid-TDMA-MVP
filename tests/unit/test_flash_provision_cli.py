@@ -32,9 +32,23 @@ _GATEWAY_SCP_ENV_KEYS = (
     "GATEWAY_CERT_DIR",
 )
 
+_NODE_PROVISION_ENV_KEYS = (
+    "PROVISION_BACKEND_URL",
+    "PROVISION_TOKEN",
+    "PROVISION_USERNAME",
+    "PROVISION_PASSWORD",
+    "PROVISION_NETWORK_ID",
+    "PROVISION_PORT",
+    "ESPPORT",
+    "PROVISION_BUILD_DIR",
+    "PROVISION_FIRMWARE_BIN",
+    "PROVISION_ENV_FILE",
+)
+
 
 def _clean_env() -> dict[str, str]:
-    return {k: v for k, v in os.environ.items() if k not in _GATEWAY_SCP_ENV_KEYS}
+    blocked = set(_GATEWAY_SCP_ENV_KEYS) | set(_NODE_PROVISION_ENV_KEYS)
+    return {k: v for k, v in os.environ.items() if k not in blocked}
 
 
 def _make_prebuilt_build(root: Path, app_name: str) -> Path:
@@ -232,8 +246,123 @@ class TestUnifiedFlashProvisionCLI(unittest.TestCase):
                 text=True,
                 timeout=15,
                 check=False,
+                env=_clean_env(),
             )
             self.assertEqual(proc.returncode, 0, f"Subprocess failed for {args}: {proc.stderr}\n{proc.stdout}")
+
+    def test_executable_shebang_invocation_and_short_flags(self):
+        self.assertTrue(os.access(SCRIPT_PATH, os.X_OK), f"{SCRIPT_PATH} must have executable permission (+x)")
+
+        proc_help = subprocess.run(
+            [str(SCRIPT_PATH), "node", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+            env=_clean_env(),
+        )
+        self.assertEqual(proc_help.returncode, 0, proc_help.stderr)
+        for flag in ("-p", "-b", "-u", "-n", "-e", "--password-stdin", "--allow-insecure-http"):
+            self.assertIn(flag, proc_help.stdout)
+        self.assertNotIn("--password ", proc_help.stdout)
+
+        parser = build_parser()
+        parsed = parser.parse_args(
+            [
+                "node",
+                "-p",
+                "/dev/ttyUSB0",
+                "-b",
+                "firmware/sensor_node/build",
+                "-u",
+                "admin_user",
+                "-n",
+                "2",
+                "-e",
+                ".env.provision",
+                "--dry-run",
+            ]
+        )
+        self.assertEqual(parsed.port, "/dev/ttyUSB0")
+        self.assertEqual(parsed.build_dir, Path("firmware/sensor_node/build"))
+        self.assertEqual(parsed.username, "admin_user")
+        self.assertEqual(parsed.network_id, 2)
+        self.assertEqual(parsed.env_file, Path(".env.provision"))
+
+    def test_node_dry_run_with_env_file_and_direct_executable_no_secret_leak(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            build_dir = _make_prebuilt_build(root, "sensor_node.bin")
+            env_file = root / ".env.provision"
+            env_file.write_text(
+                "\n".join(
+                    [
+                        "PROVISION_BACKEND_URL=https://backend.example.invalid",
+                        "PROVISION_USERNAME=admin_user",
+                        "PROVISION_PASSWORD=REPLACE_SUBPROC_SECRET_PASS",
+                        "PROVISION_NETWORK_ID=3",
+                        f"PROVISION_BUILD_DIR={build_dir}",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            os.chmod(env_file, 0o600)
+
+            # In-process test ensuring subprocess.run (idf.py/esptool) is never called
+            with (
+                patch.dict(os.environ, _clean_env(), clear=True),
+                patch("tools.provisioning.provision_node.subprocess.run") as mock_node_run,
+            ):
+                rc = flash_provision_main(
+                    ["node", "-e", str(env_file), "--dry-run", "--mock-backend", "--mac", "001122334455"]
+                )
+            self.assertEqual(rc, EXIT_SUCCESS)
+            mock_node_run.assert_not_called()
+
+            # Direct executable subprocess test confirming zero secret disclosure
+            proc = subprocess.run(
+                [
+                    str(SCRIPT_PATH),
+                    "node",
+                    "-e",
+                    str(env_file),
+                    "--dry-run",
+                    "--mock-backend",
+                    "--mac",
+                    "001122334455",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+                env=_clean_env(),
+            )
+            self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
+            combined = proc.stdout + proc.stderr
+            self.assertNotIn("REPLACE_SUBPROC_SECRET_PASS", combined)
+            self.assertNotIn("idf.py", combined)
+
+    def test_node_invalid_env_file_fails_closed_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            bad_env = root / "bad.env"
+            bad_env.write_text("UNALLOWED_KEY=123\n", encoding="utf-8")
+
+            real_env = root / "real.env"
+            real_env.write_text("PROVISION_USERNAME=admin\n", encoding="utf-8")
+            sym_env = root / "sym.env"
+            sym_env.symlink_to(real_env)
+
+            with patch.dict(os.environ, _clean_env(), clear=True):
+                self.assertEqual(
+                    flash_provision_main(["node", "-e", str(bad_env), "--dry-run", "--mock-backend"]),
+                    EXIT_ERROR,
+                )
+                self.assertEqual(
+                    flash_provision_main(["node", "-e", str(sym_env), "--dry-run", "--mock-backend"]),
+                    EXIT_ERROR,
+                )
 
 
 if __name__ == "__main__":

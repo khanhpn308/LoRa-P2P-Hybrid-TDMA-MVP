@@ -13,7 +13,10 @@ Automates the provisioning workflow for ESP32 Sensor Nodes:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+import getpass
+import ipaddress
 import json
 import logging
 import os
@@ -28,6 +31,7 @@ import tempfile
 import time
 from typing import Any, Optional
 import urllib.error
+import urllib.parse
 import urllib.request
 
 try:
@@ -87,6 +91,28 @@ ALLOWED_BEFORE_MODES = frozenset(
     {"default_reset", "default-reset", "usb_reset", "no_reset", "no_reset_no_sync"}
 )
 ALLOWED_AFTER_MODES = frozenset({"hard_reset", "hard-reset", "soft_reset", "no_reset", "no_reset_stub"})
+
+DEFAULT_BACKEND_URL = "http://localhost:8080"
+DEFAULT_NETWORK_ID = 1
+MAX_ENV_FILE_BYTES = 65536
+MAX_BEARER_TOKEN_LEN = 8192
+MAX_BACKEND_RESPONSE_BYTES = 65536
+ENV_KEY_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]*$")
+ALLOWED_ENV_FILE_KEYS = frozenset(
+    {
+        "PROVISION_BACKEND_URL",
+        "PROVISION_TOKEN",
+        "PROVISION_USERNAME",
+        "PROVISION_PASSWORD",
+        "PROVISION_NETWORK_ID",
+        "PROVISION_PORT",
+        "ESPPORT",
+        "PROVISION_BUILD_DIR",
+        "PROVISION_FIRMWARE_BIN",
+    }
+)
+_SAFE_ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_SAFE_ROLE_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 
 @dataclass(frozen=True)
@@ -615,6 +641,418 @@ def find_esptool_path(custom_path: Optional[str] = None) -> str:
     raise ProvisioningError("esptool.py not found in PATH or ~/.espressif virtualenvs")
 
 
+def _scrub_secret(text: str, *secrets_to_scrub: Optional[str]) -> str:
+    """Remove raw and repr-escaped occurrences of secret material from error text."""
+    sanitized = text
+    variants: list[str] = []
+    for secret in secrets_to_scrub:
+        if not secret:
+            continue
+        candidates = (
+            secret,
+            repr(secret)[1:-1],
+            repr(secret.encode("utf-8", errors="replace"))[2:-1],
+        )
+        for cand in candidates:
+            if cand and cand not in variants:
+                variants.append(cand)
+    variants.sort(key=len, reverse=True)
+    for variant in variants:
+        sanitized = sanitized.replace(variant, "[REDACTED]")
+    return sanitized
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail closed on all HTTP 3xx redirects to protect credentials and keys."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Optional[urllib.request.Request]:
+        if fp is not None:
+            try:
+                fp.close()
+            except OSError:
+                pass
+        raise ProvisioningError(
+            f"Refusing to follow HTTP {code} redirect to protect credentials and keys."
+        )
+
+    def http_error_302(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+    ) -> Any:
+        return self.redirect_request(req, fp, code, msg, headers, "")
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _urlopen_no_redirect(req: urllib.request.Request, timeout: float) -> Any:
+    """Execute an HTTP(S) request without following any HTTP 3xx redirects."""
+    return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
+
+
+def _validate_bearer_token(token: Any, label: str = "Bearer token") -> str:
+    """Validate Bearer token fail-closed against control chars, whitespace, non-ASCII, and excessive length."""
+    if not isinstance(token, str):
+        raise ProvisioningError(f"Invalid {label}: must be a non-empty printable ASCII string.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in token):
+        raise ProvisioningError(f"Invalid {label}: control characters are not allowed.")
+    clean = token.strip()
+    if not clean or len(clean) > MAX_BEARER_TOKEN_LEN:
+        raise ProvisioningError(
+            f"Invalid {label}: length must be between 1 and {MAX_BEARER_TOKEN_LEN} characters."
+        )
+    if not all(33 <= ord(ch) <= 126 for ch in clean):
+        raise ProvisioningError(
+            f"Invalid {label}: must contain only printable non-whitespace ASCII characters."
+        )
+    return clean
+
+
+def _read_bounded_response(
+    stream: Any,
+    max_bytes: int = MAX_BACKEND_RESPONSE_BYTES,
+    label: str = "Backend response",
+) -> bytes:
+    """Read an HTTP response or error stream up to max_bytes fail-closed."""
+    raw = stream.read(max_bytes + 1)
+    if not isinstance(raw, (bytes, bytearray)):
+        raise ProvisioningError(f"{label} returned unexpected non-bytes payload.")
+    if len(raw) > max_bytes:
+        raise ProvisioningError(f"{label} exceeded maximum allowed size ({max_bytes} bytes).")
+    return bytes(raw)
+
+
+def _is_loopback_host(hostname: str) -> bool:
+    """Return True if hostname resolves lexically to localhost or a loopback IP."""
+    lower_host = hostname.lower()
+    if lower_host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(lower_host).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_backend_url(
+    backend_url: str,
+    *,
+    allow_insecure_http: bool = False,
+    require_https_for_credentials: bool = True,
+) -> str:
+    """Validate Backend URL fail-closed against non-HTTP(S) schemes, embedded credentials, and cleartext HTTP."""
+    if not isinstance(backend_url, str):
+        raise ProvisioningError("Backend URL must be a non-empty string.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in backend_url):
+        raise ProvisioningError("Invalid Backend URL: control characters are not allowed.")
+    clean_url = backend_url.strip()
+    if not clean_url:
+        raise ProvisioningError("Backend URL cannot be empty.")
+
+    parsed = urllib.parse.urlparse(clean_url)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ProvisioningError(
+            f"Unsupported Backend URL scheme '{parsed.scheme}': only 'http' and 'https' are allowed."
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise ProvisioningError("Backend URL must not contain embedded username or password credentials.")
+
+    hostname = parsed.hostname
+    if not hostname:
+        raise ProvisioningError("Invalid Backend URL: missing hostname.")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ProvisioningError("Invalid Backend URL: invalid port number.") from exc
+    if parsed.params or parsed.query or parsed.fragment:
+        raise ProvisioningError("Invalid Backend URL: query parameters and fragments are not allowed.")
+
+    if scheme == "http" and require_https_for_credentials and not _is_loopback_host(hostname):
+        if not allow_insecure_http:
+            raise ProvisioningError(
+                f"Refusing to send credentials or device keys over non-loopback http:// host '{hostname}'. "
+                "Use https:// or pass --allow-insecure-http explicitly."
+            )
+        logger.warning(
+            "Sending credentials or device keys over non-loopback http:// host '%s' (--allow-insecure-http).",
+            hostname,
+        )
+
+    return clean_url.rstrip("/")
+
+
+def _extract_safe_error_code(raw_body: bytes, secret: Optional[str] = None) -> Optional[str]:
+    """Extract only an allowlisted short error code from a JSON error body without exposing raw content."""
+    if not raw_body:
+        return None
+    try:
+        parsed = json.loads(raw_body.decode("utf-8", errors="replace"))
+    except (ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    code = parsed.get("code")
+    if isinstance(code, str) and _SAFE_ERROR_CODE_RE.fullmatch(code):
+        if secret and secret in code:
+            return None
+        return code
+    return None
+
+
+def login_with_backend(
+    backend_url: str,
+    username: str, password: str,
+    *,
+    allow_insecure_http: bool = False,
+    max_retries: int = 3,
+    timeout: float = 10.0,
+) -> str:
+    """Authenticate against Backend POST /api/v1/auth/login and return a short-lived Bearer token."""
+    clean_url = validate_backend_url(
+        backend_url,
+        allow_insecure_http=allow_insecure_http,
+        require_https_for_credentials=True,
+    )
+    if not isinstance(username, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in username):
+        raise ProvisioningError("Invalid Backend login username: must be a string without control characters.")
+    clean_username = username.strip()
+    if not (1 <= len(clean_username) <= 64):
+        raise ProvisioningError("Invalid Backend login username: length must be between 1 and 64 characters.")
+
+    if not isinstance(password, str) or not password or len(password) > 128:
+        raise ProvisioningError("Invalid Backend login password: must be a non-empty string (<= 128 chars).")
+    if any(ch in password for ch in ("\x00", "\r", "\n")):
+        raise ProvisioningError("Invalid Backend login password: NUL and newline characters are not allowed.")
+    if not isinstance(max_retries, int) or isinstance(max_retries, bool) or max_retries < 1:
+        raise ProvisioningError("max_retries must be a positive integer.")
+
+    endpoint = f"{clean_url}/api/v1/auth/login"
+    payload_buf = bytearray(
+        json.dumps({"username": clean_username, "password": password}).encode("utf-8")
+    )
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    raw_token: Optional[str] = None
+    last_error_summary = "unknown error"
+
+    try:
+        for attempt in range(1, max_retries + 1):
+            try:
+                req = urllib.request.Request(endpoint, data=bytes(payload_buf), headers=headers, method="POST")
+                with _urlopen_no_redirect(req, timeout=timeout) as resp:
+                    resp_bytes = _read_bounded_response(resp, label="Backend login response")
+                try:
+                    data = json.loads(resp_bytes.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise ProvisioningError(
+                        f"Invalid login response from Backend at {endpoint}: malformed JSON."
+                    ) from exc
+                if not isinstance(data, dict):
+                    raise ProvisioningError(
+                        f"Invalid login response from Backend at {endpoint}: expected JSON object."
+                    )
+                token_type = data.get("token_type")
+                if token_type is not None and (
+                    not isinstance(token_type, str) or token_type.strip().lower() != "bearer"
+                ):
+                    raise ProvisioningError(
+                        "Backend login response returned unsupported token_type (expected Bearer)."
+                    )
+                raw_token = _validate_bearer_token(
+                    data.get("access_token"),
+                    label="Backend access_token",
+                )
+                raw_role = data.get("role")
+                safe_role = (
+                    raw_role
+                    if isinstance(raw_role, str) and _SAFE_ROLE_RE.fullmatch(raw_role)
+                    else "unknown"
+                )
+                logger.info(
+                    "Authenticated with Backend at %s as user '%s' (role=%s).",
+                    endpoint,
+                    clean_username,
+                    safe_role,
+                )
+                return raw_token
+
+            except urllib.error.HTTPError as exc:
+                try:
+                    raw_err = _read_bounded_response(exc, label="Backend login error response")
+                except (OSError, ProvisioningError):
+                    raw_err = b""
+                finally:
+                    exc.close()
+                if 300 <= exc.code <= 399:
+                    raise ProvisioningError(
+                        f"Refusing to follow HTTP {exc.code} redirect to protect credentials and keys."
+                    ) from exc
+                err_code = _extract_safe_error_code(raw_err, password)
+                code_suffix = f" (code={err_code})" if err_code else ""
+
+                if exc.code in (400, 401, 403):
+                    reason_hint = (
+                        "invalid credentials or inactive account"
+                        if exc.code == 401
+                        else "authentication rejected"
+                    )
+                    logger.error("Backend login failed at %s (HTTP %d)%s.", endpoint, exc.code, code_suffix)
+                    raise ProvisioningError(
+                        f"Backend login failed with HTTP {exc.code}: {reason_hint}{code_suffix}."
+                    ) from exc
+
+                if 500 <= exc.code <= 599:
+                    logger.warning(
+                        "Backend login transient HTTP %d error on attempt %d/%d%s.",
+                        exc.code,
+                        attempt,
+                        max_retries,
+                        code_suffix,
+                    )
+                    last_error_summary = f"HTTP {exc.code}{code_suffix}"
+                else:
+                    logger.error("Backend login failed at %s (HTTP %d)%s.", endpoint, exc.code, code_suffix)
+                    raise ProvisioningError(
+                        f"Backend login failed with HTTP {exc.code}{code_suffix}."
+                    ) from exc
+
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                safe_exc = _scrub_secret(str(exc), password)
+                logger.warning(
+                    "Network failure during Backend login on attempt %d/%d to %s: %s",
+                    attempt,
+                    max_retries,
+                    endpoint,
+                    safe_exc,
+                )
+                last_error_summary = safe_exc
+
+            if attempt < max_retries:
+                backoff_sec = 0.5 * (2 ** (attempt - 1))
+                logger.info("Retrying Backend login in %.1f seconds...", backoff_sec)
+                time.sleep(backoff_sec)
+
+        raise ProvisioningError(f"Backend login failed after {max_retries} attempts: {last_error_summary}")
+    finally:
+        zeroize_memory(payload_buf)
+        raw_token = None
+        password = ""
+
+
+def load_provision_env_file(env_file: Path) -> dict[str, str]:
+    """Load an allowlisted local KEY=VALUE env file fail-closed without shell expansion."""
+    if not isinstance(env_file, (str, os.PathLike)):
+        raise ProvisioningError("Invalid --env-file path.")
+    env_path = Path(env_file)
+    raw = str(env_path)
+    if not raw or not raw.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ProvisioningError("Invalid --env-file path: empty or contains forbidden control characters.")
+    if raw.startswith("-") or env_path.name.startswith("-"):
+        raise ProvisioningError(f"Invalid --env-file path '{env_path.name}': leading '-' is not allowed.")
+    if ".." in env_path.parts:
+        raise ProvisioningError("Invalid --env-file path: parent traversal '..' is not allowed.")
+    if env_path.is_symlink():
+        raise ProvisioningError(f"Invalid --env-file '{env_path.name}': symlinks are not allowed.")
+
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    try:
+        fd = os.open(str(env_path), flags)
+    except OSError as exc:
+        raise ProvisioningError(
+            f"Failed to open --env-file '{env_path.name}': {exc.strerror or exc}."
+        ) from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ProvisioningError(f"Invalid --env-file '{env_path.name}': must be a regular file.")
+        if st.st_size > MAX_ENV_FILE_BYTES:
+            raise ProvisioningError(
+                f"Invalid --env-file '{env_path.name}': exceeds maximum size of {MAX_ENV_FILE_BYTES} bytes."
+            )
+        chunks: list[bytes] = []
+        total_read = 0
+        while True:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break
+            total_read += len(chunk)
+            if total_read > MAX_ENV_FILE_BYTES:
+                raise ProvisioningError(
+                    f"Invalid --env-file '{env_path.name}': exceeds maximum size of {MAX_ENV_FILE_BYTES} bytes."
+                )
+            chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+    finally:
+        os.close(fd)
+
+    try:
+        content = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ProvisioningError(f"Invalid --env-file '{env_path.name}': file must be valid UTF-8.") from exc
+
+    parsed: dict[str, str] = {}
+    for lineno, line in enumerate(content.splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "=" not in line:
+            raise ProvisioningError(
+                f"Malformed line {lineno} in env file '{env_path.name}': expected KEY=VALUE."
+            )
+        raw_key, raw_val = line.split("=", 1)
+        key = raw_key.strip()
+        if len(key) > 64 or not ENV_KEY_PATTERN.fullmatch(key):
+            raise ProvisioningError(
+                f"Invalid key syntax on line {lineno} in env file '{env_path.name}'."
+            )
+        if key not in ALLOWED_ENV_FILE_KEYS:
+            raise ProvisioningError(
+                f"Disallowed key on line {lineno} in env file '{env_path.name}'."
+            )
+        val_trimmed = raw_val.strip()
+        if len(val_trimmed) >= 2 and val_trimmed[0] == val_trimmed[-1] and val_trimmed[0] in ("'", '"'):
+            val = val_trimmed[1:-1]
+        else:
+            val = val_trimmed
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in val):
+            raise ProvisioningError(
+                f"Invalid control character in value for key '{key}' on line {lineno} in env file '{env_path.name}'."
+            )
+        parsed[key] = val
+
+    if (st.st_mode & 0o077) != 0 and any(
+        parsed.get(secret_key) for secret_key in ("PROVISION_TOKEN", "PROVISION_PASSWORD")
+    ):
+        logger.warning(
+            "Env file '%s' has permissive permissions (%03o); recommend chmod 600.",
+            env_path.name,
+            stat.S_IMODE(st.st_mode),
+        )
+
+    return parsed
+
+
 def register_device_with_backend(
     backend_url: str,
     network_id: int,
@@ -653,7 +1091,16 @@ def register_device_with_backend(
         else:
             raise ProvisioningError(f"Mock Backend error: HTTP {mock_status}")
 
-    endpoint = f"{backend_url.rstrip('/')}/api/v1/devices/provision"
+    clean_url = validate_backend_url(
+        backend_url,
+        allow_insecure_http=True,
+        require_https_for_credentials=False,
+    )
+    clean_token: Optional[str] = None
+    if token is not None:
+        clean_token = _validate_bearer_token(token, label="Backend Bearer token")
+
+    endpoint = f"{clean_url}/api/v1/devices/provision"
     payload = {
         "network_id": network_id,
         "device_mac": clean_mac,
@@ -661,25 +1108,35 @@ def register_device_with_backend(
         "generation": generation,
         "initial_join_counter": initial_join_counter,
     }
-    payload_bytes = json.dumps(payload).encode("utf-8")
+    payload_buf = bytearray(json.dumps(payload).encode("utf-8"))
 
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
     }
-    if token:
-        headers["Authorization"] = f"Bearer {token.strip()}"
+    if clean_token is not None:
+        headers["Authorization"] = f"Bearer {clean_token}"
 
     logger.info("Registering device MAC=%s with Backend at %s", clean_mac, endpoint)
 
     last_error: Optional[Exception] = None
 
-    for attempt in range(1, max_retries + 1):
-        try:
-            req = urllib.request.Request(endpoint, data=payload_bytes, headers=headers, method="POST")
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                resp_bytes = resp.read()
-                data = json.loads(resp_bytes.decode("utf-8"))
+    try:
+        for attempt in range(1, max_retries + 1):
+            try:
+                req = urllib.request.Request(endpoint, data=bytes(payload_buf), headers=headers, method="POST")
+                with _urlopen_no_redirect(req, timeout=timeout) as resp:
+                    resp_bytes = _read_bounded_response(resp, label="Backend registration response")
+                try:
+                    data = json.loads(resp_bytes.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise ProvisioningError(
+                        f"Invalid registration response from Backend at {endpoint}: malformed JSON."
+                    ) from exc
+                if not isinstance(data, dict):
+                    raise ProvisioningError(
+                        f"Invalid registration response from Backend at {endpoint}: expected JSON object."
+                    )
                 logger.info(
                     "Backend registered device successfully: MAC=%s network_id=%d generation=%d status=%s",
                     data.get("device_mac", clean_mac),
@@ -689,64 +1146,89 @@ def register_device_with_backend(
                 )
                 return data
 
-        except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")
-            if exc.code == 409:
-                logger.error(
-                    "Backend rejected registration: Device MAC %s already provisioned (HTTP 409 Conflict). Aborting flash.",
-                    clean_mac,
+            except urllib.error.HTTPError as exc:
+                try:
+                    raw_err = _read_bounded_response(exc, label="Backend registration error response")
+                    err_body = _scrub_secret(
+                        raw_err.decode("utf-8", errors="replace"),
+                        clean_token,
+                        token,
+                        clean_k_join,
+                    )
+                except ProvisioningError:
+                    err_body = f"[error body exceeded {MAX_BACKEND_RESPONSE_BYTES} bytes]"
+                except OSError:
+                    err_body = ""
+                finally:
+                    exc.close()
+
+                if 300 <= exc.code <= 399:
+                    raise ProvisioningError(
+                        f"Refusing to follow HTTP {exc.code} redirect to protect credentials and keys."
+                    ) from exc
+
+                if exc.code == 409:
+                    logger.error(
+                        "Backend rejected registration: Device MAC %s already provisioned (HTTP 409 Conflict). Aborting flash.",
+                        clean_mac,
+                    )
+                    raise DeviceAlreadyProvisionedError(
+                        f"Device MAC {clean_mac} is already provisioned in Backend (HTTP 409 Conflict): {err_body}"
+                    ) from exc
+
+                if 500 <= exc.code <= 599:
+                    logger.warning(
+                        "Backend HTTP %d error on attempt %d/%d: %s",
+                        exc.code,
+                        attempt,
+                        max_retries,
+                        err_body,
+                    )
+                    last_error = exc
+                else:
+                    logger.error("Backend rejected registration (HTTP %d): %s", exc.code, err_body)
+                    raise ProvisioningError(
+                        f"Backend rejected registration with status {exc.code}: {err_body}"
+                    ) from exc
+
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                safe_exc = _scrub_secret(str(exc), clean_token, token, clean_k_join)
+                logger.warning(
+                    "Network connection failure on attempt %d/%d to %s: %s",
+                    attempt,
+                    max_retries,
+                    endpoint,
+                    safe_exc,
                 )
-                raise DeviceAlreadyProvisionedError(
-                    f"Device MAC {clean_mac} is already provisioned in Backend (HTTP 409 Conflict): {err_body}"
-                ) from exc
+                last_error = exc
 
-            if exc.code in (400, 401, 403):
-                logger.error("Backend rejected registration (HTTP %d): %s", exc.code, err_body)
-                raise ProvisioningError(
-                    f"Backend rejected registration with status {exc.code}: {err_body}"
-                ) from exc
+            if attempt < max_retries:
+                backoff_sec = 0.5 * (2 ** (attempt - 1))
+                logger.info("Retrying registration in %.1f seconds...", backoff_sec)
+                time.sleep(backoff_sec)
 
-            # 5xx server errors can be retried
-            logger.warning(
-                "Backend HTTP %d error on attempt %d/%d: %s",
-                exc.code,
-                attempt,
-                max_retries,
-                err_body,
-            )
-            last_error = exc
-
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            logger.warning(
-                "Network connection failure on attempt %d/%d to %s: %s",
-                attempt,
-                max_retries,
-                endpoint,
-                exc,
-            )
-            last_error = exc
-
-        if attempt < max_retries:
-            backoff_sec = 0.5 * (2 ** (attempt - 1))
-            logger.info("Retrying registration in %.1f seconds...", backoff_sec)
-            time.sleep(backoff_sec)
-
-    raise ProvisioningError(f"Backend registration failed after {max_retries} attempts: {last_error}")
+        raise ProvisioningError(
+            f"Backend registration failed after {max_retries} attempts: "
+            f"{_scrub_secret(str(last_error), clean_token, token, clean_k_join)}"
+        )
+    finally:
+        zeroize_memory(payload_buf)
+        clean_token = None
 
 
 @dataclass
 class ProvisioningConfig:
     port: Optional[str]
     baud: int = 460800
-    backend_url: str = "http://localhost:8080"
-    token: Optional[str] = None
-    network_id: int = 1
+    backend_url: str = DEFAULT_BACKEND_URL
+    token: Optional[str] = field(default=None, repr=False)
+    network_id: int = DEFAULT_NETWORK_ID
     mac: Optional[str] = None
     firmware_bin: Optional[Path] = None
     firmware_offset: int = 0x10000
     nvs_partition_offset: int = 0x9000
     nvs_partition_size: int = DEFAULT_PARTITION_SIZE
-    k_beacon: Optional[str] = None
+    k_beacon: Optional[str] = field(default=None, repr=False)
     generation: int = 1
     initial_join_counter: int = 0
     dry_run: bool = False
@@ -763,6 +1245,11 @@ class ProvisioningConfig:
     partition_table_bin: Optional[Path] = None
     partition_table_offset: int = 0x8000
     force_reprovision: bool = False
+    username: Optional[str] = None
+    login_password: Optional[str] = field(default=None, repr=False)
+    password_stdin: bool = False
+    env_file: Optional[Path] = None
+    allow_insecure_http: bool = False
 
 
 def format_esptool_cmd(tool: str) -> list[str]:
@@ -967,12 +1454,40 @@ def flash_device(
     logger.info("Flashing completed successfully.")
 
 
+def resolve_login_password(config: ProvisioningConfig, username: str) -> str:
+    """Resolve Backend login password lazily without ever accepting a CLI --password flag."""
+    if config.password_stdin:
+        line = sys.stdin.readline()
+        secret = line.rstrip("\r\n")
+        if not secret:
+            raise ProvisioningError("No password provided on stdin (--password-stdin).")
+        return secret
+
+    if config.login_password:
+        return config.login_password
+
+    if sys.stdin.isatty():
+        secret = getpass.getpass(f"Backend password for '{username}': ")
+        if not secret:
+            raise ProvisioningError("Empty password entered.")
+        return secret
+
+    raise ProvisioningError(
+        "Backend login password required: set PROVISION_PASSWORD, use --password-stdin, "
+        "provide --token/PROVISION_TOKEN, or run in an interactive TTY."
+    )
+
+
 def run_provisioning(config: ProvisioningConfig) -> int:
     """Execute complete provisioning and flashing lifecycle with DEC-SEC-06 protection."""
     temp_dir_obj: Optional[tempfile.TemporaryDirectory] = None
     created_files: list[Path] = []
     k_join_raw: Optional[bytearray] = None
     k_beacon_raw: Optional[bytearray] = None
+    pwd_buf: Optional[bytearray] = None
+    token_buf: Optional[bytearray] = None
+    raw_pwd: Optional[str] = None
+    effective_token: Optional[str] = None
 
     try:
         # 0. Resolve and validate prebuilt full-flash images and --outdir fail-closed first
@@ -1067,7 +1582,34 @@ def run_provisioning(config: ProvisioningConfig) -> int:
             target_mac = read_chip_mac(clean_port, config.baud, config.esptool_path)
             logger.info("Successfully read chip eFuse MAC: %s", target_mac)
 
-        # 3. Generate CSPRNG Cryptographic Keys
+        # 3. Validate Backend URL & Lazily Resolve Bearer Token (only after DEC-SEC-06 confirms provisioning is needed)
+        validated_backend_url = config.backend_url
+        if not config.skip_backend and not config.mock_backend:
+            validated_backend_url = validate_backend_url(
+                config.backend_url,
+                allow_insecure_http=config.allow_insecure_http,
+                require_https_for_credentials=True,
+            )
+            if config.token is not None:
+                effective_token = _validate_bearer_token(config.token, label="Backend Bearer token")
+                token_buf = bytearray(effective_token.encode("utf-8"))
+            elif config.username and config.username.strip():
+                clean_user = config.username.strip()
+                raw_pwd = resolve_login_password(config, clean_user)
+                pwd_buf = bytearray(raw_pwd.encode("utf-8"))
+                effective_token = login_with_backend(
+                    validated_backend_url,
+                    clean_user,
+                    raw_pwd,
+                    allow_insecure_http=config.allow_insecure_http,
+                )
+                token_buf = bytearray(effective_token.encode("utf-8"))
+            elif config.password_stdin or config.login_password:
+                raise ProvisioningError("--username (or PROVISION_USERNAME) is required for Backend login.")
+            else:
+                effective_token = None
+
+        # 4. Generate CSPRNG Cryptographic Keys
         k_join_raw = generate_csprng_key_bytes()
         k_join_hex = bytes(k_join_raw).hex()
 
@@ -1086,23 +1628,23 @@ def run_provisioning(config: ProvisioningConfig) -> int:
             mask_secret(k_beacon_hex),
         )
 
-        # 4. Register Identity and K_JOIN with Backend
+        # 5. Register Identity and K_JOIN with Backend
         if not config.skip_backend:
             register_device_with_backend(
-                backend_url=config.backend_url,
+                backend_url=validated_backend_url,
                 network_id=config.network_id,
                 device_mac=target_mac,
                 k_join_hex=k_join_hex,
                 generation=config.generation,
                 initial_join_counter=config.initial_join_counter,
-                token=config.token,
+                token=effective_token,
                 mock_mode=config.mock_backend,
                 mock_status=config.mock_backend_status,
             )
         else:
             logger.info("[DRY-RUN] Backend registration skipped (--skip-backend).")
 
-        # 5. Prepare Workspace Directory for NVS Synthesis
+        # 6. Prepare Workspace Directory for NVS Synthesis
         if validated_outdir is not None:
             work_dir = validated_outdir
             work_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1120,7 +1662,7 @@ def run_provisioning(config: ProvisioningConfig) -> int:
             )
         created_files.extend([nvs_csv_path, nvs_bin_path])
 
-        # 6. Synthesize NVS Partition Binary (ESP-IDF v6.1 Format)
+        # 7. Synthesize NVS Partition Binary (ESP-IDF v6.1 Format)
         logger.info(
             "Synthesizing NVS partition (size=0x%x) to %s...",
             config.nvs_partition_size,
@@ -1143,7 +1685,7 @@ def run_provisioning(config: ProvisioningConfig) -> int:
             os.chmod(nvs_csv_path, 0o600)
         logger.info("NVS credentials binary partition created (%d bytes).", nvs_bin_path.stat().st_size)
 
-        # 7. Flash Device or Simulate Flash
+        # 8. Flash Device or Simulate Flash
         if config.dry_run:
             logger.info(
                 "[DRY-RUN] Flashing simulated: NVS partition (offset=0x%x, size=0x%x)",
@@ -1181,21 +1723,33 @@ def run_provisioning(config: ProvisioningConfig) -> int:
         return EXIT_SUCCESS
 
     except DeviceAlreadyProvisionedError as exc:
-        logger.error("PROVISIONING CONFLICT: %s", exc)
+        logger.error(
+            "PROVISIONING CONFLICT: %s",
+            _scrub_secret(str(exc), raw_pwd, effective_token, config.token, config.login_password),
+        )
         return EXIT_CONFLICT
 
     except Exception as exc:
-        logger.error("PROVISIONING FAILED: %s", exc)
+        logger.error(
+            "PROVISIONING FAILED: %s",
+            _scrub_secret(str(exc), raw_pwd, effective_token, config.token, config.login_password),
+        )
         return EXIT_ERROR
 
     finally:
-        # 8. Secure Memory Zeroization
+        # 9. Secure Memory Zeroization
         if k_join_raw is not None:
             zeroize_memory(k_join_raw)
         if k_beacon_raw is not None:
             zeroize_memory(k_beacon_raw)
+        if pwd_buf is not None:
+            zeroize_memory(pwd_buf)
+        if token_buf is not None:
+            zeroize_memory(token_buf)
+        raw_pwd = None
+        effective_token = None
 
-        # 9. Secure Disk Cleanup
+        # 10. Secure Disk Cleanup
         if not config.keep_artifacts:
             for file_path in created_files:
                 secure_wipe_file(file_path)
@@ -1208,10 +1762,34 @@ def run_provisioning(config: ProvisioningConfig) -> int:
             logger.info("Retaining generated provisioning artifacts in: %s", created_files)
 
 
+class _TrackExplicitAction(argparse.Action):
+    """Record explicitly provided CLI flags on namespace._explicit_cli_args while preserving defaults."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: Optional[str] = None,
+    ) -> None:
+        setattr(namespace, self.dest, values)
+        existing = getattr(namespace, "_explicit_cli_args", None)
+        explicit = set(existing) if existing is not None else set()
+        explicit.add(self.dest)
+        setattr(namespace, "_explicit_cli_args", explicit)
+
+
 def add_node_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     """Register Sensor Node flashing and NVS K_JOIN provisioning CLI arguments."""
     # Target Hardware Flashing
-    parser.add_argument("--port", type=str, default=None, help="Serial port path (e.g. /dev/ttyUSB0 or COM3)")
+    parser.add_argument(
+        "-p",
+        "--port",
+        action=_TrackExplicitAction,
+        type=str,
+        default=None,
+        help="Serial port path (e.g. /dev/ttyUSB0 or COM3; fallback: PROVISION_PORT / ESPPORT)",
+    )
     parser.add_argument("--baud", type=int, default=460800, help="Serial flashing baud rate")
     parser.add_argument(
         "--mac",
@@ -1220,7 +1798,9 @@ def add_node_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentPars
         help="Target 12-hex MAC address (if omitted, read from chip eFuse via esptool)",
     )
     parser.add_argument(
+        "-b",
         "--build-dir",
+        action=_TrackExplicitAction,
         type=Path,
         default=None,
         help="Path to prebuilt ESP-IDF build/ directory containing flasher_args.json (never runs idf.py build)",
@@ -1251,6 +1831,7 @@ def add_node_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentPars
     )
     parser.add_argument(
         "--firmware-bin",
+        action=_TrackExplicitAction,
         type=Path,
         default=None,
         help="Optional path to compiled sensor_node.bin to flash alongside credentials",
@@ -1280,16 +1861,56 @@ def add_node_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentPars
     )
 
     # Backend REST API Parameters
-    parser.add_argument("--backend-url", type=str, default="http://localhost:8080", help="Backend base URL")
+    parser.add_argument(
+        "--backend-url",
+        action=_TrackExplicitAction,
+        type=str,
+        default=DEFAULT_BACKEND_URL,
+        help="Backend base URL (fallback: PROVISION_BACKEND_URL)",
+    )
     parser.add_argument(
         "--token",
         "--api-key",
         dest="token",
+        action=_TrackExplicitAction,
         type=str,
         default=None,
-        help="Bearer token for Backend POST /api/v1/devices/provision",
+        help="Bearer token for Backend POST /api/v1/devices/provision (fallback: PROVISION_TOKEN)",
     )
-    parser.add_argument("--network-id", type=int, default=1, help="Target LoRa network identifier")
+    parser.add_argument(
+        "-u",
+        "--username",
+        action=_TrackExplicitAction,
+        type=str,
+        default=None,
+        help="Backend login username for automatic POST /api/v1/auth/login when --token is omitted",
+    )
+    parser.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="Read Backend login password from stdin (single line) when auto-login is needed",
+    )
+    parser.add_argument(
+        "--allow-insecure-http",
+        action="store_true",
+        help="Explicitly allow sending credentials and device keys over non-loopback http:// (NOT recommended)",
+    )
+    parser.add_argument(
+        "-n",
+        "--network-id",
+        action=_TrackExplicitAction,
+        type=int,
+        default=DEFAULT_NETWORK_ID,
+        help="Target LoRa network identifier (fallback: PROVISION_NETWORK_ID)",
+    )
+    parser.add_argument(
+        "-e",
+        "--env-file",
+        action=_TrackExplicitAction,
+        type=Path,
+        default=None,
+        help="Path to local gitignored env file (e.g. .env.provision) with allowlisted PROVISION_* / ESPPORT keys",
+    )
     parser.add_argument("--generation", type=int, default=1, help="Initial key generation counter")
     parser.add_argument(
         "--initial-join-counter",
@@ -1361,16 +1982,159 @@ def build_parser() -> argparse.ArgumentParser:
     return add_node_arguments(parser)
 
 
-def config_from_args(args: argparse.Namespace) -> ProvisioningConfig:
-    """Convert parsed CLI namespace into ProvisioningConfig."""
+def _nonempty_str(val: Optional[str]) -> Optional[str]:
+    if isinstance(val, str):
+        stripped = val.strip()
+        if stripped:
+            return stripped
+    return None
+
+
+def _nonempty_secret(val: Optional[str]) -> Optional[str]:
+    if isinstance(val, str) and val != "":
+        return val
+    return None
+
+
+def _parse_network_id(raw_value: Any, source_label: str) -> int:
+    if isinstance(raw_value, int) and not isinstance(raw_value, bool):
+        parsed = raw_value
+    elif isinstance(raw_value, str):
+        try:
+            parsed = int(raw_value.strip(), 10)
+        except ValueError as exc:
+            raise ProvisioningError(
+                f"Invalid network_id from {source_label}: must be a positive base-10 integer."
+            ) from exc
+    else:
+        raise ProvisioningError(f"Invalid network_id from {source_label}: must be a positive integer.")
+    if parsed < 1:
+        raise ProvisioningError(f"Invalid network_id from {source_label}: must be >= 1.")
+    return parsed
+
+
+def config_from_args(
+    args: argparse.Namespace,
+    environ: Optional[Mapping[str, str]] = None,
+) -> ProvisioningConfig:
+    """Convert parsed CLI namespace into ProvisioningConfig with precedence CLI > env > --env-file > default."""
+    env = os.environ if environ is None else environ
+    explicit = getattr(args, "_explicit_cli_args", None)
+
+    def _cli_provided(dest: str) -> bool:
+        if explicit is not None:
+            return dest in explicit
+        val = getattr(args, dest, None)
+        if val is None:
+            return False
+        if dest == "backend_url":
+            return val != DEFAULT_BACKEND_URL
+        if dest == "network_id":
+            return val != DEFAULT_NETWORK_ID
+        return True
+
+    # Resolve --env-file (CLI > PROVISION_ENV_FILE > None)
+    resolved_env_file: Optional[Path] = None
+    if _cli_provided("env_file"):
+        cli_env_file = getattr(args, "env_file", None)
+        if cli_env_file is not None:
+            resolved_env_file = Path(cli_env_file)
+    else:
+        env_file_from_env = _nonempty_str(env.get("PROVISION_ENV_FILE"))
+        if env_file_from_env is not None:
+            resolved_env_file = Path(env_file_from_env)
+
+    env_file_values: dict[str, str] = (
+        load_provision_env_file(resolved_env_file) if resolved_env_file is not None else {}
+    )
+
+    # port: CLI > PROVISION_PORT > ESPPORT > env-file PROVISION_PORT > env-file ESPPORT > None
+    if _cli_provided("port"):
+        resolved_port: Optional[str] = getattr(args, "port", None)
+    else:
+        resolved_port = (
+            _nonempty_str(env.get("PROVISION_PORT"))
+            or _nonempty_str(env.get("ESPPORT"))
+            or _nonempty_str(env_file_values.get("PROVISION_PORT"))
+            or _nonempty_str(env_file_values.get("ESPPORT"))
+        )
+
+    # backend_url: CLI > PROVISION_BACKEND_URL > env-file PROVISION_BACKEND_URL > DEFAULT_BACKEND_URL
+    if _cli_provided("backend_url"):
+        resolved_backend_url: str = getattr(args, "backend_url")
+    else:
+        resolved_backend_url = (
+            _nonempty_str(env.get("PROVISION_BACKEND_URL"))
+            or _nonempty_str(env_file_values.get("PROVISION_BACKEND_URL"))
+            or DEFAULT_BACKEND_URL
+        )
+
+    # token: CLI > PROVISION_TOKEN > env-file PROVISION_TOKEN > None
+    if _cli_provided("token"):
+        resolved_token: Optional[str] = getattr(args, "token", None)
+    else:
+        resolved_token = (
+            _nonempty_secret(env.get("PROVISION_TOKEN"))
+            or _nonempty_secret(env_file_values.get("PROVISION_TOKEN"))
+        )
+
+    # username: CLI > PROVISION_USERNAME > env-file PROVISION_USERNAME > None
+    if _cli_provided("username"):
+        resolved_username: Optional[str] = getattr(args, "username", None)
+    else:
+        resolved_username = (
+            _nonempty_str(env.get("PROVISION_USERNAME"))
+            or _nonempty_str(env_file_values.get("PROVISION_USERNAME"))
+        )
+
+    # login_password: env PROVISION_PASSWORD > env-file PROVISION_PASSWORD > None (no CLI flag)
+    resolved_login_password = (
+        _nonempty_secret(env.get("PROVISION_PASSWORD"))
+        or _nonempty_secret(env_file_values.get("PROVISION_PASSWORD"))
+    )
+
+    # network_id: CLI > PROVISION_NETWORK_ID > env-file PROVISION_NETWORK_ID > DEFAULT_NETWORK_ID
+    if _cli_provided("network_id"):
+        resolved_network_id = _parse_network_id(getattr(args, "network_id"), "--network-id")
+    elif _nonempty_str(env.get("PROVISION_NETWORK_ID")) is not None:
+        resolved_network_id = _parse_network_id(env.get("PROVISION_NETWORK_ID"), "PROVISION_NETWORK_ID")
+    elif _nonempty_str(env_file_values.get("PROVISION_NETWORK_ID")) is not None:
+        resolved_network_id = _parse_network_id(
+            env_file_values.get("PROVISION_NETWORK_ID"), "--env-file PROVISION_NETWORK_ID"
+        )
+    else:
+        resolved_network_id = DEFAULT_NETWORK_ID
+
+    # build_dir: CLI > PROVISION_BUILD_DIR > env-file PROVISION_BUILD_DIR > None
+    if _cli_provided("build_dir"):
+        cli_build_dir = getattr(args, "build_dir", None)
+        resolved_build_dir: Optional[Path] = Path(cli_build_dir) if cli_build_dir is not None else None
+    else:
+        bd_str = (
+            _nonempty_str(env.get("PROVISION_BUILD_DIR"))
+            or _nonempty_str(env_file_values.get("PROVISION_BUILD_DIR"))
+        )
+        resolved_build_dir = Path(bd_str) if bd_str is not None else None
+
+    # firmware_bin: CLI > PROVISION_FIRMWARE_BIN > env-file PROVISION_FIRMWARE_BIN > None
+    if _cli_provided("firmware_bin"):
+        cli_fw_bin = getattr(args, "firmware_bin", None)
+        resolved_firmware_bin: Optional[Path] = Path(cli_fw_bin) if cli_fw_bin is not None else None
+    else:
+        fw_str = (
+            _nonempty_str(env.get("PROVISION_FIRMWARE_BIN"))
+            or _nonempty_str(env_file_values.get("PROVISION_FIRMWARE_BIN"))
+        )
+        resolved_firmware_bin = Path(fw_str) if fw_str is not None else None
+
     return ProvisioningConfig(
-        port=args.port,
+        port=resolved_port,
         baud=args.baud,
-        backend_url=args.backend_url,
-        token=args.token,
-        network_id=args.network_id,
+        backend_url=resolved_backend_url,
+        token=resolved_token,
+        network_id=resolved_network_id,
         mac=args.mac,
-        firmware_bin=args.firmware_bin,
+        firmware_bin=resolved_firmware_bin,
         firmware_offset=args.firmware_offset,
         nvs_partition_offset=args.nvs_partition_offset,
         nvs_partition_size=args.nvs_partition_size,
@@ -1385,19 +2149,29 @@ def config_from_args(args: argparse.Namespace) -> ProvisioningConfig:
         keep_artifacts=args.keep_artifacts,
         nvs_gen_tool=args.nvs_gen_tool,
         esptool_path=args.esptool_path,
-        build_dir=args.build_dir,
+        build_dir=resolved_build_dir,
         bootloader_bin=args.bootloader_bin,
         bootloader_offset=args.bootloader_offset,
         partition_table_bin=args.partition_table_bin,
         partition_table_offset=args.partition_table_offset,
         force_reprovision=args.force_reprovision,
+        username=resolved_username,
+        login_password=resolved_login_password,
+        password_stdin=bool(getattr(args, "password_stdin", False)),
+        env_file=resolved_env_file,
+        allow_insecure_http=bool(getattr(args, "allow_insecure_http", False)),
     )
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return run_provisioning(config_from_args(args))
+    try:
+        config = config_from_args(args)
+    except (ProvisioningError, ValueError, OSError) as exc:
+        logger.error("PROVISIONING CONFIGURATION FAILED: %s", exc)
+        return EXIT_ERROR
+    return run_provisioning(config)
 
 
 if __name__ == "__main__":

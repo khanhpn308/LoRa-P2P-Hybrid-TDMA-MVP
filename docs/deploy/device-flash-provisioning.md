@@ -88,58 +88,110 @@ See [`docs/deploy/gateway-mtls-provisioning.md`](gateway-mtls-provisioning.md) f
 
 ## 4. Sensor Node Workflow (`node`)
 
+`tools/provisioning/flash_provision.py` is executable (`+x`), supports short flags (`-p`, `-b`, `-u`, `-n`, `-e`), environment variables, an allowlisted gitignored `--env-file`, and lazy automatic Backend login (`POST /api/v1/auth/login`) so a single command handles blank-node provisioning and repeat firmware upgrades without manual `curl`/`jq` steps.
+
 ### 4.1 Dry-Run Verification (Offline, No USB Hardware)
 
 ```bash
-python3 tools/provisioning/flash_provision.py node \
+./tools/provisioning/flash_provision.py node \
   --dry-run \
   --mock-backend \
   --mac 001122334455 \
-  --build-dir firmware/sensor_node/build
+  -b firmware/sensor_node/build
 ```
 
-### 4.2 Factory Flash & Provisioning (Blank/Erased Node)
+### 4.2 Concise 1-Command Workflows
+
+#### Option A: One-Time Local `.env.provision` (Recommended for Repeated Bench Flashing)
+
+`.gitignore` already ignores `.env.*` (except `.env.example`). Create a local `chmod 600` `.env.provision` file (**never commit credentials to Git**):
 
 ```bash
-export BACKEND_TOKEN="<ADMIN_BEARER_TOKEN>"
-
-python3 tools/provisioning/flash_provision.py node \
-  --port /dev/ttyUSB0 \
-  --build-dir firmware/sensor_node/build \
-  --backend-url "https://<BACKEND_HOST>" \
-  --token "$BACKEND_TOKEN" \
-  --network-id 1
+cat <<'EOF' > .env.provision
+PROVISION_BACKEND_URL=https://<BACKEND_HOST>
+PROVISION_USERNAME=<ADMIN_USER>
+PROVISION_PASSWORD=<ADMIN_PASSWORD>
+# Or use PROVISION_TOKEN=<ADMIN_BEARER_TOKEN> instead of username/password
+PROVISION_NETWORK_ID=1
+PROVISION_BUILD_DIR=firmware/sensor_node/build
+PROVISION_PORT=/dev/ttyUSB0
+EOF
+chmod 600 .env.provision
 ```
 
-Lifecycle on a blank node:
-1. Validates prebuilt firmware binaries (`--build-dir` or explicit `--bootloader-bin` + `--partition-table-bin` + `--firmware-bin`).
-2. Reads existing NVS partition via `esptool read_flash` into a `0700` temp directory (`0600` dump file), inspects it, then zeroizes and securely wipes the dump.
-3. Confirms NVS is blank/unprovisioned, reads factory eFuse MAC via `esptool read_mac`, generates 256-bit CSPRNG `K_JOIN` (and `K_BEACON` if omitted).
-4. Registers identity and `K_JOIN` with Backend (`POST /api/v1/devices/provision`); fails closed with exit code `2` on HTTP `409 Conflict`.
-5. Synthesizes `nvs_sec` (`0600`), flashes `bootloader + partition-table + nvs_sec + sensor_node.bin` in one sorted `esptool write_flash` call, then zeroizes key buffers and securely wipes temporary files.
+Then flash/provision with a single command (pass `-p` to override port on demand):
 
-### 4.3 Firmware Upgrade on an Already-Provisioned Node (`DEC-SEC-06`)
+```bash
+./tools/provisioning/flash_provision.py node -e .env.provision
+```
 
-Running the exact same command on a node that already has valid `nvs_sec`:
+#### Option B: Ad-Hoc 1-Command Workflow (Interactive Hidden Password Prompt)
+
+No `curl`/`jq`, no `--password` CLI flag (forbidden so secrets never enter shell history or `ps`), and no token echoed to terminal:
+
+```bash
+./tools/provisioning/flash_provision.py node \
+  -p /dev/ttyUSB0 \
+  -b firmware/sensor_node/build \
+  --backend-url "https://<BACKEND_HOST>" \
+  -u "<ADMIN_USER>"
+```
+
+When `--token` / `PROVISION_TOKEN` is omitted and the node actually needs provisioning, the CLI prompts silently via `getpass` on an interactive TTY (or reads a single line via `--password-stdin`, or uses `PROVISION_PASSWORD`), authenticates against `POST /api/v1/auth/login`, and passes the short-lived Bearer token directly to `POST /api/v1/devices/provision` before zeroizing memory buffers.
+
+#### Option C: Pre-Issued Bearer Token (`--token` / `PROVISION_TOKEN`)
+
+```bash
+export PROVISION_TOKEN="<ADMIN_BEARER_TOKEN>"
+
+./tools/provisioning/flash_provision.py node \
+  -p /dev/ttyUSB0 \
+  -b firmware/sensor_node/build \
+  --backend-url "https://<BACKEND_HOST>" \
+  -n 1
+```
+
+### 4.3 Precedence, Short Flags, Env Vars & Transport Security
+
+- **Configuration precedence:** `CLI flags > environment variables > --env-file > defaults`.
+  - Explicitly passing a CLI flag (even if its value matches the default, e.g. `-n 1` or `--backend-url http://localhost:8080`) always overrides env vars and `--env-file`.
+- **Short flags:** `-p` (`--port`), `-b` (`--build-dir`), `-u` (`--username`), `-n` (`--network-id`), `-e` (`--env-file`).
+- **Supported env vars & `--env-file` allowlist:**
+  - `PROVISION_BACKEND_URL`, `PROVISION_TOKEN`, `PROVISION_USERNAME`, `PROVISION_PASSWORD`, `PROVISION_NETWORK_ID`, `PROVISION_PORT` (takes precedence over `ESPPORT`), `ESPPORT`, `PROVISION_BUILD_DIR`, `PROVISION_FIRMWARE_BIN`.
+  - `PROVISION_ENV_FILE` (environment variable fallback when `-e` / `--env-file` is omitted).
+  - `--env-file` is fail-closed: rejects symlinks, parent traversal (`..`), leading-`-` filenames, malformed lines, non-allowlisted keys, and performs zero shell expansion.
+- **Fail-closed transport security for credentials & device keys:**
+  - Both Backend auto-login (`POST /api/v1/auth/login`) and device registration (`POST /api/v1/devices/provision`, carrying `--token` and `K_JOIN`) allow `https://` and loopback `http://` (`localhost`, `127.0.0.0/8`, `::1`).
+  - Sending credentials or `K_JOIN` over non-loopback `http://` is **rejected fail-closed** (before any password prompt) unless `--allow-insecure-http` is explicitly passed (emits a warning; not recommended). Embedded credentials in URLs (`https://user:pass@...`) and all HTTP `3xx` redirects are always rejected fail-closed.
+- **Blank-node lifecycle:**
+  1. Validates prebuilt firmware binaries (`-b` / `--build-dir` or explicit `--bootloader-bin` + `--partition-table-bin` + `--firmware-bin`).
+  2. Reads existing NVS partition via `esptool read_flash` into a `0700` temp directory (`0600` dump file), inspects it, then zeroizes and securely wipes the dump.
+  3. Confirms NVS is blank/unprovisioned, reads factory eFuse MAC via `esptool read_mac`, lazily resolves/acquires the Backend Bearer token (if needed), and generates 256-bit CSPRNG `K_JOIN` (and `K_BEACON` if omitted).
+  4. Registers identity and `K_JOIN` with Backend (`POST /api/v1/devices/provision`); fails closed with exit code `2` on HTTP `409 Conflict`.
+  5. Synthesizes `nvs_sec` (`0600`), flashes `bootloader + partition-table + nvs_sec + sensor_node.bin` in one sorted `esptool write_flash` call, then zeroizes all key/password/token buffers and securely wipes temporary files.
+
+### 4.4 Firmware Upgrade on an Already-Provisioned Node (`DEC-SEC-06`)
+
+Running the exact same 1-command invocation on a node that already has valid `nvs_sec`:
 - Detects valid `nvs_sec` (`has_valid_k_join=True`) during `read_flash` inspection.
 - Logs sanitized `device_mac` and `join_counter` (never raw keys).
-- **Skips** key generation, Backend registration, and NVS flashing (`0x9000` is NOT touched).
+- **Skips** password prompting (`getpass`), Backend login (`POST /api/v1/auth/login`), key generation, Backend registration, and NVS flashing (`0x9000` is NOT touched).
 - Flashes **only** the firmware segments (`0x1000`, `0x8000`, `0x10000`), preserving `K_JOIN` and monotonic `JOIN_COUNTER`.
 
-### 4.4 Explicit Re-Provisioning (`--force-reprovision`) & Fail-Closed Cases
+### 4.5 Explicit Re-Provisioning (`--force-reprovision`) & Fail-Closed Cases
 
-- If `esptool read_flash` fails or the NVS partition contains non-empty unrecognized/corrupt bytes, the tool **aborts fail-closed** before calling Backend or flashing.
+- If `esptool read_flash` fails or the NVS partition contains non-empty unrecognized/corrupt bytes, the tool **aborts fail-closed** before prompting, logging in, calling Backend, or flashing.
 - Only when `--force-reprovision` is explicitly passed will the tool bypass the `DEC-SEC-06` protection gate and overwrite `nvs_sec` (note: Backend still enforces conflict rules unless the device record is intentionally re-provisioned/rotated).
 
 ---
 
 ## 5. Verification Separation (Offline Unit Tests vs. HIL Bench)
 
-Offline CI and unit tests (`tests/unit/test_provision_node_tool.py`, `tests/unit/test_provision_gateway_tool.py`, `tests/unit/test_flash_provision_cli.py`) verify NVS synthesis/inspection, fail-closed validation, `DEC-SEC-01` / `DEC-SEC-06` logic, and mocked `esptool`/`scp` command construction. They do **not** prove physical UART/RF/HIL behavior.
+Offline CI and unit tests (`tests/unit/test_provision_node_tool.py`, `tests/unit/test_provision_gateway_tool.py`, `tests/unit/test_flash_provision_cli.py`) verify NVS synthesis/inspection, auto-login & URL transport validation, `--env-file` fail-closed parsing & precedence, `DEC-SEC-01` / `DEC-SEC-06` logic, and mocked `esptool`/`scp` command construction. They do **not** prove physical UART/RF/HIL behavior.
 
 ### HIL Bench Verification Checklist (Manual, Physical Hardware Required)
 
 - [ ] **Gateway Fresh Flash:** Flash prebuilt `gateway_master` + `nvs_tls` (via local certs and via parameterized `scp`) onto an erased ESP32-WROOM-32E; verify UART logs `Loaded mTLS credentials from NVS namespace 'nvs_tls'` and successful mTLS handshake to Mosquitto `mqtt-tls:8883`.
-- [ ] **Sensor Node Factory Flash:** Flash prebuilt `sensor_node` + `nvs_sec` onto an erased ESP32-WROOM-32E; verify Backend registration and UART boot showing valid `nvs_sec` load and LoRa Join attempt.
-- [ ] **Sensor Node Firmware Upgrade (`DEC-SEC-06`):** Re-run `flash_provision.py node --build-dir ... --port ...` on the already-provisioned node; verify CLI skips NVS overwrite, flashes firmware only, and UART confirms preserved `device_mac`, `K_JOIN`, and monotonic `join_counter`.
+- [ ] **Sensor Node 1-Command Factory Flash (Auto-Login):** Run `./tools/provisioning/flash_provision.py node -e .env.provision` (or `-p ... -b ... --backend-url https://<BACKEND_HOST> -u <ADMIN_USER>`) onto an erased ESP32-WROOM-32E; verify automatic `/api/v1/auth/login` + `/api/v1/devices/provision` registration without echoing password/token, and UART boot showing valid `nvs_sec` load and LoRa Join attempt.
+- [ ] **Sensor Node 1-Command Firmware Upgrade (`DEC-SEC-06`):** Re-run the exact same command on the already-provisioned node; verify CLI skips password prompt, Backend login, Backend registration, and NVS overwrite, flashes firmware only, and UART confirms preserved `device_mac`, `K_JOIN`, and monotonic `join_counter`.
 - [ ] **Sensor Node Force Re-Provision:** Verify `--force-reprovision` overwrites `nvs_sec` only when explicitly authorized.
