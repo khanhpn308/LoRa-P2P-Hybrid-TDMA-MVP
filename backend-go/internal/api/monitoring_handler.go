@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -508,25 +509,26 @@ func (h *MonitoringHandler) deleteNode(ctx context.Context, nodeID string) error
 }
 
 func (h *MonitoringHandler) deleteNodeWithGateway(ctx context.Context, nodeID string, gwIDHint string) error {
-	cleanedID := strings.TrimPrefix(strings.TrimSpace(nodeID), "N-")
+	trimmedNodeID := strings.TrimSpace(nodeID)
+	cleanedID := strings.TrimPrefix(trimmedNodeID, "N-")
 	numericID, errNum := strconv.Atoi(cleanedID)
 	var targetNodeID int
 	if errNum == nil && numericID >= 1 && numericID <= 254 {
 		targetNodeID = numericID
 	}
 
-	hexMAC := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(nodeID), ":", ""))
-
+	gwIDHint = strings.TrimSpace(gwIDHint)
 	gwMap := make(map[string]bool)
 	if gwIDHint != "" {
 		gwMap[gwIDHint] = true
 	}
 
-	if h.store != nil && gwIDHint == "" {
+	_, isPurger := h.store.(storage.NodePurger)
+	if h.store != nil && gwIDHint == "" && !isPurger {
 		if page, err := h.store.ListNodes(ctx, domain.NodeFilter{Limit: 250}); err == nil {
 			for _, n := range page.Items {
 				if (targetNodeID > 0 && n.NodeID == targetNodeID) ||
-					(nodeID != "" && (fmt.Sprintf("%d", n.NodeID) == nodeID || fmt.Sprintf("N-%03d", n.NodeID) == nodeID)) {
+					(trimmedNodeID != "" && (fmt.Sprintf("%d", n.NodeID) == trimmedNodeID || fmt.Sprintf("N-%03d", n.NodeID) == trimmedNodeID)) {
 					if n.GatewayID != "" {
 						gwMap[n.GatewayID] = true
 					}
@@ -535,134 +537,48 @@ func (h *MonitoringHandler) deleteNodeWithGateway(ctx context.Context, nodeID st
 		}
 	}
 
-	var db *sql.DB
-	var shouldClose bool
+	var (
+		result *storage.NodePurgeResult
+		err    error
+	)
 	if h.db != nil {
-		db = h.db
+		result, err = storage.NewPostgresStatusStorage(h.db).PurgeNode(ctx, nodeID, gwIDHint)
+	} else if purger, ok := h.store.(storage.NodePurger); ok {
+		result, err = purger.PurgeNode(ctx, nodeID, gwIDHint)
+	} else if lifecycle, ok := h.store.(GatewayLifecycleStorage); ok {
+		err = lifecycle.DeleteNode(ctx, nodeID)
 	} else if provider, ok := h.store.(interface{ DB() *sql.DB }); ok && provider.DB() != nil {
-		db = provider.DB()
-	} else if _, ok := h.store.(GatewayLifecycleStorage); !ok {
+		result, err = storage.NewPostgresStatusStorage(provider.DB()).PurgeNode(ctx, nodeID, gwIDHint)
+	} else {
 		dbURL := os.Getenv("DATABASE_URL")
 		if dbURL == "" {
 			return errors.New("storage does not support lifecycle operations and DATABASE_URL is not set")
 		}
-		var err error
-		db, err = sql.Open("postgres", dbURL)
-		if err != nil {
-			return fmt.Errorf("failed to open database connection: %w", err)
+		db, openErr := sql.Open("postgres", dbURL)
+		if openErr != nil {
+			return fmt.Errorf("failed to open database connection: %w", openErr)
 		}
-		shouldClose = true
+		// Best-effort cleanup of the short-lived fallback DB handle opened for this request.
+		defer func() { _ = db.Close() }()
+		result, err = storage.NewPostgresStatusStorage(db).PurgeNode(ctx, nodeID, gwIDHint)
 	}
-	if shouldClose {
-		defer db.Close()
-	}
-
-	// 1. Resolve targetNodeID from device_mac via device_join_requests if not numeric
-	if targetNodeID == 0 && len(hexMAC) == 12 && db != nil {
-		rowsReq, err := db.QueryContext(ctx, `SELECT gateway_id, assigned_node_id FROM device_join_requests WHERE LOWER(device_mac) = $1`, hexMAC)
-		if err == nil {
-			for rowsReq.Next() {
-				var gid string
-				var nid sql.NullInt64
-				if err := rowsReq.Scan(&gid, &nid); err == nil {
-					if gid != "" && gwIDHint == "" {
-						gwMap[gid] = true
-					}
-					if nid.Valid && targetNodeID == 0 {
-						targetNodeID = int(nid.Int64)
-					}
-				}
-			}
-			rowsReq.Close()
-		}
+	if err != nil {
+		return err
 	}
 
-	// 2. Discover associated gateways for targetNodeID from DB if available (and no hint specified)
-	if targetNodeID > 0 && db != nil && gwIDHint == "" {
-		rows, err := db.QueryContext(ctx, `SELECT gateway_id FROM node_health WHERE node_id = $1`, targetNodeID)
-		if err == nil {
-			for rows.Next() {
-				var gid string
-				if err := rows.Scan(&gid); err == nil && gid != "" {
-					gwMap[gid] = true
-				}
+	if result != nil {
+		if targetNodeID == 0 && result.TargetNodeID > 0 {
+			targetNodeID = result.TargetNodeID
+		}
+		for _, gid := range result.GatewayIDs {
+			if gid != "" {
+				gwMap[gid] = true
 			}
-			rows.Close()
-		}
-		rowsReq, err := db.QueryContext(ctx, `SELECT gateway_id FROM device_join_requests WHERE assigned_node_id = $1`, targetNodeID)
-		if err == nil {
-			for rowsReq.Next() {
-				var gid string
-				if err := rowsReq.Scan(&gid); err == nil && gid != "" {
-					gwMap[gid] = true
-				}
-			}
-			rowsReq.Close()
-		}
-	}
-
-	if lifecycle, ok := h.store.(GatewayLifecycleStorage); ok && h.db == nil {
-		if err := lifecycle.DeleteNode(ctx, nodeID); err != nil {
-			return err
-		}
-	} else if db != nil {
-		tx, err := db.BeginTx(ctx, nil)
-		if err != nil {
-			return fmt.Errorf("failed to begin transaction: %w", err)
-		}
-		defer tx.Rollback()
-
-		if targetNodeID > 0 {
-			// Purge discrete events for the node
-			if gwIDHint != "" {
-				if _, err := tx.ExecContext(ctx, `DELETE FROM events WHERE node_id = $1 AND gateway_id = $2`, targetNodeID, gwIDHint); err != nil {
-					return fmt.Errorf("failed to delete events by node_id and gateway_id: %w", err)
-				}
-				if _, err := tx.ExecContext(ctx, `DELETE FROM node_health WHERE node_id = $1 AND gateway_id = $2`, targetNodeID, gwIDHint); err != nil {
-					return fmt.Errorf("failed to delete node_health by node_id and gateway_id: %w", err)
-				}
-				if _, err := tx.ExecContext(ctx, `DELETE FROM device_join_requests WHERE assigned_node_id = $1 AND gateway_id = $2`, targetNodeID, gwIDHint); err != nil {
-					return fmt.Errorf("failed to delete device_join_requests by assigned_node_id and gateway_id: %w", err)
-				}
-			} else if len(gwMap) > 0 {
-				for gid := range gwMap {
-					if _, err := tx.ExecContext(ctx, `DELETE FROM events WHERE node_id = $1 AND gateway_id = $2`, targetNodeID, gid); err != nil {
-						return fmt.Errorf("failed to delete events by node_id and gateway_id: %w", err)
-					}
-					if _, err := tx.ExecContext(ctx, `DELETE FROM node_health WHERE node_id = $1 AND gateway_id = $2`, targetNodeID, gid); err != nil {
-						return fmt.Errorf("failed to delete node_health by node_id and gateway_id: %w", err)
-					}
-					if _, err := tx.ExecContext(ctx, `DELETE FROM device_join_requests WHERE assigned_node_id = $1 AND gateway_id = $2`, targetNodeID, gid); err != nil {
-						return fmt.Errorf("failed to delete device_join_requests by assigned_node_id and gateway_id: %w", err)
-					}
-				}
-			} else {
-				if _, err := tx.ExecContext(ctx, `DELETE FROM events WHERE node_id = $1`, targetNodeID); err != nil {
-					return fmt.Errorf("failed to delete events by node_id: %w", err)
-				}
-				if _, err := tx.ExecContext(ctx, `DELETE FROM node_health WHERE node_id = $1`, targetNodeID); err != nil {
-					return fmt.Errorf("failed to delete node_health by node_id: %w", err)
-				}
-				if _, err := tx.ExecContext(ctx, `DELETE FROM device_join_requests WHERE assigned_node_id = $1`, targetNodeID); err != nil {
-					return fmt.Errorf("failed to delete device_join_requests by assigned_node_id: %w", err)
-				}
-			}
-		}
-
-		if len(hexMAC) == 12 {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM device_join_requests WHERE LOWER(device_mac) = $1`, hexMAC); err != nil {
-				return fmt.Errorf("failed to delete device_join_requests by mac: %w", err)
-			}
-			// NOTE: Preserving devices and device_generations tables to keep K_join intact (AC-1/AC-5).
-		}
-
-		if err := tx.Commit(); err != nil {
-			return err
 		}
 	}
 
 	if len(gwMap) == 0 && h.store != nil {
-		if gws, err := h.store.ListGateways(ctx); err == nil {
+		if gws, listErr := h.store.ListGateways(ctx); listErr == nil {
 			for _, gw := range gws {
 				if gw != nil && gw.GatewayID != "" {
 					gwMap[gw.GatewayID] = true
@@ -671,9 +587,15 @@ func (h *MonitoringHandler) deleteNodeWithGateway(ctx context.Context, nodeID st
 		}
 	}
 
+	gwIDs := make([]string, 0, len(gwMap))
+	for gid := range gwMap {
+		gwIDs = append(gwIDs, gid)
+	}
+	sort.Strings(gwIDs)
+
 	if h.presenceTracker != nil && targetNodeID > 0 {
-		if len(gwMap) > 0 {
-			for gid := range gwMap {
+		if len(gwIDs) > 0 {
+			for _, gid := range gwIDs {
 				h.presenceTracker.SetNodeStatus(gid, targetNodeID, false)
 				h.presenceTracker.CancelHandshake(gid, targetNodeID)
 			}
@@ -687,9 +609,9 @@ func (h *MonitoringHandler) deleteNodeWithGateway(ctx context.Context, nodeID st
 	}
 
 	if h.revocationPublisher != nil && targetNodeID > 0 {
-		for gid := range gwMap {
-			if err := h.revocationPublisher.PublishNodeRevoke(ctx, gid, targetNodeID); err != nil {
-				log.Printf("[MonitoringHandler] Warning: failed to publish node revoke to gateway %s: %v", gid, err)
+		for _, gid := range gwIDs {
+			if pubErr := h.revocationPublisher.PublishNodeRevoke(ctx, gid, targetNodeID); pubErr != nil {
+				log.Printf("[MonitoringHandler] Warning: failed to publish node revoke to gateway %s: %v", gid, pubErr)
 			}
 		}
 	}

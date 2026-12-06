@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -12,6 +13,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -833,7 +835,15 @@ func (s *mockDeleteStmt) Query(args []driver.Value) (driver.Rows, error) {
 	globalDeleteTracker.addQuery(s.query, args)
 	q := strings.ToLower(s.query)
 
-	if strings.Contains(q, "from device_join_requests where lower(device_mac) = $1") {
+	if strings.Contains(q, "select 1 from device_join_requests") {
+		return &mockDeleteRows{cols: []string{"one"}, data: nil}, nil
+	}
+
+	if strings.Contains(q, "select distinct lower(device_mac) from device_join_requests") {
+		return &mockDeleteRows{cols: []string{"device_mac"}, data: nil}, nil
+	}
+
+	if strings.Contains(q, "select gateway_id, assigned_node_id from device_join_requests where lower(device_mac) = $1") {
 		globalDeleteTracker.mu.Lock()
 		nid := int64(globalDeleteTracker.assignedNodeID)
 		gid := globalDeleteTracker.assignedGwID
@@ -855,6 +865,16 @@ func (s *mockDeleteStmt) Query(args []driver.Value) (driver.Rows, error) {
 	}
 
 	if strings.Contains(q, "from device_join_requests where assigned_node_id = $1") {
+		globalDeleteTracker.mu.Lock()
+		gid := globalDeleteTracker.assignedGwID
+		globalDeleteTracker.mu.Unlock()
+		return &mockDeleteRows{
+			cols: []string{"gateway_id"},
+			data: [][]driver.Value{{gid}},
+		}, nil
+	}
+
+	if strings.Contains(q, "select distinct gateway_id from events where node_id = $1") {
 		globalDeleteTracker.mu.Lock()
 		gid := globalDeleteTracker.assignedGwID
 		globalDeleteTracker.mu.Unlock()
@@ -1597,5 +1617,458 @@ func TestMonitoringHandler_MultiGatewayNodeIDIsolation(t *testing.T) {
 	}
 	if !tracker.IsNodeOnline("gw-01", 1) {
 		t.Fatalf("DELETE /api/v1/gateways/gw-02 clobbered (gw-01, 1)")
+	}
+}
+
+type apiPurgeExec struct {
+	query string
+	args  []driver.Value
+}
+
+type apiPurgeScenario struct {
+	mu                  sync.Mutex
+	macResolutionRows   [][]driver.Value
+	nodeHealthGateways  []string
+	joinRequestGateways []string
+	eventsGateways      []string
+	macsForAssignedNode []string
+	otherGatewayRefsMAC bool
+	failExecSubstring   string
+	failExecErr         error
+	execs               []apiPurgeExec
+	beginCount          int
+	commitCount         int
+	rollbackCount       int
+}
+
+var (
+	apiPurgeDriverOnce sync.Once
+	apiPurgeScenarios  sync.Map
+	apiPurgeSeq        atomic.Int64
+)
+
+type apiPurgeDriver struct{}
+
+func (d *apiPurgeDriver) Open(name string) (driver.Conn, error) {
+	v, ok := apiPurgeScenarios.Load(name)
+	if !ok {
+		return nil, fmt.Errorf("missing api purge scenario: %s", name)
+	}
+	return &apiPurgeConn{scenario: v.(*apiPurgeScenario)}, nil
+}
+
+type apiPurgeConn struct {
+	scenario *apiPurgeScenario
+}
+
+func (c *apiPurgeConn) Prepare(query string) (driver.Stmt, error) {
+	return &apiPurgeStmt{scenario: c.scenario, query: query}, nil
+}
+func (c *apiPurgeConn) Close() error { return nil }
+func (c *apiPurgeConn) Begin() (driver.Tx, error) {
+	return c.BeginTx(context.Background(), driver.TxOptions{})
+}
+func (c *apiPurgeConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	c.scenario.mu.Lock()
+	c.scenario.beginCount++
+	c.scenario.mu.Unlock()
+	return &apiPurgeTx{scenario: c.scenario}, nil
+}
+
+type apiPurgeTx struct {
+	scenario *apiPurgeScenario
+}
+
+func (t *apiPurgeTx) Commit() error {
+	t.scenario.mu.Lock()
+	t.scenario.commitCount++
+	t.scenario.mu.Unlock()
+	return nil
+}
+
+func (t *apiPurgeTx) Rollback() error {
+	t.scenario.mu.Lock()
+	t.scenario.rollbackCount++
+	t.scenario.mu.Unlock()
+	return nil
+}
+
+type apiPurgeStmt struct {
+	scenario *apiPurgeScenario
+	query    string
+}
+
+func (s *apiPurgeStmt) Close() error  { return nil }
+func (s *apiPurgeStmt) NumInput() int { return -1 }
+
+func (s *apiPurgeStmt) Exec(args []driver.Value) (driver.Result, error) {
+	s.scenario.mu.Lock()
+	defer s.scenario.mu.Unlock()
+	s.scenario.execs = append(s.scenario.execs, apiPurgeExec{
+		query: s.query,
+		args:  append([]driver.Value(nil), args...),
+	})
+	if s.scenario.failExecSubstring != "" && strings.Contains(strings.ToLower(s.query), strings.ToLower(s.scenario.failExecSubstring)) {
+		if s.scenario.failExecErr != nil {
+			return nil, s.scenario.failExecErr
+		}
+		return nil, errors.New("simulated exec error")
+	}
+	return driver.RowsAffected(1), nil
+}
+
+func (s *apiPurgeStmt) Query(args []driver.Value) (driver.Rows, error) {
+	s.scenario.mu.Lock()
+	defer s.scenario.mu.Unlock()
+	q := strings.ToLower(s.query)
+
+	switch {
+	case strings.Contains(q, "select gateway_id, assigned_node_id from device_join_requests"):
+		return &mockDeleteRows{cols: []string{"gateway_id", "assigned_node_id"}, data: s.scenario.macResolutionRows}, nil
+	case strings.Contains(q, "select gateway_id from node_health"):
+		rows := make([][]driver.Value, 0, len(s.scenario.nodeHealthGateways))
+		for _, g := range s.scenario.nodeHealthGateways {
+			rows = append(rows, []driver.Value{g})
+		}
+		return &mockDeleteRows{cols: []string{"gateway_id"}, data: rows}, nil
+	case strings.Contains(q, "select gateway_id from device_join_requests"):
+		rows := make([][]driver.Value, 0, len(s.scenario.joinRequestGateways))
+		for _, g := range s.scenario.joinRequestGateways {
+			rows = append(rows, []driver.Value{g})
+		}
+		return &mockDeleteRows{cols: []string{"gateway_id"}, data: rows}, nil
+	case strings.Contains(q, "select distinct gateway_id from events"):
+		rows := make([][]driver.Value, 0, len(s.scenario.eventsGateways))
+		for _, g := range s.scenario.eventsGateways {
+			rows = append(rows, []driver.Value{g})
+		}
+		return &mockDeleteRows{cols: []string{"gateway_id"}, data: rows}, nil
+	case strings.Contains(q, "select distinct lower(device_mac) from device_join_requests"):
+		rows := make([][]driver.Value, 0, len(s.scenario.macsForAssignedNode))
+		for _, m := range s.scenario.macsForAssignedNode {
+			rows = append(rows, []driver.Value{m})
+		}
+		return &mockDeleteRows{cols: []string{"device_mac"}, data: rows}, nil
+	case strings.Contains(q, "select 1 from device_join_requests"):
+		var rows [][]driver.Value
+		if s.scenario.otherGatewayRefsMAC {
+			rows = [][]driver.Value{{int64(1)}}
+		}
+		return &mockDeleteRows{cols: []string{"one"}, data: rows}, nil
+	default:
+		return &mockDeleteRows{cols: []string{"id"}, data: nil}, nil
+	}
+}
+
+func openAPIPurgeScenarioDB(t *testing.T, scenario *apiPurgeScenario) *sql.DB {
+	t.Helper()
+	apiPurgeDriverOnce.Do(func() {
+		sql.Register("mock_api_purge_postgres", &apiPurgeDriver{})
+	})
+	id := fmt.Sprintf("api-purge-%d", apiPurgeSeq.Add(1))
+	apiPurgeScenarios.Store(id, scenario)
+	t.Cleanup(func() { apiPurgeScenarios.Delete(id) })
+
+	db, err := sql.Open("mock_api_purge_postgres", id)
+	if err != nil {
+		t.Fatalf("failed to open mock api purge db: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+func hasAPIPurgeExec(execs []apiPurgeExec, substr string) int {
+	for i, e := range execs {
+		if strings.Contains(strings.ToLower(e.query), strings.ToLower(substr)) {
+			return i
+		}
+	}
+	return -1
+}
+
+func TestMonitoringHandler_DeleteNode_PostgresStatusStoragePurge(t *testing.T) {
+	staticAuth := api.NewStaticAuthenticator(map[string]api.Role{"token-admin": api.RoleAdmin})
+	expectedMACBytes := []byte{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}
+
+	tests := []struct {
+		name              string
+		useSetDB          bool
+		deletePath        string
+		scenario          *apiPurgeScenario
+		wantNodeID        int
+		wantRevokeGWs     []string
+		wantDeviceDeleted bool
+	}{
+		{
+			name:       "NodePurger store path (h.db == nil) numeric id '1'",
+			useSetDB:   false,
+			deletePath: "/api/v1/nodes/1",
+			scenario: &apiPurgeScenario{
+				nodeHealthGateways:  []string{"gw-01"},
+				macsForAssignedNode: []string{"aabbccddeeff"},
+			},
+			wantNodeID:        1,
+			wantRevokeGWs:     []string{"gw-01"},
+			wantDeviceDeleted: true,
+		},
+		{
+			name:       "SetDB path (h.db != nil) prefixed id 'N-042'",
+			useSetDB:   true,
+			deletePath: "/api/v1/nodes/N-042",
+			scenario: &apiPurgeScenario{
+				eventsGateways:      []string{"gw-02"},
+				macsForAssignedNode: []string{"aabbccddeeff"},
+			},
+			wantNodeID:        42,
+			wantRevokeGWs:     []string{"gw-02"},
+			wantDeviceDeleted: true,
+		},
+		{
+			name:       "NodePurger store path MAC hex 'aabbccddeeff'",
+			useSetDB:   false,
+			deletePath: "/api/v1/nodes/aabbccddeeff",
+			scenario: &apiPurgeScenario{
+				macResolutionRows:   [][]driver.Value{{"gw-mac", int64(18)}},
+				macsForAssignedNode: []string{"aabbccddeeff"},
+			},
+			wantNodeID:        18,
+			wantRevokeGWs:     []string{"gw-mac"},
+			wantDeviceDeleted: true,
+		},
+		{
+			name:       "gateway_id scope with multi-gateway guard skips DELETE FROM devices",
+			useSetDB:   false,
+			deletePath: "/api/v1/nodes/1?gateway_id=gw-01",
+			scenario: &apiPurgeScenario{
+				macsForAssignedNode: []string{"aabbccddeeff"},
+				otherGatewayRefsMAC: true,
+			},
+			wantNodeID:        1,
+			wantRevokeGWs:     []string{"gw-01"},
+			wantDeviceDeleted: false,
+		},
+		{
+			name:       "gateway_id scope without other gateway deletes devices row",
+			useSetDB:   false,
+			deletePath: "/api/v1/nodes/1?gateway_id=gw-01",
+			scenario: &apiPurgeScenario{
+				macsForAssignedNode: []string{"aabbccddeeff"},
+				otherGatewayRefsMAC: false,
+			},
+			wantNodeID:        1,
+			wantRevokeGWs:     []string{"gw-01"},
+			wantDeviceDeleted: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openAPIPurgeScenarioDB(t, tc.scenario)
+			tracker := presence.NewTracker()
+			tracker.SetNodeStatus(tc.wantRevokeGWs[0], tc.wantNodeID, true)
+			if tc.deletePath == "/api/v1/nodes/1?gateway_id=gw-01" {
+				tracker.SetNodeStatus("gw-02", tc.wantNodeID, true)
+			}
+			chIdx := 1
+			tracker.RF().UpdateNodeRF(tc.wantRevokeGWs[0], tc.wantNodeID, -80, 5.0, &chIdx, "UP_EVENT", "VERIFIED", "550e8400-e29b-41d4-a716-446655440000", 1, 100, 0)
+
+			var handler *api.MonitoringHandler
+			if tc.useSetDB {
+				handler = api.NewMonitoringHandler(newMockMonitoringStorage(), 5*time.Minute, tracker, staticAuth)
+				handler.SetDB(db)
+			} else {
+				handler = api.NewMonitoringHandler(storage.NewPostgresStatusStorage(db), 5*time.Minute, tracker, staticAuth)
+			}
+			pub := &mockRevocationPublisher{}
+			handler.SetRevocationPublisher(pub)
+
+			mux := http.NewServeMux()
+			handler.RegisterRoutes(mux)
+
+			req := httptest.NewRequest(http.MethodDelete, tc.deletePath, nil)
+			req.Header.Set("Authorization", "Bearer token-admin")
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected 200 OK, got %d: %s", rec.Code, rec.Body.String())
+			}
+			if tc.scenario.commitCount != 1 {
+				t.Fatalf("expected 1 commit, got %d", tc.scenario.commitCount)
+			}
+
+			idxQuarantine := hasAPIPurgeExec(tc.scenario.execs, "delete from event_quarantine")
+			idxEvents := hasAPIPurgeExec(tc.scenario.execs, "delete from events")
+			idxHealth := hasAPIPurgeExec(tc.scenario.execs, "delete from node_health")
+			idxJoinReq := hasAPIPurgeExec(tc.scenario.execs, "delete from device_join_requests")
+			idxDevices := hasAPIPurgeExec(tc.scenario.execs, "delete from devices")
+
+			if idxQuarantine < 0 || idxEvents < 0 || idxHealth < 0 || idxJoinReq < 0 {
+				t.Fatalf("missing expected delete statements: %+v", tc.scenario.execs)
+			}
+			if idxQuarantine >= idxEvents {
+				t.Fatalf("expected event_quarantine delete (%d) before events delete (%d)", idxQuarantine, idxEvents)
+			}
+			if tc.wantDeviceDeleted {
+				if idxDevices < 0 {
+					t.Fatalf("expected DELETE FROM devices to execute")
+				}
+				gotMAC, ok := tc.scenario.execs[idxDevices].args[0].([]byte)
+				if !ok || !bytes.Equal(gotMAC, expectedMACBytes) {
+					t.Fatalf("expected 6-byte MAC %x, got %#v", expectedMACBytes, tc.scenario.execs[idxDevices].args[0])
+				}
+			} else if idxDevices != -1 {
+				t.Fatalf("expected DELETE FROM devices NOT to execute when another gateway holds MAC")
+			}
+
+			if tracker.IsNodeOnline(tc.wantRevokeGWs[0], tc.wantNodeID) {
+				t.Fatalf("expected node %d on %s offline after delete", tc.wantNodeID, tc.wantRevokeGWs[0])
+			}
+			if tc.deletePath == "/api/v1/nodes/1?gateway_id=gw-01" && !tracker.IsNodeOnline("gw-02", tc.wantNodeID) {
+				t.Fatalf("expected gw-02 node %d to remain online during gateway-scoped delete", tc.wantNodeID)
+			}
+			if tracker.RF().GetNodeRFView(tc.wantRevokeGWs[0], tc.wantNodeID) != nil {
+				t.Fatalf("expected RF view cleared after node delete")
+			}
+			if len(pub.calls) != len(tc.wantRevokeGWs) {
+				t.Fatalf("expected %d revoke publish calls, got %d", len(tc.wantRevokeGWs), len(pub.calls))
+			}
+			for i, gw := range tc.wantRevokeGWs {
+				if pub.calls[i].gatewayID != gw || pub.calls[i].nodeID != tc.wantNodeID {
+					t.Fatalf("revoke call[%d] = %+v, want gw=%s node=%d", i, pub.calls[i], gw, tc.wantNodeID)
+				}
+			}
+		})
+	}
+}
+
+func TestMonitoringHandler_DeleteNode_RollbackReturnsSafe500(t *testing.T) {
+	staticAuth := api.NewStaticAuthenticator(map[string]api.Role{"token-admin": api.RoleAdmin})
+	scenario := &apiPurgeScenario{
+		nodeHealthGateways:  []string{"gw-01"},
+		macsForAssignedNode: []string{"aabbccddeeff"},
+		failExecSubstring:   "delete from events",
+		failExecErr:         errors.New("pq: DELETE FROM events WHERE node_id = 12 internal_secret_table_detail"),
+	}
+	db := openAPIPurgeScenarioDB(t, scenario)
+	tracker := presence.NewTracker()
+	tracker.SetNodeStatus("gw-01", 12, true)
+	pub := &mockRevocationPublisher{}
+
+	handler := api.NewMonitoringHandler(storage.NewPostgresStatusStorage(db), 5*time.Minute, tracker, staticAuth)
+	handler.SetRevocationPublisher(pub)
+
+	mux := http.NewServeMux()
+	handler.RegisterRoutes(mux)
+
+	req := httptest.NewRequest(http.MethodDelete, "/api/v1/nodes/12", nil)
+	req.Header.Set("Authorization", "Bearer token-admin")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 Internal Server Error, got %d: %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "internal_secret_table_detail") || strings.Contains(body, "DELETE FROM") {
+		t.Fatalf("HTTP error response leaked internal SQL details: %s", body)
+	}
+	if scenario.commitCount != 0 || scenario.rollbackCount == 0 {
+		t.Fatalf("expected rollback and 0 commits, got commit=%d rollback=%d", scenario.commitCount, scenario.rollbackCount)
+	}
+	if !tracker.IsNodeOnline("gw-01", 12) {
+		t.Fatalf("expected presenceTracker NOT to clear node on DB rollback")
+	}
+	if len(pub.calls) != 0 {
+		t.Fatalf("expected 0 revocation calls on DB rollback, got %d", len(pub.calls))
+	}
+}
+
+func TestMonitoringHandler_DeleteNode_IdempotentAndPublishFailurePreserves200(t *testing.T) {
+	staticAuth := api.NewStaticAuthenticator(map[string]api.Role{"token-admin": api.RoleAdmin})
+	scenario := &apiPurgeScenario{
+		nodeHealthGateways:  []string{"gw-01"},
+		macsForAssignedNode: []string{"aabbccddeeff"},
+	}
+	db := openAPIPurgeScenarioDB(t, scenario)
+	tracker := presence.NewTracker()
+	tracker.SetNodeStatus("gw-01", 12, true)
+	pub := &mockRevocationPublisher{err: errors.New("mqtt broker unavailable")}
+
+	handler := api.NewMonitoringHandler(storage.NewPostgresStatusStorage(db), 5*time.Minute, tracker, staticAuth)
+	handler.SetRevocationPublisher(pub)
+
+	mux := http.NewServeMux()
+	handler.RegisterRoutes(mux)
+
+	// 1. Delete when PublishNodeRevoke fails -> still returns 200 DELETED.
+	req1 := httptest.NewRequest(http.MethodDelete, "/api/v1/nodes/12", nil)
+	req1.Header.Set("Authorization", "Bearer token-admin")
+	rec1 := httptest.NewRecorder()
+	mux.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK even when PublishNodeRevoke fails, got %d: %s", rec1.Code, rec1.Body.String())
+	}
+	if tracker.IsNodeOnline("gw-01", 12) {
+		t.Fatalf("expected presenceTracker cleared despite PublishNodeRevoke error")
+	}
+
+	// 2. Repeated DELETE on already-purged node -> idempotent 200 DELETED.
+	scenario.mu.Lock()
+	scenario.nodeHealthGateways = nil
+	scenario.macsForAssignedNode = nil
+	scenario.mu.Unlock()
+
+	req2 := httptest.NewRequest(http.MethodDelete, "/api/v1/nodes/12", nil)
+	req2.Header.Set("Authorization", "Bearer token-admin")
+	rec2 := httptest.NewRecorder()
+	mux.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected idempotent 200 OK on repeated delete, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+	var resp map[string]interface{}
+	if err := json.NewDecoder(rec2.Body).Decode(&resp); err != nil {
+		t.Fatalf("failed to decode response: %v", err)
+	}
+	if resp["status"] != "DELETED" || resp["node_id"] != "12" {
+		t.Fatalf("unexpected idempotent response body: %+v", resp)
+	}
+}
+
+func TestMonitoringHandler_DeleteNode_RBACWithPostgresStore(t *testing.T) {
+	staticAuth := api.NewStaticAuthenticator(map[string]api.Role{
+		"token-operator": api.RoleOperator,
+		"token-viewer":   api.RoleViewer,
+	})
+	scenario := &apiPurgeScenario{}
+	db := openAPIPurgeScenarioDB(t, scenario)
+
+	handler := api.NewMonitoringHandler(storage.NewPostgresStatusStorage(db), 5*time.Minute, nil, staticAuth)
+	mux := http.NewServeMux()
+	handler.RegisterRoutes(mux)
+
+	for _, tc := range []struct {
+		name       string
+		token      string
+		wantStatus int
+	}{
+		{name: "missing token returns 401", token: "", wantStatus: http.StatusUnauthorized},
+		{name: "viewer role returns 403", token: "token-viewer", wantStatus: http.StatusForbidden},
+		{name: "operator role returns 403", token: "token-operator", wantStatus: http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodDelete, "/api/v1/nodes/12", nil)
+			if tc.token != "" {
+				req.Header.Set("Authorization", "Bearer "+tc.token)
+			}
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("expected status %d, got %d: %s", tc.wantStatus, rec.Code, rec.Body.String())
+			}
+			if scenario.beginCount != 0 {
+				t.Fatalf("expected 0 DB transactions when RBAC rejects request, got %d", scenario.beginCount)
+			}
+		})
 	}
 }
