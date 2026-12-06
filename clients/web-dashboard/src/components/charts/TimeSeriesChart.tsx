@@ -1,17 +1,20 @@
 "use client";
 
-import React, { useState, useMemo } from "react";
+import React, { useState, useMemo, useCallback, useId, useRef } from "react";
 import { Activity, TrendingUp } from "lucide-react";
+import {
+  DENSE_SERIES_THRESHOLD,
+  toTimestampMs,
+  sortTimeSeriesPoints,
+  computeTimeSeriesStats,
+  mapTimestampToX,
+  buildXAxisTicks,
+  downsampleMinMax,
+  findNearestPointByX,
+  type TimeSeriesPoint,
+} from "./timeSeriesMath";
 
-export interface TimeSeriesPoint {
-  id: string | number;
-  timestamp: string | Date | number;
-  value: number;
-  code?: number;
-  name?: string;
-  severity?: "P0_EMERGENCY" | "P1_HIGH" | "P2_MEDIUM" | "P3_NORMAL" | string;
-  unit?: string;
-}
+export type { TimeSeriesPoint };
 
 interface TimeSeriesChartProps {
   title?: string;
@@ -23,6 +26,11 @@ interface TimeSeriesChartProps {
   emptyMessage?: string;
 }
 
+interface PlottedPoint extends TimeSeriesPoint {
+  x: number;
+  y: number;
+}
+
 export function TimeSeriesChart({
   title = "Biểu đồ biến thiên sự kiện cảm biến",
   description = "Theo dõi chuỗi giá trị cảm biến theo thời gian từ các bản tin UP_EVENT",
@@ -32,43 +40,31 @@ export function TimeSeriesChart({
   height = 240,
   emptyMessage = "Chưa có dữ liệu sự kiện nào được ghi nhận cho thiết bị này.",
 }: TimeSeriesChartProps) {
-  const [hoveredPoint, setHoveredPoint] = useState<TimeSeriesPoint | null>(null);
-  const [tooltipPos, setTooltipPos] = useState<{ x: number; y: number } | null>(null);
+  const gradientId = useId();
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const [hoveredKey, setHoveredKey] = useState<{
+    id: string | number;
+    timestamp: string | Date | number;
+  } | null>(null);
 
-  // Sort chronological
-  const sortedData = useMemo(() => {
-    return [...data].sort((a, b) => {
-      const ta = new Date(a.timestamp).getTime();
-      const tb = new Date(b.timestamp).getTime();
-      return ta - tb;
-    });
-  }, [data]);
+  // Sort entire loaded dataset chronologically
+  const sortedData = useMemo(() => sortTimeSeriesPoints(data), [data]);
 
-  // Compute scale bounds
-  const stats = useMemo(() => {
-    if (sortedData.length === 0) {
-      return { min: 0, max: 100, avg: 0, latest: 0, total: 0 };
-    }
-    const values = sortedData.map((d) => d.value);
-    const minVal = Math.min(...values);
-    const maxVal = Math.max(...values);
-    const sum = values.reduce((acc, cur) => acc + cur, 0);
-    const avg = Math.round(sum / values.length);
-    const latest = sortedData[sortedData.length - 1].value;
+  // Compute full-dataset KPIs & scale bounds before any downsampling
+  const stats = useMemo(
+    () => computeTimeSeriesStats(sortedData),
+    [sortedData]
+  );
 
-    // Expand margin so line doesn't stick to the extreme border
-    const range = maxVal - minVal;
-    const padding = range === 0 ? Math.max(10, Math.abs(maxVal * 0.2)) : range * 0.15;
-    return {
-      min: Math.floor(minVal - padding),
-      max: Math.ceil(maxVal + padding),
-      rawMin: minVal,
-      rawMax: maxVal,
-      avg,
-      latest,
-      total: sortedData.length,
-    };
-  }, [sortedData]);
+  const isDense = sortedData.length > DENSE_SERIES_THRESHOLD;
+
+  const plottedData = useMemo(
+    () =>
+      isDense
+        ? downsampleMinMax(sortedData, DENSE_SERIES_THRESHOLD)
+        : sortedData,
+    [isDense, sortedData]
+  );
 
   const effectiveTotal =
     typeof totalCount === "number" && totalCount >= 0
@@ -89,27 +85,41 @@ export function TimeSeriesChart({
   const plotWidth = svgWidth - padLeft - padRight;
   const plotHeight = svgHeight - padTop - padBottom;
 
-  // Coordinate mappers
-  const getX = (idx: number, total: number) => {
-    if (total <= 1) return padLeft + plotWidth / 2;
-    return padLeft + (idx / (total - 1)) * plotWidth;
-  };
+  const getY = useCallback(
+    (val: number) => {
+      const range = stats.max - stats.min;
+      if (range === 0) return padTop + plotHeight / 2;
+      const normalized = (val - stats.min) / range;
+      return padTop + plotHeight - normalized * plotHeight;
+    },
+    [stats.max, stats.min, padTop, plotHeight]
+  );
 
-  const getY = (val: number) => {
-    const range = stats.max - stats.min;
-    if (range === 0) return padTop + plotHeight / 2;
-    const normalized = (val - stats.min) / range;
-    return padTop + plotHeight - normalized * plotHeight;
-  };
-
-  // Generate SVG path points
-  const points = useMemo(() => {
-    return sortedData.map((d, i) => ({
+  // Generate SVG path points positioned proportionally by real timestamp
+  const points: PlottedPoint[] = useMemo(() => {
+    return plottedData.map((d) => ({
       ...d,
-      x: getX(i, sortedData.length),
+      x: mapTimestampToX(
+        toTimestampMs(d.timestamp),
+        stats.minTsMs,
+        stats.maxTsMs,
+        padLeft,
+        plotWidth
+      ),
       y: getY(d.value),
     }));
-  }, [sortedData, stats]);
+  }, [plottedData, stats.minTsMs, stats.maxTsMs, padLeft, plotWidth, getY]);
+
+  // Resolve active hovered point from current points to avoid stale tooltips after filter switches
+  const activeHovered: PlottedPoint | null = useMemo(() => {
+    if (!hoveredKey) return null;
+    return (
+      points.find(
+        (pt) =>
+          pt.id === hoveredKey.id && pt.timestamp === hoveredKey.timestamp
+      ) ?? null
+    );
+  }, [hoveredKey, points]);
 
   // Generate SVG path string (d="M ... L ...")
   const linePath = useMemo(() => {
@@ -139,7 +149,13 @@ export function TimeSeriesChart({
       ticks.push({ val, y });
     }
     return ticks;
-  }, [stats]);
+  }, [stats.max, stats.min, getY]);
+
+  // Adaptive evenly-spaced X-Axis ticks (HH:mm:ss for <=24h, dd/MM HH:mm for >24h)
+  const xTicks = useMemo(() => {
+    if (sortedData.length === 0) return [];
+    return buildXAxisTicks(stats.minTsMs, stats.maxTsMs, padLeft, plotWidth, 5);
+  }, [sortedData.length, stats.minTsMs, stats.maxTsMs, padLeft, plotWidth]);
 
   const getSeverityColor = (severity?: string) => {
     switch (severity) {
@@ -153,6 +169,25 @@ export function TimeSeriesChart({
         return "#10b981"; // emerald-500
     }
   };
+
+  const handleDenseMouseMove = useCallback(
+    (e: React.MouseEvent<SVGRectElement>) => {
+      const svgEl = svgRef.current;
+      if (!svgEl || points.length === 0) return;
+      const rect = svgEl.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const svgX = ((e.clientX - rect.left) / rect.width) * svgWidth;
+      const nearest = findNearestPointByX(points, svgX);
+      if (nearest) {
+        setHoveredKey({ id: nearest.id, timestamp: nearest.timestamp });
+      }
+    },
+    [points, svgWidth]
+  );
+
+  const handleHoverClear = useCallback(() => {
+    setHoveredKey(null);
+  }, []);
 
   return (
     <section className="bg-chrome rounded-lg border border-border">
@@ -209,12 +244,13 @@ export function TimeSeriesChart({
         ) : (
           <div className="relative w-full overflow-x-auto">
             <svg
+              ref={svgRef}
               viewBox={`0 0 ${svgWidth} ${svgHeight}`}
               className="w-full h-auto min-w-[580px] overflow-visible"
             >
               <defs>
                 {/* Gradient area fill */}
-                <linearGradient id="eventGradient" x1="0" y1="0" x2="0" y2="1">
+                <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
                   <stop offset="0%" stopColor="#2563eb" stopOpacity="0.28" />
                   <stop offset="100%" stopColor="#2563eb" stopOpacity="0.0" />
                 </linearGradient>
@@ -257,7 +293,7 @@ export function TimeSeriesChart({
 
               {/* Area Fill */}
               {areaPath && (
-                <path d={areaPath} fill="url(#eventGradient)" />
+                <path d={areaPath} fill={`url(#${gradientId})`} />
               )}
 
               {/* Main Trend Line */}
@@ -272,103 +308,140 @@ export function TimeSeriesChart({
                 />
               )}
 
-              {/* Data Points */}
-              {points.map((pt) => {
-                const color = getSeverityColor(pt.severity);
-                const isHovered = hoveredPoint?.id === pt.id;
-                return (
-                  <g
-                    key={pt.id}
-                    className="cursor-pointer transition-transform"
-                    onMouseEnter={() => {
-                      setHoveredPoint(pt);
-                      setTooltipPos({ x: pt.x, y: pt.y });
-                    }}
-                    onMouseLeave={() => {
-                      setHoveredPoint(null);
-                      setTooltipPos(null);
-                    }}
-                  >
-                    {/* Expanded invisible hit target for easier hover */}
-                    <circle
-                      cx={pt.x}
-                      cy={pt.y}
-                      r="14"
-                      fill="transparent"
-                      className="cursor-pointer"
-                    />
-                    {/* Hover Pulse Ring */}
-                    {isHovered && (
+              {/* Data Points: Sparse discrete markers vs Dense interactive overlay */}
+              {!isDense ? (
+                points.map((pt) => {
+                  const color = getSeverityColor(pt.severity);
+                  const isHovered =
+                    activeHovered?.id === pt.id &&
+                    activeHovered?.timestamp === pt.timestamp;
+                  return (
+                    <g
+                      key={pt.id}
+                      className="cursor-pointer transition-transform"
+                      onMouseEnter={() => {
+                        setHoveredKey({ id: pt.id, timestamp: pt.timestamp });
+                      }}
+                      onMouseLeave={handleHoverClear}
+                    >
+                      {/* Expanded invisible hit target for easier hover */}
                       <circle
                         cx={pt.x}
                         cy={pt.y}
-                        r="10"
+                        r="14"
+                        fill="transparent"
+                        className="cursor-pointer"
+                      />
+                      {/* Hover Pulse Ring */}
+                      {isHovered && (
+                        <circle
+                          cx={pt.x}
+                          cy={pt.y}
+                          r="10"
+                          fill={color}
+                          opacity="0.25"
+                        />
+                      )}
+                      {/* Outer Circle */}
+                      <circle
+                        cx={pt.x}
+                        cy={pt.y}
+                        r={isHovered ? "6" : "4.5"}
+                        fill="var(--surface, #0f172a)"
+                        stroke={color}
+                        strokeWidth="2.5"
+                      />
+                      {/* Inner Center Dot */}
+                      <circle
+                        cx={pt.x}
+                        cy={pt.y}
+                        r={isHovered ? "3" : "2"}
                         fill={color}
+                      />
+                    </g>
+                  );
+                })
+              ) : (
+                <g>
+                  {activeHovered && (
+                    <g pointerEvents="none">
+                      <line
+                        x1={activeHovered.x}
+                        y1={padTop}
+                        x2={activeHovered.x}
+                        y2={padTop + plotHeight}
+                        stroke="currentColor"
+                        className="text-interactive/50"
+                        strokeDasharray="3 3"
+                        strokeWidth="1"
+                      />
+                      <circle
+                        cx={activeHovered.x}
+                        cy={activeHovered.y}
+                        r="10"
+                        fill={getSeverityColor(activeHovered.severity)}
                         opacity="0.25"
                       />
-                    )}
-                    {/* Outer Circle */}
-                    <circle
-                      cx={pt.x}
-                      cy={pt.y}
-                      r={isHovered ? "6" : "4.5"}
-                      fill="var(--surface, #0f172a)"
-                      stroke={color}
-                      strokeWidth="2.5"
-                    />
-                    {/* Inner Center Dot */}
-                    <circle
-                      cx={pt.x}
-                      cy={pt.y}
-                      r={isHovered ? "3" : "2"}
-                      fill={color}
-                    />
-                  </g>
-                );
-              })}
+                      <circle
+                        cx={activeHovered.x}
+                        cy={activeHovered.y}
+                        r="5.5"
+                        fill="var(--surface, #0f172a)"
+                        stroke={getSeverityColor(activeHovered.severity)}
+                        strokeWidth="2.5"
+                      />
+                      <circle
+                        cx={activeHovered.x}
+                        cy={activeHovered.y}
+                        r="2.5"
+                        fill={getSeverityColor(activeHovered.severity)}
+                      />
+                    </g>
+                  )}
+                  <rect
+                    x={padLeft}
+                    y={padTop}
+                    width={plotWidth}
+                    height={plotHeight}
+                    fill="transparent"
+                    className="cursor-crosshair"
+                    onMouseMove={handleDenseMouseMove}
+                    onMouseLeave={handleHoverClear}
+                  />
+                </g>
+              )}
 
-              {/* Time Labels on X-Axis */}
-              {points.map((pt, idx) => {
-                // Show at most 6 labels along the axis
-                const total = points.length;
-                const shouldShow =
-                  total <= 6 ||
-                  idx === 0 ||
-                  idx === total - 1 ||
-                  idx % Math.ceil(total / 5) === 0;
-
-                if (!shouldShow) return null;
-                const dateObj = new Date(pt.timestamp);
-                const timeStr = dateObj.toLocaleTimeString("vi-VN", {
-                  hour: "2-digit",
-                  minute: "2-digit",
-                  second: "2-digit",
-                });
+              {/* Adaptive Evenly-Spaced Time Labels on X-Axis */}
+              {xTicks.map((tick, idx) => {
+                let textAnchor: "start" | "middle" | "end" = "middle";
+                if (xTicks.length > 1) {
+                  if (idx === 0) {
+                    textAnchor = "start";
+                  } else if (idx === xTicks.length - 1) {
+                    textAnchor = "end";
+                  }
+                }
 
                 return (
                   <text
-                    key={idx}
-                    x={pt.x}
+                    key={`${tick.timestampMs}-${idx}`}
+                    x={tick.x}
                     y={svgHeight - 8}
-                    textAnchor="middle"
+                    textAnchor={textAnchor}
                     className="text-[10px] font-mono fill-current text-text-secondary/70"
                   >
-                    {timeStr}
+                    {tick.label}
                   </text>
                 );
               })}
             </svg>
 
             {/* Floating Tooltip */}
-            {hoveredPoint && tooltipPos && (() => {
-              const xRatio = tooltipPos.x / svgWidth;
-              const yRatio = tooltipPos.y / svgHeight;
+            {activeHovered && (() => {
+              const xRatio = activeHovered.x / svgWidth;
+              const yRatio = activeHovered.y / svgHeight;
               const isUpper = yRatio < 0.45;
 
-              // Horizontal alignment:
-              // If near left edge (x < 15%), align tooltip from anchor to the right
-              // If near right edge (x > 85%), align tooltip from anchor to the left
-              // Otherwise center it horizontally
               let xTranslate = "-50%";
               if (xRatio < 0.15) {
                 xTranslate = "0%";
@@ -376,12 +449,8 @@ export function TimeSeriesChart({
                 xTranslate = "-100%";
               }
 
-              // Vertical alignment:
-              // When in upper 45% (points with high values near top edge), display tooltip BELOW the point (+14px)
-              // When in lower 55%, display tooltip ABOVE the point (-100% - 14px)
-              // This guarantees the tooltip stays completely within the visible chart area and is NEVER clipped by any container/header
               const yTranslate = isUpper ? "14px" : "calc(-100% - 14px)";
-              const displayUnit = (hoveredPoint.unit || unit || "").trim();
+              const displayUnit = (activeHovered.unit || unit || "").trim();
 
               return (
                 <div
@@ -393,35 +462,35 @@ export function TimeSeriesChart({
                   }}
                 >
                   <div className="font-semibold text-slate-100 flex items-center justify-between gap-2 border-b border-slate-800 pb-1 mb-1.5">
-                    <span>{hoveredPoint.name || `Sự kiện #${hoveredPoint.id}`}</span>
+                    <span>{activeHovered.name || `Sự kiện #${activeHovered.id}`}</span>
                     <span
                       className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
                       style={{
-                        backgroundColor: `${getSeverityColor(hoveredPoint.severity)}22`,
-                        color: getSeverityColor(hoveredPoint.severity),
+                        backgroundColor: `${getSeverityColor(activeHovered.severity)}22`,
+                        color: getSeverityColor(activeHovered.severity),
                       }}
                     >
-                      {hoveredPoint.severity || "NORMAL"}
+                      {activeHovered.severity || "NORMAL"}
                     </span>
                   </div>
                   <div className="flex justify-between items-center text-slate-300 py-0.5">
                     <span className="text-slate-400">Giá trị đo:</span>
                     <span className="font-mono font-bold text-white text-sm">
-                      {hoveredPoint.value} {displayUnit}
+                      {activeHovered.value} {displayUnit}
                     </span>
                   </div>
-                  {hoveredPoint.code !== undefined && (
+                  {activeHovered.code !== undefined && (
                     <div className="flex justify-between items-center text-slate-300 py-0.5">
                       <span className="text-slate-400">Mã vi phạm:</span>
                       <span className="font-mono text-slate-200">
-                        0x{hoveredPoint.code.toString(16).padStart(2, "0").toUpperCase()}
+                        0x{activeHovered.code.toString(16).padStart(2, "0").toUpperCase()}
                       </span>
                     </div>
                   )}
                   <div className="flex justify-between items-center text-slate-400 text-[10px] pt-1 mt-1 border-t border-slate-800/80">
                     <span>Thời gian:</span>
                     <span className="font-mono">
-                      {new Date(hoveredPoint.timestamp).toLocaleString("vi-VN")}
+                      {new Date(activeHovered.timestamp).toLocaleString("vi-VN")}
                     </span>
                   </div>
                 </div>

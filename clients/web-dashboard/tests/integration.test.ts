@@ -4,6 +4,11 @@ import { login, getWsTicket } from "../src/lib/api/auth.ts";
 import { getNodes, getNode } from "../src/lib/api/nodes.ts";
 import {
   getAlerts,
+  getAllAlerts,
+  reconcileAlertPageUpdates,
+  buildSeenAlertIdSet,
+  DEFAULT_ALERT_PAGE_LIMIT,
+  DEFAULT_MAX_FETCHED_ALERTS,
   acknowledgeAlert,
   resolveAlertTimeRangeFrom,
   isAlertTimestampInRange,
@@ -297,6 +302,397 @@ describe("Web Integration Services & Realtime Contracts", () => {
     assert.strictEqual(isAlertTimestampInRange(undefined, "1h", fixedNow), false);
     assert.strictEqual(isAlertTimestampInRange("", "1h", fixedNow), false);
     assert.strictEqual(isAlertTimestampInRange("not-a-timestamp", "1h", fixedNow), false);
+  });
+
+  test("getAllAlerts paginates across multiple cursors (>100 items, e.g. 255 across 3 pages)", async () => {
+    assert.strictEqual(DEFAULT_ALERT_PAGE_LIMIT, 100);
+    assert.strictEqual(DEFAULT_MAX_FETCHED_ALERTS, 2000);
+
+    const makeAlert = (idx: number) => ({
+      alert_id: String(255 - idx),
+      node_id: 12,
+      gateway_id: "GW-01",
+      event_ref: idx + 1,
+      event_code: 1,
+      event_value: 400 + (idx % 50),
+      severity: "P1_HIGH" as const,
+      triggered_at: new Date(Date.parse("2026-11-08T03:00:00Z") - idx * 60_000).toISOString(),
+      received_at: new Date(Date.parse("2026-11-08T03:00:01Z") - idx * 60_000).toISOString(),
+      ack_status: "UNACKNOWLEDGED" as const,
+      acked_at: null,
+    });
+
+    const pages: Record<string, { items: ReturnType<typeof makeAlert>[]; next_cursor: string | null; total_count: number }> = {
+      "": {
+        items: Array.from({ length: 100 }, (_, i) => makeAlert(i)),
+        next_cursor: "cursor-page-2",
+        total_count: 255,
+      },
+      "cursor-page-2": {
+        items: Array.from({ length: 100 }, (_, i) => makeAlert(100 + i)),
+        next_cursor: "cursor-page-3",
+        total_count: 255,
+      },
+      "cursor-page-3": {
+        items: Array.from({ length: 55 }, (_, i) => makeAlert(200 + i)),
+        next_cursor: null,
+        total_count: 255,
+      },
+    };
+
+    const capturedUrls: URL[] = [];
+    globalThis.fetch = async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      capturedUrls.push(url);
+      const cursor = url.searchParams.get("cursor") ?? "";
+      const payload = pages[cursor];
+      assert.ok(payload, `unexpected cursor ${cursor}`);
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const result = await getAllAlerts({
+      node_id: 12,
+      gateway_id: "GW-01",
+      from: "2026-11-01T00:00:00.000Z",
+    });
+
+    assert.strictEqual(result.items.length, 255);
+    assert.strictEqual(result.total_count, 255);
+    assert.strictEqual(result.truncated, false);
+    assert.strictEqual(result.next_cursor, null);
+    assert.strictEqual(result.pages_fetched, 3);
+    assert.strictEqual(capturedUrls.length, 3);
+    assert.strictEqual(capturedUrls[0].searchParams.get("limit"), "100");
+    assert.strictEqual(capturedUrls[0].searchParams.get("cursor"), null);
+    assert.strictEqual(capturedUrls[1].searchParams.get("cursor"), "cursor-page-2");
+    assert.strictEqual(capturedUrls[2].searchParams.get("cursor"), "cursor-page-3");
+    assert.strictEqual(capturedUrls[2].searchParams.get("from"), "2026-11-01T00:00:00.000Z");
+  });
+
+  test("getAllAlerts enforces defensive maxItems ceiling, marks truncated, and preserves total_count", async () => {
+    let fetchCount = 0;
+    globalThis.fetch = async (input: RequestInfo | URL) => {
+      fetchCount += 1;
+      const url = new URL(String(input));
+      const limit = Number(url.searchParams.get("limit") || "100");
+      const pageIdx = fetchCount - 1;
+      const items = Array.from({ length: limit }, (_, i) => ({
+        alert_id: String(5000 - (pageIdx * limit + i)),
+        node_id: 12,
+        gateway_id: "GW-01",
+        event_ref: i + 1,
+        event_code: 1,
+        event_value: 100,
+        severity: "P2_MEDIUM",
+        triggered_at: "2026-11-08T03:00:00Z",
+        received_at: "2026-11-08T03:00:01Z",
+        ack_status: "UNACKNOWLEDGED",
+        acked_at: null,
+      }));
+      return new Response(
+        JSON.stringify({
+          items,
+          next_cursor: `c-${fetchCount + 1}`,
+          total_count: 500,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+
+    const result = await getAllAlerts(
+      { node_id: 12 },
+      { pageSize: 100, maxItems: 250 }
+    );
+
+    assert.strictEqual(result.items.length, 250);
+    assert.strictEqual(result.total_count, 500);
+    assert.strictEqual(result.truncated, true);
+    assert.strictEqual(result.pages_fetched, 3);
+    assert.strictEqual(fetchCount, 3);
+  });
+
+  test("getAllAlerts cancels immediately on pre-aborted and mid-pagination AbortSignal", async () => {
+    // 1. Pre-aborted signal -> 0 HTTP requests
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls += 1;
+      return new Response(JSON.stringify({ items: [], next_cursor: null }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await assert.rejects(
+      () => getAllAlerts({ node_id: 12 }, { signal: preAborted.signal }),
+      (err: unknown) => err instanceof Error && err.name === "AbortError"
+    );
+    assert.strictEqual(calls, 0);
+
+    // 2. Aborted mid-pagination (right after page 1 returns) -> never fetches page 2
+    const midAc = new AbortController();
+    let midCalls = 0;
+    globalThis.fetch = async () => {
+      midCalls += 1;
+      midAc.abort();
+      return new Response(
+        JSON.stringify({
+          items: [
+            {
+              alert_id: "901",
+              node_id: 12,
+              gateway_id: "GW-01",
+              event_ref: 1,
+              event_code: 1,
+              event_value: 50,
+              severity: "P1_HIGH",
+              triggered_at: "2026-11-08T03:00:00Z",
+              received_at: "2026-11-08T03:00:01Z",
+              ack_status: "UNACKNOWLEDGED",
+              acked_at: null,
+            },
+          ],
+          next_cursor: "next-after-abort",
+          total_count: 100,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+
+    await assert.rejects(
+      () => getAllAlerts({ node_id: 12 }, { signal: midAc.signal }),
+      (err: unknown) => err instanceof Error && err.name === "AbortError"
+    );
+    assert.strictEqual(midCalls, 1);
+  });
+
+  test("getAllAlerts deduplicates alert_id across pages, reuses firstPage, and guards cursor cycles", async () => {
+    const makeItem = (id: string) => ({
+      alert_id: id,
+      node_id: 12,
+      gateway_id: "GW-01",
+      event_ref: 1,
+      event_code: 1,
+      event_value: 10,
+      severity: "P2_MEDIUM" as const,
+      triggered_at: "2026-11-08T03:00:00Z",
+      received_at: "2026-11-08T03:00:01Z",
+      ack_status: "UNACKNOWLEDGED" as const,
+      acked_at: null,
+    });
+
+    // 1. firstPage reuse + cross-page deduplication
+    const requestedCursors: (string | null)[] = [];
+    globalThis.fetch = async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      requestedCursors.push(url.searchParams.get("cursor"));
+      return new Response(
+        JSON.stringify({
+          items: [makeItem("A2"), makeItem("A3"), makeItem("A4")],
+          next_cursor: null,
+          total_count: 4,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+
+    const dedupResult = await getAllAlerts(
+      { node_id: 12 },
+      {
+        firstPage: {
+          items: [makeItem("A1"), makeItem("A2")],
+          next_cursor: "c-2",
+          total_count: 4,
+        },
+      }
+    );
+
+    assert.deepStrictEqual(requestedCursors, ["c-2"]);
+    assert.deepStrictEqual(
+      dedupResult.items.map((a) => a.alert_id),
+      ["A1", "A2", "A3", "A4"]
+    );
+    assert.strictEqual(dedupResult.pages_fetched, 2);
+    assert.strictEqual(dedupResult.truncated, false);
+    assert.strictEqual(dedupResult.total_count, 4);
+
+    // 2. Duplicate cursor cycle guard prevents infinite loop
+    let cycleCalls = 0;
+    globalThis.fetch = async () => {
+      cycleCalls += 1;
+      return new Response(
+        JSON.stringify({
+          items: [makeItem(`C-${cycleCalls}`)],
+          next_cursor: "stuck-cursor",
+          total_count: 99,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+
+    const cycleResult = await getAllAlerts({ node_id: 12 }, { pageSize: 10, maxItems: 500 });
+    assert.strictEqual(cycleCalls, 2);
+    assert.strictEqual(cycleResult.pages_fetched, 2);
+    assert.strictEqual(cycleResult.truncated, true);
+    assert.strictEqual(cycleResult.next_cursor, "stuck-cursor");
+
+    // 3. Subsequent empty page stops pagination even with non-null cursor
+    let emptyPageCalls = 0;
+    globalThis.fetch = async () => {
+      emptyPageCalls += 1;
+      return new Response(
+        JSON.stringify({
+          items: [],
+          next_cursor: "phantom-cursor",
+          total_count: 2,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+
+    const emptyFollowup = await getAllAlerts(
+      { node_id: 12 },
+      {
+        firstPage: {
+          items: [makeItem("E1"), makeItem("E2")],
+          next_cursor: "c-empty",
+          total_count: 2,
+        },
+      }
+    );
+    assert.strictEqual(emptyPageCalls, 1);
+    assert.strictEqual(emptyFollowup.items.length, 2);
+    assert.strictEqual(emptyFollowup.pages_fetched, 2);
+  });
+
+  test("reconcileAlertPageUpdates applies page-1 field changes, preserves older alerts, and keeps reference when unchanged", () => {
+    const baseAlerts = [
+      {
+        alert_id: "300",
+        node_id: 12,
+        gateway_id: "GW-01",
+        event_ref: 3,
+        event_code: 1,
+        event_value: 850,
+        severity: "P0_EMERGENCY" as const,
+        triggered_at: "2026-11-08T03:02:00Z",
+        received_at: "2026-11-08T03:02:01Z",
+        ack_status: "UNACKNOWLEDGED" as const,
+        acked_at: null,
+        trigger: { channel: 1, observed_raw: 850, threshold_raw: 800 },
+      },
+      {
+        alert_id: "299",
+        node_id: 12,
+        gateway_id: "GW-01",
+        event_ref: 2,
+        event_code: 1,
+        event_value: 620,
+        severity: "P1_HIGH" as const,
+        triggered_at: "2026-11-08T03:01:00Z",
+        received_at: "2026-11-08T03:01:01Z",
+        ack_status: "UNACKNOWLEDGED" as const,
+        acked_at: null,
+      },
+      {
+        alert_id: "150",
+        node_id: 12,
+        gateway_id: "GW-01",
+        event_ref: 1,
+        event_code: 1,
+        event_value: 410,
+        severity: "P2_MEDIUM" as const,
+        triggered_at: "2026-11-08T02:00:00Z",
+        received_at: "2026-11-08T02:00:01Z",
+        ack_status: "UNACKNOWLEDGED" as const,
+        acked_at: null,
+      },
+    ];
+
+    // Empty inputs preserve reference safely
+    const emptyArr: typeof baseAlerts = [];
+    assert.strictEqual(reconcileAlertPageUpdates(emptyArr, baseAlerts), emptyArr);
+    assert.strictEqual(reconcileAlertPageUpdates(baseAlerts, []), baseAlerts);
+
+    // Identical page-1 items return exact same array reference (no unnecessary re-render)
+    const unchangedPage1 = [
+      { ...baseAlerts[0], trigger: { channel: 1, observed_raw: 850, threshold_raw: 800 } },
+      { ...baseAlerts[1] },
+    ];
+    assert.strictEqual(reconcileAlertPageUpdates(baseAlerts, unchangedPage1), baseAlerts);
+
+    // Ack update on page 1 reconciles matching alert while preserving order and untouched page-2 alert
+    const updatedPage1 = [
+      {
+        ...baseAlerts[0],
+        ack_status: "ACKNOWLEDGED" as const,
+        acked_at: "2026-11-08T03:05:00Z",
+      },
+      { ...baseAlerts[1] },
+    ];
+    const reconciled = reconcileAlertPageUpdates(baseAlerts, updatedPage1);
+    assert.notStrictEqual(reconciled, baseAlerts);
+    assert.deepStrictEqual(
+      reconciled.map((a) => a.alert_id),
+      ["300", "299", "150"]
+    );
+    assert.strictEqual(reconciled[0].ack_status, "ACKNOWLEDGED");
+    assert.strictEqual(reconciled[0].acked_at, "2026-11-08T03:05:00Z");
+    assert.strictEqual(reconciled[1], baseAlerts[1]);
+    assert.strictEqual(reconciled[2], baseAlerts[2]);
+
+    // Trigger field change is detected
+    const triggerUpdatedPage1 = [
+      {
+        ...baseAlerts[0],
+        trigger: { channel: 1, observed_raw: 860, threshold_raw: 800 },
+      },
+    ];
+    const triggerReconciled = reconcileAlertPageUpdates(baseAlerts, triggerUpdatedPage1);
+    assert.notStrictEqual(triggerReconciled, baseAlerts);
+    assert.strictEqual(triggerReconciled[0].trigger?.observed_raw, 860);
+  });
+
+  test("buildSeenAlertIdSet inserts newest-first items oldest-to-newest and preserves FIFO eviction order", () => {
+    // Edge cases: empty items, 0 / negative / NaN maxSize
+    assert.strictEqual(buildSeenAlertIdSet([], 10).size, 0);
+    assert.strictEqual(buildSeenAlertIdSet([{ alert_id: "1" }], 0).size, 0);
+    assert.strictEqual(buildSeenAlertIdSet([{ alert_id: "1" }], -5).size, 0);
+    assert.strictEqual(buildSeenAlertIdSet([{ alert_id: "1" }], Number.NaN).size, 0);
+
+    // Backend order is newest-first: A5 (newest) -> A1 (oldest)
+    const backendNewestFirst = [
+      { alert_id: "A5" },
+      { alert_id: "A4" },
+      { alert_id: "A3" },
+      { alert_id: "A2" },
+      { alert_id: "A1" },
+    ];
+
+    const maxSize = 3;
+    const seen = buildSeenAlertIdSet(backendNewestFirst, maxSize);
+
+    // Capped to newest 3 items (A5, A4, A3), stored oldest -> newest: A3, A4, A5
+    assert.deepStrictEqual(Array.from(seen), ["A3", "A4", "A5"]);
+
+    // Subsequent WS arrivals + FIFO eviction evict oldest REST alerts first and retain newest REST alert (A5)
+    for (const incomingWsId of ["A6", "A7"]) {
+      seen.add(incomingWsId);
+      while (seen.size > maxSize) {
+        const oldest = seen.values().next().value;
+        if (oldest === undefined) break;
+        seen.delete(oldest);
+      }
+    }
+
+    assert.deepStrictEqual(Array.from(seen), ["A5", "A6", "A7"]);
+    assert.strictEqual(seen.has("A5"), true);
+    assert.strictEqual(seen.has("A3"), false);
+    assert.strictEqual(seen.has("A4"), false);
   });
 
   test("POST /api/v1/devices/provision submits key registration payload", async () => {
