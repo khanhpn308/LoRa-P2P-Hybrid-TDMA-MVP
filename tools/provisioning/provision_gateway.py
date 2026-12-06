@@ -25,10 +25,11 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
-from typing import Optional
+from typing import Any, Optional
 
 try:
     from tools.provisioning.nvs_generator import (
@@ -98,6 +99,145 @@ HOSTNAME_PATTERN = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?$")
 SCP_USER_PATTERN = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$")
 SCP_REMOTE_DIR_PATTERN = re.compile(r"^[a-zA-Z0-9_./+][a-zA-Z0-9_./+-]*$")
 
+MAX_ENV_FILE_BYTES = 65536
+ENV_KEY_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]*$")
+ALLOWED_GATEWAY_ENV_FILE_KEYS = frozenset(
+    {
+        "GATEWAY_ID",
+        "PROVISION_PORT",
+        "ESPPORT",
+        "GATEWAY_BUILD_DIR",
+        "GATEWAY_FIRMWARE_BIN",
+        "GATEWAY_CA_CERT",
+        "GATEWAY_CLIENT_CERT",
+        "GATEWAY_CLIENT_KEY",
+        "GATEWAY_CERT_DIR",
+        "GATEWAY_SCP_HOST",
+        "GATEWAY_SCP_USER",
+        "GATEWAY_SCP_PORT",
+        "GATEWAY_SCP_IDENTITY",
+        "GATEWAY_SCP_REMOTE_DIR",
+        "GATEWAY_SCP_REMOTE_SECRETS_DIR",
+        "GATEWAY_SCP_REMOTE_CA_DIR",
+        "GATEWAY_SCP_REMOTE_CLIENT_DIR",
+    }
+)
+
+
+class _TrackExplicitAction(argparse.Action):
+    """Argparse store action that tracks explicitly provided CLI option destinations."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: Optional[str] = None,
+    ) -> None:
+        setattr(namespace, self.dest, values)
+        explicit = getattr(namespace, "_explicit_cli_args", None)
+        if not isinstance(explicit, set):
+            explicit = set()
+            setattr(namespace, "_explicit_cli_args", explicit)
+        explicit.add(self.dest)
+
+
+def load_gateway_env_file(env_file: Path) -> dict[str, str]:
+    """Parse a gateway KEY=VALUE env file fail-closed without shell evaluation."""
+    if not isinstance(env_file, (str, os.PathLike)):
+        raise ProvisioningError("Invalid --env-file: must be a filesystem path.")
+    raw = os.fspath(env_file)
+    if not isinstance(raw, str):
+        raise ProvisioningError("Invalid --env-file: must be a string filesystem path.")
+    if not raw or not raw.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ProvisioningError("Invalid --env-file path: empty or contains forbidden control characters.")
+
+    env_path = Path(raw)
+    display_name = env_path.name or "<env-file>"
+    if raw.startswith("-") or env_path.name.startswith("-"):
+        raise ProvisioningError(f"Invalid --env-file '{display_name}': leading '-' is not allowed.")
+    if ".." in env_path.parts:
+        raise ProvisioningError(f"Invalid --env-file '{display_name}': parent traversal '..' is not allowed.")
+    if env_path.is_symlink():
+        raise ProvisioningError(f"Invalid --env-file '{display_name}': symlinks are not allowed.")
+
+    open_flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        open_flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        open_flags |= os.O_NONBLOCK
+
+    try:
+        fd = os.open(env_path, open_flags)
+    except OSError as exc:
+        raise ProvisioningError(
+            f"Failed to open --env-file '{display_name}': {exc.strerror or type(exc).__name__}"
+        ) from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ProvisioningError(f"Invalid --env-file '{display_name}': must be a regular file.")
+        if st.st_size > MAX_ENV_FILE_BYTES:
+            raise ProvisioningError(
+                f"Invalid --env-file '{display_name}': exceeds maximum size of {MAX_ENV_FILE_BYTES} bytes."
+            )
+        chunks: list[bytes] = []
+        total_read = 0
+        while True:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break
+            total_read += len(chunk)
+            if total_read > MAX_ENV_FILE_BYTES:
+                raise ProvisioningError(
+                    f"Invalid --env-file '{display_name}': exceeds maximum size of {MAX_ENV_FILE_BYTES} bytes."
+                )
+            chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+    finally:
+        os.close(fd)
+
+    try:
+        content = raw_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise ProvisioningError(f"Invalid --env-file '{display_name}': file must be valid UTF-8.") from exc
+
+    parsed: dict[str, str] = {}
+    for lineno, raw_line in enumerate(content.split("\n"), start=1):
+        if raw_line.endswith("\r"):
+            raw_line = raw_line[:-1]
+        stripped = raw_line.strip(" \t")
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "=" not in raw_line:
+            raise ProvisioningError(
+                f"Invalid --env-file '{display_name}' line {lineno}: expected KEY=VALUE format."
+            )
+        raw_key, raw_value = raw_line.split("=", 1)
+        key = raw_key.strip(" \t")
+        if not key or len(key) > 64 or not ENV_KEY_PATTERN.fullmatch(key):
+            raise ProvisioningError(
+                f"Invalid --env-file '{display_name}' line {lineno}: invalid variable key syntax."
+            )
+        if key not in ALLOWED_GATEWAY_ENV_FILE_KEYS:
+            raise ProvisioningError(
+                f"Invalid --env-file '{display_name}' line {lineno}: key '{key}' is not allowed."
+            )
+
+        value = raw_value.strip(" \t")
+        if len(value) >= 2 and (
+            (value[0] == '"' and value[-1] == '"') or (value[0] == "'" and value[-1] == "'")
+        ):
+            value = value[1:-1]
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+            raise ProvisioningError(
+                f"Invalid --env-file '{display_name}' line {lineno}: value for '{key}' contains control characters."
+            )
+        parsed[key] = value
+
+    return parsed
+
 
 def parse_hex_int(value: str) -> int:
     """Parse integer from decimal or 0x-prefixed hex string."""
@@ -166,11 +306,27 @@ def validate_scp_remote_dir(remote_dir: str) -> str:
         raise ProvisioningError("Invalid remote SCP directory: whitespace and control characters are not allowed.")
     if remote_dir.startswith("-") or ":" in remote_dir:
         raise ProvisioningError(f"Invalid remote SCP directory '{remote_dir}': leading '-' and ':' are not allowed.")
-    if not SCP_REMOTE_DIR_PATTERN.fullmatch(remote_dir):
+
+    had_tilde_prefix = False
+    if remote_dir.startswith("~/"):
+        had_tilde_prefix = True
+        candidate = remote_dir[2:]
+        if not candidate or candidate.startswith("/") or candidate.startswith("~") or candidate.startswith("-"):
+            raise ProvisioningError(
+                f"Invalid remote SCP directory '{remote_dir}': invalid '~/...' remote path."
+            )
+    elif remote_dir.startswith("~"):
+        raise ProvisioningError(
+            f"Invalid remote SCP directory '{remote_dir}': only '~/...' current-user remote paths are allowed."
+        )
+    else:
+        candidate = remote_dir
+
+    if not SCP_REMOTE_DIR_PATTERN.fullmatch(candidate):
         raise ProvisioningError(
             f"Invalid remote SCP directory '{remote_dir}': contains disallowed characters."
         )
-    posix_path = PurePosixPath(remote_dir)
+    posix_path = PurePosixPath(candidate)
     if ".." in posix_path.parts:
         raise ProvisioningError(f"Invalid remote SCP directory '{remote_dir}': parent traversal '..' is not allowed.")
     normalized = str(posix_path)
@@ -178,26 +334,65 @@ def validate_scp_remote_dir(remote_dir: str) -> str:
         not posix_path.parts
         or normalized.startswith("-")
         or posix_path.parts[0].startswith("-")
+        or (had_tilde_prefix and posix_path.is_absolute())
     ):
         raise ProvisioningError(
-            f"Invalid remote SCP directory '{remote_dir}': normalized path '{normalized}' must not start with '-'."
+            f"Invalid remote SCP directory '{remote_dir}': normalized path '{normalized}' is not allowed."
         )
     return normalized
 
 
 def validate_scp_identity(path: Path) -> Path:
-    """Validate SSH private key identity path for SCP."""
-    raw = str(path)
-    if not raw or "\x00" in raw or "\n" in raw or "\r" in raw:
+    """Validate SSH private key identity path for SCP (supports safe ~/ expansion)."""
+    if not isinstance(path, (str, os.PathLike)):
+        raise ProvisioningError("Invalid --scp-identity: must be a filesystem path.")
+    raw = os.fspath(path)
+    if not isinstance(raw, str):
+        raise ProvisioningError("Invalid --scp-identity: must be a string filesystem path.")
+    if not raw or not raw.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
         raise ProvisioningError("Invalid --scp-identity path: empty or contains control characters.")
     if raw.startswith("-"):
         raise ProvisioningError(f"Invalid --scp-identity path '{raw}': leading '-' is not allowed.")
-    if ".." in path.parts:
+    path_obj = Path(raw)
+    if ".." in path_obj.parts:
         raise ProvisioningError(f"Invalid --scp-identity path '{raw}': parent traversal '..' is not allowed.")
-    resolved = path.resolve()
-    if not resolved.is_file():
-        raise ProvisioningError(f"SSH identity file not found: {resolved}")
-    return resolved
+    if raw == "~" or (raw.startswith("~") and not raw.startswith("~/")):
+        raise ProvisioningError(
+            f"Invalid --scp-identity path '{raw}': only current-user '~/...' tilde paths are allowed."
+        )
+
+    try:
+        expanded = path_obj.expanduser()
+    except RuntimeError as exc:
+        raise ProvisioningError(f"Failed to expand --scp-identity path '{raw}': {exc}") from exc
+
+    expanded_str = str(expanded)
+    if (
+        not expanded_str
+        or expanded_str.startswith("~")
+        or expanded_str.startswith("-")
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in expanded_str)
+        or ".." in expanded.parts
+    ):
+        raise ProvisioningError(
+            f"Invalid --scp-identity path '{raw}': expanded path failed safety validation."
+        )
+
+    if expanded.is_symlink():
+        raise ProvisioningError(f"Invalid --scp-identity path '{raw}': symlinks are not allowed.")
+    try:
+        st = expanded.lstat()
+    except FileNotFoundError as exc:
+        raise ProvisioningError(f"SSH identity file not found: {expanded}") from exc
+    except OSError as exc:
+        raise ProvisioningError(f"Failed to stat SSH identity file '{expanded}': {exc}") from exc
+
+    if stat.S_ISLNK(st.st_mode):
+        raise ProvisioningError(f"Invalid --scp-identity path '{raw}': symlinks are not allowed.")
+    if not stat.S_ISREG(st.st_mode):
+        raise ProvisioningError(f"SSH identity path is not a regular file: {expanded}")
+
+    return expanded.resolve()
 
 
 def validate_scp_cert_dir(path: Path) -> Path:
@@ -229,6 +424,90 @@ def validate_scp_cert_dir(path: Path) -> Path:
     if resolved.exists() and not resolved.is_dir():
         raise ProvisioningError(f"Invalid --cert-dir path '{resolved}': path exists and is not a directory.")
     return resolved
+
+
+def _validate_local_cert_file(path: Path, label: str) -> Path:
+    """Validate a local PEM certificate/key file fail-closed (rejects symlinks and non-regular files)."""
+    raw = str(path)
+    if not raw or not raw.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ProvisioningError(f"Invalid {label} path: empty or contains control characters.")
+    if raw.startswith("-"):
+        raise ProvisioningError(f"Invalid {label} path '{raw}': leading '-' is not allowed.")
+    if ".." in path.parts:
+        raise ProvisioningError(f"Invalid {label} path '{raw}': parent traversal '..' is not allowed.")
+    if path.is_symlink():
+        raise ProvisioningError(f"Invalid {label} path '{path.name}': symlinks are not allowed.")
+    try:
+        st = path.lstat()
+    except FileNotFoundError as exc:
+        raise ProvisioningError(f"{label} file not found: {path}") from exc
+    except OSError as exc:
+        raise ProvisioningError(f"Failed to access {label} file '{path}': {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise ProvisioningError(f"Invalid {label} path '{path.name}': symlinks are not allowed.")
+    if not stat.S_ISREG(st.st_mode):
+        raise ProvisioningError(f"{label} path is not a regular file: {path}")
+    return path.resolve()
+
+
+def resolve_local_cert_dir(cert_dir: Path, gateway_id: str) -> tuple[Path, Path, Path]:
+    """Resolve local mTLS bundle from --cert-dir supporting broker/+clients/ or flat layout."""
+    clean_gw_id = validate_gateway_id(gateway_id)
+    clean_dir = validate_scp_cert_dir(cert_dir)
+    if not clean_dir.is_dir():
+        raise ProvisioningError(f"Local --cert-dir directory not found: {clean_dir}")
+
+    broker_dir = clean_dir / "broker"
+    clients_dir = clean_dir / "clients"
+    for subdir in (broker_dir, clients_dir):
+        if subdir.is_symlink():
+            raise ProvisioningError(
+                f"Invalid --cert-dir subdirectory '{subdir.name}': symlinks are not allowed."
+            )
+
+    s_ca = broker_dir / "ca.crt"
+    s_cert = clients_dir / f"{clean_gw_id}.crt"
+    s_key = clients_dir / f"{clean_gw_id}.key"
+
+    f_ca = clean_dir / "ca.crt"
+    f_cert = clean_dir / f"{clean_gw_id}.crt"
+    f_key = clean_dir / f"{clean_gw_id}.key"
+
+    for candidate in (s_ca, s_cert, s_key, f_ca, f_cert, f_key):
+        if candidate.is_symlink():
+            raise ProvisioningError(
+                f"Invalid certificate path '{candidate.name}' in --cert-dir: symlinks are not allowed."
+            )
+
+    structured_bundle = (s_ca, s_cert, s_key)
+    flat_bundle = (f_ca, f_cert, f_key)
+    structured_complete = (
+        broker_dir.is_dir() and clients_dir.is_dir() and all(p.is_file() for p in structured_bundle)
+    )
+    flat_complete = all(p.is_file() for p in flat_bundle)
+
+    if structured_complete and flat_complete:
+        raise ProvisioningError(
+            f"Ambiguous local --cert-dir '{clean_dir}': contains both structured "
+            f"(broker/ca.crt + clients/{clean_gw_id}.{{crt,key}}) and flat certificate layouts."
+        )
+    if structured_complete:
+        return (
+            _validate_local_cert_file(s_ca, "CA cert"),
+            _validate_local_cert_file(s_cert, "Client cert"),
+            _validate_local_cert_file(s_key, "Client key"),
+        )
+    if flat_complete:
+        return (
+            _validate_local_cert_file(f_ca, "CA cert"),
+            _validate_local_cert_file(f_cert, "Client cert"),
+            _validate_local_cert_file(f_key, "Client key"),
+        )
+
+    raise ProvisioningError(
+        f"Incomplete mTLS certificate bundle in --cert-dir '{clean_dir}': expected either "
+        f"broker/ca.crt + clients/{clean_gw_id}.{{crt,key}} or flat ca.crt + {clean_gw_id}.{{crt,key}}."
+    )
 
 
 def _format_scp_remote_spec(host: str, user: Optional[str], remote_dir: str, filename: str) -> str:
@@ -526,72 +805,102 @@ def flash_gateway_nvs_esptool(
 def add_gateway_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     """Register Gateway full-flash and mTLS NVS provisioning CLI arguments."""
     parser.add_argument(
+        "-g",
         "--gateway-id",
         default="gw-a",
-        help="Canonical Gateway ID matching CONFIG_GATEWAY_ID and client cert CN (default: gw-a).",
+        action=_TrackExplicitAction,
+        help="Canonical Gateway ID matching CONFIG_GATEWAY_ID and client cert CN (default: gw-a; env: GATEWAY_ID).",
+    )
+    parser.add_argument(
+        "-e",
+        "--env-file",
+        default=None,
+        type=Path,
+        action=_TrackExplicitAction,
+        help="Path to KEY=VALUE env file for gateway options (env fallback: PROVISION_ENV_FILE; CLI > env > env-file > default).",
     )
     parser.add_argument(
         "--ca-cert",
         default=None,
         type=Path,
-        help="Path to Broker CA certificate PEM (ca.crt). Optional when using --scp-host / GATEWAY_SCP_HOST.",
+        action=_TrackExplicitAction,
+        help="Path to Broker CA certificate PEM (ca.crt; env: GATEWAY_CA_CERT). Optional when using --cert-dir or --scp-host.",
     )
     parser.add_argument(
         "--client-cert",
         default=None,
         type=Path,
-        help="Path to Gateway client certificate PEM (e.g. gw-a.crt). Optional when using SCP.",
+        action=_TrackExplicitAction,
+        help="Path to Gateway client certificate PEM (e.g. gw-a.crt; env: GATEWAY_CLIENT_CERT). Optional when using --cert-dir or SCP.",
     )
     parser.add_argument(
         "--client-key",
         default=None,
         type=Path,
-        help="Path to Gateway client private key PEM (e.g. gw-a.key). Optional when using SCP.",
+        action=_TrackExplicitAction,
+        help="Path to Gateway client private key PEM (e.g. gw-a.key; env: GATEWAY_CLIENT_KEY). Optional when using --cert-dir or SCP.",
     )
 
     # Parameterized SCP options (env fallbacks: GATEWAY_SCP_*, GATEWAY_CERT_DIR)
     parser.add_argument(
         "--scp-host",
         default=None,
+        action=_TrackExplicitAction,
         help="Remote host/IP to fetch mTLS certs via scp (env fallback: GATEWAY_SCP_HOST).",
     )
     parser.add_argument(
         "--scp-user",
         default=None,
+        action=_TrackExplicitAction,
         help="SSH username for scp cert fetch (env fallback: GATEWAY_SCP_USER).",
     )
     parser.add_argument(
         "--scp-port",
         type=int,
         default=None,
+        action=_TrackExplicitAction,
         help="SSH port for scp cert fetch (env fallback: GATEWAY_SCP_PORT).",
     )
     parser.add_argument(
         "--scp-identity",
         type=Path,
         default=None,
-        help="SSH private key file for scp cert fetch (env fallback: GATEWAY_SCP_IDENTITY).",
+        action=_TrackExplicitAction,
+        help="SSH private key file for scp cert fetch (supports ~/...; env fallback: GATEWAY_SCP_IDENTITY).",
     )
     parser.add_argument(
         "--scp-remote-dir",
         default=None,
-        help="Remote flat directory containing ca.crt, <gw-id>.crt, <gw-id>.key (env: GATEWAY_SCP_REMOTE_DIR).",
+        action=_TrackExplicitAction,
+        help="Remote flat directory containing ca.crt, <gw-id>.crt, <gw-id>.key (supports ~/...; env: GATEWAY_SCP_REMOTE_DIR).",
+    )
+    parser.add_argument(
+        "--scp-remote-secrets-dir",
+        default=None,
+        action=_TrackExplicitAction,
+        help="Remote root directory with broker/ca.crt and clients/<gw-id>.{crt,key} (supports ~/...; env: GATEWAY_SCP_REMOTE_SECRETS_DIR).",
     )
     parser.add_argument(
         "--scp-remote-ca-dir",
         default=None,
-        help="Remote directory override for ca.crt (env fallback: GATEWAY_SCP_REMOTE_CA_DIR).",
+        action=_TrackExplicitAction,
+        help="Remote directory override for ca.crt (supports ~/...; env fallback: GATEWAY_SCP_REMOTE_CA_DIR).",
     )
     parser.add_argument(
         "--scp-remote-client-dir",
         default=None,
-        help="Remote directory override for <gw-id>.crt and <gw-id>.key (env: GATEWAY_SCP_REMOTE_CLIENT_DIR).",
+        action=_TrackExplicitAction,
+        help="Remote directory override for <gw-id>.crt and <gw-id>.key (supports ~/...; env: GATEWAY_SCP_REMOTE_CLIENT_DIR).",
     )
     parser.add_argument(
         "--cert-dir",
         type=Path,
         default=None,
-        help="Optional local target directory for scp-fetched certs (default: wiped 0700 temp dir; env: GATEWAY_CERT_DIR).",
+        action=_TrackExplicitAction,
+        help=(
+            "Local certificate directory (broker/+clients/ or flat layout when SCP is not set), "
+            "or optional download destination in SCP mode (env: GATEWAY_CERT_DIR)."
+        ),
     )
     parser.add_argument(
         "--scp-path",
@@ -600,7 +909,13 @@ def add_gateway_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentP
     )
 
     # Serial & Full-Flash options (prebuilt binaries only; never invokes idf.py build)
-    parser.add_argument("--port", default=None, help="ESP32 serial port (e.g. /dev/ttyUSB0).")
+    parser.add_argument(
+        "-p",
+        "--port",
+        default=None,
+        action=_TrackExplicitAction,
+        help="ESP32 serial port (e.g. /dev/ttyUSB0; env fallback: PROVISION_PORT, ESPPORT).",
+    )
     parser.add_argument("--baud", type=int, default=460800, help="Serial baud rate (default: 460800).")
     parser.add_argument(
         "--nvs-offset",
@@ -615,10 +930,12 @@ def add_gateway_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentP
         help="NVS partition size in bytes (default: 0x6000).",
     )
     parser.add_argument(
+        "-b",
         "--build-dir",
         type=Path,
         default=None,
-        help="Path to prebuilt ESP-IDF build/ directory containing flasher_args.json (never runs idf.py build).",
+        action=_TrackExplicitAction,
+        help="Path to prebuilt ESP-IDF build/ directory containing flasher_args.json (never runs idf.py build; env: GATEWAY_BUILD_DIR).",
     )
     parser.add_argument(
         "--bootloader-bin",
@@ -648,7 +965,8 @@ def add_gateway_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentP
         "--firmware-bin",
         type=Path,
         default=None,
-        help="Optional path to gateway_master.bin to flash alongside NVS.",
+        action=_TrackExplicitAction,
+        help="Optional path to gateway_master.bin to flash alongside NVS (env: GATEWAY_FIRMWARE_BIN).",
     )
     parser.add_argument(
         "--firmware-offset",
@@ -688,111 +1006,220 @@ def build_parser() -> argparse.ArgumentParser:
     return add_gateway_arguments(parser)
 
 
-def _resolve_scp_env_options(args: argparse.Namespace) -> dict[str, object]:
-    """Resolve SCP options from CLI args with environment variable fallbacks."""
-    scp_host = args.scp_host if args.scp_host is not None else os.environ.get("GATEWAY_SCP_HOST")
-    if scp_host == "":
-        scp_host = None
+def _is_cli_explicit(args: argparse.Namespace, dest: str, default: Any = None) -> bool:
+    """Return True if a CLI option destination was explicitly supplied on the command line."""
+    explicit_cli = getattr(args, "_explicit_cli_args", None)
+    if isinstance(explicit_cli, set):
+        return dest in explicit_cli
+    val = getattr(args, dest, default)
+    return val is not None and val != default
 
-    scp_user = args.scp_user if args.scp_user is not None else os.environ.get("GATEWAY_SCP_USER")
-    if scp_user == "":
-        scp_user = None
 
-    scp_port: Optional[int] = args.scp_port
-    if scp_port is None:
-        env_port = os.environ.get("GATEWAY_SCP_PORT")
-        if env_port is not None and env_port.strip() != "":
-            try:
-                scp_port = int(env_port.strip(), 10)
-            except ValueError as exc:
-                raise ProvisioningError(f"Invalid GATEWAY_SCP_PORT '{env_port}': must be an integer.") from exc
+def _resolve_str_option(
+    args: argparse.Namespace,
+    dest: str,
+    env_keys: tuple[str, ...],
+    env_file_values: dict[str, str],
+    default: Optional[str] = None,
+) -> Optional[str]:
+    """Resolve a string option with precedence CLI > env > --env-file > default."""
+    if _is_cli_explicit(args, dest, default=default):
+        val = getattr(args, dest, default)
+        return None if val is None else str(val)
+    for key in env_keys:
+        env_val = os.environ.get(key)
+        if env_val is not None and env_val != "":
+            return env_val
+    for key in env_keys:
+        file_val = env_file_values.get(key)
+        if file_val is not None and file_val != "":
+            return file_val
+    return default
 
-    scp_identity: Optional[Path] = args.scp_identity
-    if scp_identity is None:
-        env_identity = os.environ.get("GATEWAY_SCP_IDENTITY")
-        if env_identity is not None and env_identity.strip() != "":
-            scp_identity = Path(env_identity.strip())
 
-    scp_remote_dir = (
-        args.scp_remote_dir if args.scp_remote_dir is not None else os.environ.get("GATEWAY_SCP_REMOTE_DIR")
-    )
-    if scp_remote_dir == "":
-        scp_remote_dir = None
+def _resolve_path_option(
+    args: argparse.Namespace,
+    dest: str,
+    env_key: str,
+    env_file_values: dict[str, str],
+) -> Optional[Path]:
+    """Resolve a filesystem path option with precedence CLI > env > --env-file > None."""
+    if _is_cli_explicit(args, dest):
+        val = getattr(args, dest, None)
+        if val is None:
+            return None
+        return val if isinstance(val, Path) else Path(val)
+    env_val = os.environ.get(env_key)
+    if env_val is not None and env_val != "":
+        return Path(env_val)
+    file_val = env_file_values.get(env_key)
+    if file_val is not None and file_val != "":
+        return Path(file_val)
+    return None
 
-    scp_remote_ca_dir = (
-        args.scp_remote_ca_dir
-        if args.scp_remote_ca_dir is not None
-        else os.environ.get("GATEWAY_SCP_REMOTE_CA_DIR")
-    )
-    if scp_remote_ca_dir == "":
-        scp_remote_ca_dir = None
 
-    scp_remote_client_dir = (
-        args.scp_remote_client_dir
-        if args.scp_remote_client_dir is not None
-        else os.environ.get("GATEWAY_SCP_REMOTE_CLIENT_DIR")
-    )
-    if scp_remote_client_dir == "":
-        scp_remote_client_dir = None
+def _resolve_scp_port_option(
+    args: argparse.Namespace,
+    env_file_values: dict[str, str],
+) -> Optional[int]:
+    """Resolve SCP port integer with precedence CLI > env > --env-file > None."""
+    if _is_cli_explicit(args, "scp_port"):
+        return getattr(args, "scp_port", None)
+    env_port = os.environ.get("GATEWAY_SCP_PORT")
+    if env_port is not None and env_port != "":
+        try:
+            return int(env_port.strip(), 10)
+        except ValueError as exc:
+            raise ProvisioningError(f"Invalid GATEWAY_SCP_PORT '{env_port}': must be an integer.") from exc
+    file_port = env_file_values.get("GATEWAY_SCP_PORT")
+    if file_port is not None and file_port != "":
+        try:
+            return int(file_port.strip(), 10)
+        except ValueError as exc:
+            raise ProvisioningError("Invalid GATEWAY_SCP_PORT in --env-file: must be an integer.") from exc
+    return None
 
-    cert_dir: Optional[Path] = args.cert_dir
-    if cert_dir is None:
-        env_cert_dir = os.environ.get("GATEWAY_CERT_DIR")
-        if env_cert_dir is not None and env_cert_dir != "":
-            cert_dir = Path(env_cert_dir)
+
+def _resolve_gateway_options(args: argparse.Namespace) -> dict[str, Any]:
+    """Resolve Gateway options with strict precedence: CLI > env > --env-file > default."""
+    env_file_path: Optional[Path] = None
+    if _is_cli_explicit(args, "env_file"):
+        cli_env_file = getattr(args, "env_file", None)
+        if cli_env_file is not None:
+            env_file_path = cli_env_file if isinstance(cli_env_file, Path) else Path(cli_env_file)
+    else:
+        raw_env_file = os.environ.get("PROVISION_ENV_FILE")
+        if raw_env_file is not None and raw_env_file != "":
+            env_file_path = Path(raw_env_file)
+
+    env_file_values = load_gateway_env_file(env_file_path) if env_file_path is not None else {}
 
     return {
-        "scp_host": scp_host,
-        "scp_user": scp_user,
-        "scp_port": scp_port,
-        "scp_identity": scp_identity,
-        "scp_remote_dir": scp_remote_dir,
-        "scp_remote_ca_dir": scp_remote_ca_dir,
-        "scp_remote_client_dir": scp_remote_client_dir,
-        "cert_dir": cert_dir,
+        "gateway_id": _resolve_str_option(args, "gateway_id", ("GATEWAY_ID",), env_file_values, default="gw-a"),
+        "port": _resolve_str_option(args, "port", ("PROVISION_PORT", "ESPPORT"), env_file_values, default=None),
+        "build_dir": _resolve_path_option(args, "build_dir", "GATEWAY_BUILD_DIR", env_file_values),
+        "firmware_bin": _resolve_path_option(args, "firmware_bin", "GATEWAY_FIRMWARE_BIN", env_file_values),
+        "ca_cert": _resolve_path_option(args, "ca_cert", "GATEWAY_CA_CERT", env_file_values),
+        "client_cert": _resolve_path_option(args, "client_cert", "GATEWAY_CLIENT_CERT", env_file_values),
+        "client_key": _resolve_path_option(args, "client_key", "GATEWAY_CLIENT_KEY", env_file_values),
+        "cert_dir": _resolve_path_option(args, "cert_dir", "GATEWAY_CERT_DIR", env_file_values),
+        "scp_host": _resolve_str_option(args, "scp_host", ("GATEWAY_SCP_HOST",), env_file_values, default=None),
+        "scp_user": _resolve_str_option(args, "scp_user", ("GATEWAY_SCP_USER",), env_file_values, default=None),
+        "scp_port": _resolve_scp_port_option(args, env_file_values),
+        "scp_identity": _resolve_path_option(args, "scp_identity", "GATEWAY_SCP_IDENTITY", env_file_values),
+        "scp_remote_dir": _resolve_str_option(
+            args, "scp_remote_dir", ("GATEWAY_SCP_REMOTE_DIR",), env_file_values, default=None
+        ),
+        "scp_remote_secrets_dir": _resolve_str_option(
+            args, "scp_remote_secrets_dir", ("GATEWAY_SCP_REMOTE_SECRETS_DIR",), env_file_values, default=None
+        ),
+        "scp_remote_ca_dir": _resolve_str_option(
+            args, "scp_remote_ca_dir", ("GATEWAY_SCP_REMOTE_CA_DIR",), env_file_values, default=None
+        ),
+        "scp_remote_client_dir": _resolve_str_option(
+            args, "scp_remote_client_dir", ("GATEWAY_SCP_REMOTE_CLIENT_DIR",), env_file_values, default=None
+        ),
     }
 
 
 def run_provisioning(args: argparse.Namespace) -> int:
-    gateway_id = validate_gateway_id(args.gateway_id)
+    resolved = _resolve_gateway_options(args)
+    gateway_id = validate_gateway_id(str(resolved["gateway_id"]))
+
+    resolved_port: Optional[str] = resolved["port"]
+    if resolved_port is not None:
+        resolved_port = validate_serial_port(resolved_port)
 
     # Resolve & validate prebuilt full-flash segments fail-closed up front
     flash_spec = resolve_full_flash_images(
-        build_dir=getattr(args, "build_dir", None),
+        build_dir=resolved["build_dir"],
         bootloader_bin=getattr(args, "bootloader_bin", None),
         bootloader_offset=getattr(args, "bootloader_offset", 0x1000),
         partition_table_bin=getattr(args, "partition_table_bin", None),
         partition_table_offset=getattr(args, "partition_table_offset", 0x8000),
-        firmware_bin=args.firmware_bin,
+        firmware_bin=resolved["firmware_bin"],
         firmware_offset=args.firmware_offset,
         nvs_offset=args.nvs_offset,
         nvs_size=args.partition_size,
     )
 
-    scp_cfg = _resolve_scp_env_options(args)
-    local_certs_given = any(x is not None for x in (args.ca_cert, args.client_cert, args.client_key))
-    local_certs_complete = all(x is not None for x in (args.ca_cert, args.client_cert, args.client_key))
+    cli_scp_host = _is_cli_explicit(args, "scp_host")
+    cli_cert_dir = _is_cli_explicit(args, "cert_dir")
+    cli_local_certs_given = any(
+        _is_cli_explicit(args, dest) for dest in ("ca_cert", "client_cert", "client_key")
+    )
+    cli_local_certs_complete = all(
+        _is_cli_explicit(args, dest) and getattr(args, dest, None) is not None
+        for dest in ("ca_cert", "client_cert", "client_key")
+    )
 
-    if args.scp_host is not None and local_certs_given:
+    if cli_scp_host and cli_local_certs_given:
         raise ProvisioningError(
             "Ambiguous certificate source: specify either local --ca-cert/--client-cert/--client-key "
             "OR --scp-host, not both."
         )
+    if cli_cert_dir and not cli_scp_host and cli_local_certs_given:
+        raise ProvisioningError(
+            "Ambiguous certificate source: specify either local --ca-cert/--client-cert/--client-key "
+            "OR --cert-dir, not both."
+        )
 
-    use_scp = False
-    if local_certs_complete:
-        use_scp = False
-    elif local_certs_given:
-        raise ProvisioningError(
-            "All three of --ca-cert, --client-cert, and --client-key must be specified together."
-        )
-    elif scp_cfg["scp_host"] is not None:
-        use_scp = True
+    resolved_scp_host: Optional[str] = resolved["scp_host"]
+    resolved_cert_dir: Optional[Path] = resolved["cert_dir"]
+    resolved_ca_cert: Optional[Path] = resolved["ca_cert"]
+    resolved_client_cert: Optional[Path] = resolved["client_cert"]
+    resolved_client_key: Optional[Path] = resolved["client_key"]
+
+    resolved_local_certs_given = any(
+        x is not None for x in (resolved_ca_cert, resolved_client_cert, resolved_client_key)
+    )
+    resolved_local_certs_complete = all(
+        x is not None for x in (resolved_ca_cert, resolved_client_cert, resolved_client_key)
+    )
+
+    if cli_local_certs_complete:
+        cert_mode = "explicit_local"
+    elif cli_local_certs_given:
+        if resolved_scp_host is not None or resolved_cert_dir is not None:
+            raise ProvisioningError(
+                "Ambiguous or incomplete certificate source: specify all three of "
+                "--ca-cert, --client-cert, and --client-key together."
+            )
+        if not resolved_local_certs_complete:
+            raise ProvisioningError(
+                "All three of --ca-cert, --client-cert, and --client-key must be specified together."
+            )
+        cert_mode = "explicit_local"
+    elif cli_scp_host:
+        cert_mode = "scp"
+    elif cli_cert_dir and resolved_scp_host is None:
+        cert_mode = "local_cert_dir"
     else:
-        raise ProvisioningError(
-            "Missing mTLS certificate source: provide --ca-cert/--client-cert/--client-key "
-            "or configure --scp-host (or GATEWAY_SCP_HOST)."
-        )
+        if resolved_scp_host is not None and resolved_local_certs_given:
+            raise ProvisioningError(
+                "Ambiguous certificate source in environment/--env-file: cannot combine "
+                "GATEWAY_SCP_HOST with GATEWAY_CA_CERT/GATEWAY_CLIENT_CERT/GATEWAY_CLIENT_KEY."
+            )
+        if resolved_scp_host is None and resolved_cert_dir is not None and resolved_local_certs_given:
+            raise ProvisioningError(
+                "Ambiguous certificate source in environment/--env-file: cannot combine "
+                "GATEWAY_CERT_DIR with GATEWAY_CA_CERT/GATEWAY_CLIENT_CERT/GATEWAY_CLIENT_KEY."
+            )
+        if resolved_scp_host is not None:
+            cert_mode = "scp"
+        elif resolved_local_certs_complete:
+            cert_mode = "explicit_local"
+        elif resolved_local_certs_given:
+            raise ProvisioningError(
+                "All three of --ca-cert, --client-cert, and --client-key must be specified together."
+            )
+        elif resolved_cert_dir is not None:
+            cert_mode = "local_cert_dir"
+        else:
+            raise ProvisioningError(
+                "Missing mTLS certificate source: provide --ca-cert/--client-cert/--client-key, "
+                "local --cert-dir (or GATEWAY_CERT_DIR), or configure --scp-host (or GATEWAY_SCP_HOST)."
+            )
 
     scp_tmp_dir_obj: Optional[tempfile.TemporaryDirectory[str]] = None
     scp_temp_files: list[Path] = []
@@ -801,28 +1228,59 @@ def run_provisioning(args: argparse.Namespace) -> int:
     key_buf: Optional[bytearray] = None
 
     try:
-        if use_scp:
-            clean_host = validate_scp_host(str(scp_cfg["scp_host"]))
-            raw_ca_dir = scp_cfg["scp_remote_ca_dir"] or scp_cfg["scp_remote_dir"]
-            raw_client_dir = scp_cfg["scp_remote_client_dir"] or scp_cfg["scp_remote_dir"]
-            if not raw_ca_dir or not raw_client_dir:
+        if cert_mode == "scp":
+            clean_host = validate_scp_host(str(resolved_scp_host))
+            raw_remote_secrets_dir = resolved["scp_remote_secrets_dir"]
+            raw_remote_dir = resolved["scp_remote_dir"]
+            if raw_remote_secrets_dir is not None and raw_remote_dir is not None:
                 raise ProvisioningError(
-                    "SCP mode requires --scp-remote-dir (or both --scp-remote-ca-dir and --scp-remote-client-dir)."
+                    "Ambiguous SCP remote directory: specify either --scp-remote-secrets-dir "
+                    "or --scp-remote-dir, not both."
                 )
+
+            if raw_remote_secrets_dir is not None:
+                clean_secrets_dir = validate_scp_remote_dir(str(raw_remote_secrets_dir))
+                default_ca_dir = str(PurePosixPath(clean_secrets_dir) / "broker")
+                default_client_dir = str(PurePosixPath(clean_secrets_dir) / "clients")
+                raw_ca_dir = (
+                    resolved["scp_remote_ca_dir"] if resolved["scp_remote_ca_dir"] is not None else default_ca_dir
+                )
+                raw_client_dir = (
+                    resolved["scp_remote_client_dir"]
+                    if resolved["scp_remote_client_dir"] is not None
+                    else default_client_dir
+                )
+            else:
+                raw_ca_dir = (
+                    resolved["scp_remote_ca_dir"] if resolved["scp_remote_ca_dir"] is not None else raw_remote_dir
+                )
+                raw_client_dir = (
+                    resolved["scp_remote_client_dir"]
+                    if resolved["scp_remote_client_dir"] is not None
+                    else raw_remote_dir
+                )
+                if not raw_ca_dir or not raw_client_dir:
+                    raise ProvisioningError(
+                        "SCP mode requires --scp-remote-secrets-dir, --scp-remote-dir, "
+                        "or both --scp-remote-ca-dir and --scp-remote-client-dir."
+                    )
+
             clean_ca_dir = validate_scp_remote_dir(str(raw_ca_dir))
             clean_client_dir = validate_scp_remote_dir(str(raw_client_dir))
-            clean_user = validate_scp_user(str(scp_cfg["scp_user"])) if scp_cfg["scp_user"] is not None else None
+            clean_user = (
+                validate_scp_user(str(resolved["scp_user"])) if resolved["scp_user"] is not None else None
+            )
             clean_port = (
-                validate_scp_port(int(scp_cfg["scp_port"])) if scp_cfg["scp_port"] is not None else None
+                validate_scp_port(int(resolved["scp_port"])) if resolved["scp_port"] is not None else None
             )
             clean_identity = (
-                validate_scp_identity(scp_cfg["scp_identity"])
-                if isinstance(scp_cfg["scp_identity"], Path)
+                validate_scp_identity(resolved["scp_identity"])
+                if isinstance(resolved["scp_identity"], Path)
                 else None
             )
             clean_cert_dir = (
-                validate_scp_cert_dir(scp_cfg["cert_dir"])
-                if isinstance(scp_cfg["cert_dir"], Path)
+                validate_scp_cert_dir(resolved_cert_dir)
+                if isinstance(resolved_cert_dir, Path)
                 else None
             )
 
@@ -847,7 +1305,7 @@ def run_provisioning(args: argparse.Namespace) -> int:
                     logger.info("[DRY-RUN] Planned firmware segment: 0x%x -> %s", seg_off, seg_path)
                 return EXIT_SUCCESS
 
-            if not args.output_bin and not args.port:
+            if not args.output_bin and not resolved_port:
                 raise ProvisioningError("Either --port, --output-bin, or --dry-run must be specified")
 
             if clean_cert_dir is not None:
@@ -870,10 +1328,18 @@ def run_provisioning(args: argparse.Namespace) -> int:
             )
             if scp_tmp_dir_obj is not None:
                 scp_temp_files.extend([client_key_path, client_cert_path, ca_cert_path])
+        elif cert_mode == "local_cert_dir":
+            assert resolved_cert_dir is not None
+            ca_cert_path, client_cert_path, client_key_path = resolve_local_cert_dir(
+                resolved_cert_dir, gateway_id
+            )
         else:
-            ca_cert_path = args.ca_cert
-            client_cert_path = args.client_cert
-            client_key_path = args.client_key
+            assert resolved_ca_cert is not None
+            assert resolved_client_cert is not None
+            assert resolved_client_key is not None
+            ca_cert_path = _validate_local_cert_file(resolved_ca_cert, "CA cert")
+            client_cert_path = _validate_local_cert_file(resolved_client_cert, "Client cert")
+            client_key_path = _validate_local_cert_file(resolved_client_key, "Client key")
 
         for label, path in (
             ("CA cert", ca_cert_path),
@@ -883,7 +1349,7 @@ def run_provisioning(args: argparse.Namespace) -> int:
             if path is None or not path.is_file():
                 raise ProvisioningError(f"{label} file not found: {path}")
 
-        if not args.dry_run and not args.output_bin and not args.port:
+        if not args.dry_run and not args.output_bin and not resolved_port:
             raise ProvisioningError("Either --port, --output-bin, or --dry-run must be specified")
 
         ca_bytes = validate_pem_bytes(ca_cert_path.read_bytes(), "ca_cert", is_private_key=False)
@@ -944,11 +1410,11 @@ def run_provisioning(args: argparse.Namespace) -> int:
                 logger.info("[DRY-RUN] Planned firmware segment: 0x%x -> %s", seg_off, seg_path)
             return EXIT_SUCCESS
 
-        if args.port:
+        if resolved_port:
             esptool_bin = find_esptool_path(args.esptool_path)
             flash_gateway_nvs_esptool(
                 esptool_path=esptool_bin,
-                port=args.port,
+                port=resolved_port,
                 baud=args.baud,
                 nvs_offset=args.nvs_offset,
                 nvs_bin_path=target_bin,
