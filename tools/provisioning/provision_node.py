@@ -109,6 +109,7 @@ ALLOWED_ENV_FILE_KEYS = frozenset(
         "ESPPORT",
         "PROVISION_BUILD_DIR",
         "PROVISION_FIRMWARE_BIN",
+        "PROVISION_NO_STUB",
     }
 )
 _SAFE_ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
@@ -1250,6 +1251,7 @@ class ProvisioningConfig:
     password_stdin: bool = False
     env_file: Optional[Path] = None
     allow_insecure_http: bool = False
+    no_stub: bool = False
 
 
 def format_esptool_cmd(tool: str) -> list[str]:
@@ -1266,7 +1268,12 @@ def build_esptool_base_cmd(esptool_path: Optional[str] = None) -> list[str]:
     return format_esptool_cmd(find_esptool_path(esptool_path))
 
 
-def read_chip_mac(port: str, baud: int, esptool_path: Optional[str] = None) -> str:
+def read_chip_mac(
+    port: str,
+    baud: int,
+    esptool_path: Optional[str] = None,
+    no_stub: bool = False,
+) -> str:
     """Read factory eFuse MAC from ESP32 using esptool.py."""
     clean_port = validate_serial_port(port)
     cmd = build_esptool_base_cmd(esptool_path) + [
@@ -1274,8 +1281,10 @@ def read_chip_mac(port: str, baud: int, esptool_path: Optional[str] = None) -> s
         clean_port,
         "--baud",
         str(baud),
-        "read_mac",
     ]
+    if no_stub:
+        cmd.append("--no-stub")
+    cmd.append("read_mac")
     logger.info("Reading ESP32 eFuse MAC from port %s via esptool...", clean_port)
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
@@ -1296,6 +1305,7 @@ def read_nvs_partition(
     output_path: Path,
     esptool_path: Optional[str] = None,
     chip: str = "esp32",
+    no_stub: bool = False,
 ) -> None:
     """Read raw NVS partition image from ESP32 flash via `esptool read_flash`."""
     clean_port = validate_serial_port(port)
@@ -1312,11 +1322,17 @@ def read_nvs_partition(
         clean_port,
         "--baud",
         str(baud),
-        "read_flash",
-        hex(nvs_offset),
-        hex(nvs_size),
-        str(resolved_output),
     ]
+    if no_stub:
+        cmd.append("--no-stub")
+    cmd.extend(
+        [
+            "read_flash",
+            hex(nvs_offset),
+            hex(nvs_size),
+            str(resolved_output),
+        ]
+    )
     logger.info(
         "Inspecting existing NVS partition on %s (offset=0x%x, size=0x%x)...",
         clean_port,
@@ -1346,6 +1362,7 @@ def inspect_device_nvs_sec(
     nvs_size: int,
     esptool_path: Optional[str] = None,
     chip: str = "esp32",
+    no_stub: bool = False,
 ) -> NVSSecInspectionResult:
     """Read back and inspect the device NVS partition while zeroizing and wiping temporary data."""
     tmp_dir_obj = tempfile.TemporaryDirectory(prefix="nvs_readback_")
@@ -1361,6 +1378,7 @@ def inspect_device_nvs_sec(
             output_path=dump_path,
             esptool_path=esptool_path,
             chip=chip,
+            no_stub=no_stub,
         )
         raw_buf = bytearray(nvs_size)
         with open(dump_path, "rb") as dump_file:
@@ -1396,6 +1414,7 @@ def flash_device(
     chip: str = "esp32",
     before: Optional[str] = None,
     after: Optional[str] = None,
+    no_stub: bool = False,
 ) -> None:
     """Flash NVS partition and/or prebuilt firmware segments in a single `esptool write_flash` call."""
     clean_port = validate_serial_port(port)
@@ -1436,6 +1455,8 @@ def flash_device(
         cmd.extend(["--before", before])
     if after:
         cmd.extend(["--after", after])
+    if no_stub:
+        cmd.append("--no-stub")
     cmd.append("write_flash")
     if validated_wf_args:
         cmd.extend(validated_wf_args)
@@ -1521,6 +1542,7 @@ def run_provisioning(config: ProvisioningConfig) -> int:
                     nvs_size=config.nvs_partition_size,
                     esptool_path=config.esptool_path,
                     chip=flash_spec.chip,
+                    no_stub=config.no_stub,
                 )
                 if inspection.corrupt_or_unrecognized:
                     raise ProvisioningError(
@@ -1558,6 +1580,7 @@ def run_provisioning(config: ProvisioningConfig) -> int:
                             chip=flash_spec.chip,
                             before=flash_spec.before,
                             after=flash_spec.after,
+                            no_stub=config.no_stub,
                         )
                         logger.info("Firmware-only full flash completed while preserving existing nvs_sec.")
                     else:
@@ -1579,7 +1602,12 @@ def run_provisioning(config: ProvisioningConfig) -> int:
             logger.info("[DRY-RUN] Generated simulated test MAC: %s", target_mac)
         else:
             assert clean_port is not None
-            target_mac = read_chip_mac(clean_port, config.baud, config.esptool_path)
+            target_mac = read_chip_mac(
+                clean_port,
+                config.baud,
+                config.esptool_path,
+                no_stub=config.no_stub,
+            )
             logger.info("Successfully read chip eFuse MAC: %s", target_mac)
 
         # 3. Validate Backend URL & Lazily Resolve Bearer Token (only after DEC-SEC-06 confirms provisioning is needed)
@@ -1717,6 +1745,7 @@ def run_provisioning(config: ProvisioningConfig) -> int:
                 chip=flash_spec.chip,
                 before=flash_spec.before,
                 after=flash_spec.after,
+                no_stub=config.no_stub,
             )
             logger.info("Hardware provisioning and flashing completed successfully for MAC=%s.", target_mac)
 
@@ -1791,6 +1820,12 @@ def add_node_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentPars
         help="Serial port path (e.g. /dev/ttyUSB0 or COM3; fallback: PROVISION_PORT / ESPPORT)",
     )
     parser.add_argument("--baud", type=int, default=460800, help="Serial flashing baud rate")
+    parser.add_argument(
+        "--no-stub",
+        action="store_true",
+        default=False,
+        help="Disable esptool RAM stub flasher (use ROM bootloader; useful for WSL2 vhci_hcd/CH340 compatibility; fallback: PROVISION_NO_STUB)",
+    )
     parser.add_argument(
         "--mac",
         type=str,
@@ -1996,6 +2031,24 @@ def _nonempty_secret(val: Optional[str]) -> Optional[str]:
     return None
 
 
+_BOOL_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_BOOL_FALSE_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+def _parse_bool_flag(raw_value: Any, source_label: str) -> bool:
+    if isinstance(raw_value, bool):
+        return raw_value
+    if isinstance(raw_value, str):
+        normalized = raw_value.strip().lower()
+        if normalized in _BOOL_TRUE_VALUES:
+            return True
+        if normalized in _BOOL_FALSE_VALUES:
+            return False
+    raise ProvisioningError(
+        f"Invalid boolean value for {source_label}: expected one of 1/true/yes/on or 0/false/no/off."
+    )
+
+
 def _parse_network_id(raw_value: Any, source_label: str) -> int:
     if isinstance(raw_value, int) and not isinstance(raw_value, bool):
         parsed = raw_value
@@ -2127,6 +2180,18 @@ def config_from_args(
         )
         resolved_firmware_bin = Path(fw_str) if fw_str is not None else None
 
+    # no_stub: CLI > PROVISION_NO_STUB > env-file PROVISION_NO_STUB > False
+    if bool(getattr(args, "no_stub", False)):
+        resolved_no_stub = True
+    elif _nonempty_str(env.get("PROVISION_NO_STUB")) is not None:
+        resolved_no_stub = _parse_bool_flag(env.get("PROVISION_NO_STUB"), "PROVISION_NO_STUB")
+    elif _nonempty_str(env_file_values.get("PROVISION_NO_STUB")) is not None:
+        resolved_no_stub = _parse_bool_flag(
+            env_file_values.get("PROVISION_NO_STUB"), "--env-file PROVISION_NO_STUB"
+        )
+    else:
+        resolved_no_stub = False
+
     return ProvisioningConfig(
         port=resolved_port,
         baud=args.baud,
@@ -2160,6 +2225,7 @@ def config_from_args(
         password_stdin=bool(getattr(args, "password_stdin", False)),
         env_file=resolved_env_file,
         allow_insecure_http=bool(getattr(args, "allow_insecure_http", False)),
+        no_stub=resolved_no_stub,
     )
 
 

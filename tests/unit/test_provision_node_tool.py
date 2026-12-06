@@ -75,6 +75,7 @@ from tools.provisioning.provision_node import (
     FlashImageSpec,
     ProvisioningConfig,
     ProvisioningError,
+    _parse_bool_flag,
     _scrub_secret,
     _validate_bearer_token,
     build_parser,
@@ -89,6 +90,8 @@ from tools.provisioning.provision_node import (
     mask_secret,
     parse_flasher_args,
     parse_mac_from_esptool_output,
+    read_chip_mac,
+    read_nvs_partition,
     register_device_with_backend,
     resolve_full_flash_images,
     resolve_login_password,
@@ -1332,7 +1335,9 @@ class TestNodeHardwareLifecycleAndDECSec06(unittest.TestCase):
             captured_bufs.append(buf)
             real_zeroize(buf)
 
-        def fake_short_read(port, baud, nvs_offset, nvs_size, output_path, esptool_path=None, chip="esp32"):
+        def fake_short_read(
+            port, baud, nvs_offset, nvs_size, output_path, esptool_path=None, chip="esp32", no_stub=False
+        ):
             output_path.write_bytes(b"\xaa" * (nvs_size - 1))
 
         with (
@@ -2433,6 +2438,252 @@ class TestSecurityRemediationHardening(unittest.TestCase):
                 )
             self.assertIn("token_type", str(type_ctx.exception))
             self.assertEqual(mock_urlopen.call_count, 1)
+
+
+class TestNoStubSupport(unittest.TestCase):
+    """Test --no-stub / PROVISION_NO_STUB parsing, precedence, fail-closed validation, and esptool propagation."""
+
+    def test_parse_bool_flag_valid_and_invalid(self):
+        self.assertIs(_parse_bool_flag(True, "test"), True)
+        self.assertIs(_parse_bool_flag(False, "test"), False)
+        for truthy in ("1", "true", "TRUE", "True", " yes ", "ON", "On"):
+            self.assertIs(_parse_bool_flag(truthy, "test"), True, f"Failed for {truthy!r}")
+        for falsy in ("0", "false", "FALSE", "False", " no ", "OFF", "Off"):
+            self.assertIs(_parse_bool_flag(falsy, "test"), False, f"Failed for {falsy!r}")
+        for invalid in ("2", "maybe", "tru", "fals", "", "   ", 1, 0, None):
+            with self.assertRaises(ProvisioningError, msg=f"Should reject {invalid!r}"):
+                _parse_bool_flag(invalid, "PROVISION_NO_STUB")
+
+    def test_read_chip_mac_no_stub_flag_placement(self):
+        captured: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            captured.append(list(cmd))
+            self.assertFalse(kwargs.get("shell", False))
+            return MagicMock(returncode=0, stdout="MAC: 24:0a:c4:01:02:03\n", stderr="")
+
+        with (
+            patch("tools.provisioning.provision_node.find_esptool_path", return_value="/usr/bin/esptool.py"),
+            patch("tools.provisioning.provision_node.subprocess.run", side_effect=fake_run),
+        ):
+            self.assertEqual(read_chip_mac("/dev/ttyUSB0", 115200), "240ac4010203")
+            self.assertEqual(read_chip_mac("/dev/ttyUSB0", 115200, no_stub=False), "240ac4010203")
+            self.assertEqual(read_chip_mac("/dev/ttyUSB0", 115200, no_stub=True), "240ac4010203")
+
+        self.assertNotIn("--no-stub", captured[0])
+        self.assertNotIn("--no-stub", captured[1])
+        self.assertIn("--no-stub", captured[2])
+        self.assertLess(captured[2].index("--no-stub"), captured[2].index("read_mac"))
+
+    def test_read_nvs_partition_and_inspect_device_nvs_sec_no_stub_flag_placement(self):
+        captured: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            captured.append(list(cmd))
+            self.assertFalse(kwargs.get("shell", False))
+            Path(cmd[-1]).write_bytes(b"\xff" * DEFAULT_PARTITION_SIZE)
+            return MagicMock(returncode=0, stdout="Read OK", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_default = Path(tmpdir) / "nvs_default.bin"
+            out_nostub = Path(tmpdir) / "nvs_nostub.bin"
+            with (
+                patch("tools.provisioning.provision_node.find_esptool_path", return_value="/usr/bin/esptool.py"),
+                patch("tools.provisioning.provision_node.subprocess.run", side_effect=fake_run),
+            ):
+                read_nvs_partition("/dev/ttyUSB0", 115200, 0x9000, DEFAULT_PARTITION_SIZE, out_default)
+                read_nvs_partition(
+                    "/dev/ttyUSB0", 115200, 0x9000, DEFAULT_PARTITION_SIZE, out_nostub, no_stub=True
+                )
+                res_default = inspect_device_nvs_sec("/dev/ttyUSB0", 115200, 0x9000, DEFAULT_PARTITION_SIZE)
+                res_nostub = inspect_device_nvs_sec(
+                    "/dev/ttyUSB0", 115200, 0x9000, DEFAULT_PARTITION_SIZE, no_stub=True
+                )
+
+        self.assertTrue(res_default.is_erased)
+        self.assertTrue(res_nostub.is_erased)
+        self.assertNotIn("--no-stub", captured[0])
+        self.assertIn("--no-stub", captured[1])
+        self.assertLess(captured[1].index("--no-stub"), captured[1].index("read_flash"))
+        self.assertNotIn("--no-stub", captured[2])
+        self.assertIn("--no-stub", captured[3])
+        self.assertLess(captured[3].index("--no-stub"), captured[3].index("read_flash"))
+
+    def test_flash_device_no_stub_flag_placement(self):
+        captured: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            captured.append(list(cmd))
+            self.assertFalse(kwargs.get("shell", False))
+            return MagicMock(returncode=0, stdout="Wrote OK", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            nvs_bin = Path(tmpdir) / "nvs.bin"
+            nvs_bin.write_bytes(b"\xff" * DEFAULT_PARTITION_SIZE)
+            with (
+                patch("tools.provisioning.provision_node.find_esptool_path", return_value="/usr/bin/esptool.py"),
+                patch("tools.provisioning.provision_node.subprocess.run", side_effect=fake_run),
+            ):
+                flash_device(
+                    port="/dev/ttyUSB0",
+                    baud=115200,
+                    nvs_offset=0x9000,
+                    nvs_bin=nvs_bin,
+                    before="default_reset",
+                    after="hard_reset",
+                )
+                flash_device(
+                    port="/dev/ttyUSB0",
+                    baud=115200,
+                    nvs_offset=0x9000,
+                    nvs_bin=nvs_bin,
+                    before="default_reset",
+                    after="hard_reset",
+                    no_stub=True,
+                )
+
+        self.assertNotIn("--no-stub", captured[0])
+        self.assertIn("--no-stub", captured[1])
+        self.assertLess(captured[1].index("--no-stub"), captured[1].index("write_flash"))
+
+    def test_run_provisioning_propagates_no_stub_blank_and_already_provisioned(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            build_dir = _create_prebuilt_build_dir(Path(tmpdir))
+
+            # Flow 1: Blank node -> read_flash, read_mac, write_flash all receive --no-stub before subcommand
+            blank_cmds: list[list[str]] = []
+
+            def fake_run_blank(cmd, **kwargs):
+                blank_cmds.append(list(cmd))
+                if "read_flash" in cmd:
+                    Path(cmd[-1]).write_bytes(b"\xff" * DEFAULT_PARTITION_SIZE)
+                    return MagicMock(returncode=0, stdout="Read OK", stderr="")
+                if "read_mac" in cmd:
+                    return MagicMock(returncode=0, stdout="MAC: 24:0a:c4:01:02:03\n", stderr="")
+                if "write_flash" in cmd:
+                    return MagicMock(returncode=0, stdout="Wrote OK", stderr="")
+                raise AssertionError(f"Unexpected esptool command: {cmd}")
+
+            with (
+                patch("tools.provisioning.provision_node.find_esptool_path", return_value="/usr/bin/esptool.py"),
+                patch("tools.provisioning.provision_node.subprocess.run", side_effect=fake_run_blank),
+            ):
+                rc_blank = run_provisioning(
+                    ProvisioningConfig(
+                        port="/dev/ttyUSB0",
+                        baud=115200,
+                        build_dir=build_dir,
+                        mock_backend=True,
+                        dry_run=False,
+                        no_stub=True,
+                    )
+                )
+
+            self.assertEqual(rc_blank, EXIT_SUCCESS)
+            self.assertEqual(len(blank_cmds), 3)
+            for cmd, subcmd in zip(blank_cmds, ("read_flash", "read_mac", "write_flash")):
+                self.assertIn("--no-stub", cmd)
+                self.assertLess(cmd.index("--no-stub"), cmd.index(subcmd))
+
+            # Flow 2: Already-provisioned node (DEC-SEC-06 firmware-only upgrade) -> read_flash and write_flash
+            existing_nvs = synthesize_nvs_partition(
+                device_mac="112233445566",
+                k_join_hex="aa" * 32,
+                join_counter=7,
+                k_beacon_hex="bb" * 32,
+            )
+            upgrade_cmds: list[list[str]] = []
+
+            def fake_run_upgrade(cmd, **kwargs):
+                upgrade_cmds.append(list(cmd))
+                if "read_flash" in cmd:
+                    Path(cmd[-1]).write_bytes(existing_nvs)
+                    return MagicMock(returncode=0, stdout="Read OK", stderr="")
+                if "write_flash" in cmd:
+                    return MagicMock(returncode=0, stdout="Wrote OK", stderr="")
+                raise AssertionError(f"Unexpected esptool command: {cmd}")
+
+            with (
+                patch("tools.provisioning.provision_node.find_esptool_path", return_value="/usr/bin/esptool.py"),
+                patch("tools.provisioning.provision_node.subprocess.run", side_effect=fake_run_upgrade),
+                patch("tools.provisioning.provision_node.register_device_with_backend") as mock_reg,
+            ):
+                rc_upgrade = run_provisioning(
+                    ProvisioningConfig(
+                        port="/dev/ttyUSB0",
+                        baud=115200,
+                        build_dir=build_dir,
+                        mock_backend=True,
+                        dry_run=False,
+                        no_stub=True,
+                    )
+                )
+
+            self.assertEqual(rc_upgrade, EXIT_SUCCESS)
+            mock_reg.assert_not_called()
+            self.assertEqual(len(upgrade_cmds), 2)
+            for cmd, subcmd in zip(upgrade_cmds, ("read_flash", "write_flash")):
+                self.assertIn("--no-stub", cmd)
+                self.assertLess(cmd.index("--no-stub"), cmd.index(subcmd))
+            # DEC-SEC-06: NVS partition offset 0x9000 must NOT be written
+            self.assertNotIn("0x9000", upgrade_cmds[1])
+
+    def test_config_from_args_no_stub_precedence_and_fail_closed(self):
+        self.assertIn("PROVISION_NO_STUB", ALLOWED_ENV_FILE_KEYS)
+        parser = build_parser()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            env_file_true = root / "true.env"
+            env_file_true.write_text("PROVISION_NO_STUB=1\n", encoding="utf-8")
+
+            # Default is False
+            cfg_default = config_from_args(parser.parse_args([]), environ={})
+            self.assertFalse(cfg_default.no_stub)
+
+            # --env-file enables no_stub
+            cfg_file = config_from_args(parser.parse_args(["-e", str(env_file_true)]), environ={})
+            self.assertTrue(cfg_file.no_stub)
+
+            # env PROVISION_NO_STUB=0 overrides --env-file PROVISION_NO_STUB=1
+            cfg_env_override = config_from_args(
+                parser.parse_args(["-e", str(env_file_true)]),
+                environ={"PROVISION_NO_STUB": "0"},
+            )
+            self.assertFalse(cfg_env_override.no_stub)
+
+            # CLI --no-stub overrides env PROVISION_NO_STUB=0
+            cfg_cli_override = config_from_args(
+                parser.parse_args(["-e", str(env_file_true), "--no-stub"]),
+                environ={"PROVISION_NO_STUB": "0"},
+            )
+            self.assertTrue(cfg_cli_override.no_stub)
+
+            # Case-insensitive valid values in env
+            for raw, expected in (
+                ("1", True),
+                ("true", True),
+                ("YES", True),
+                ("On", True),
+                ("0", False),
+                ("FALSE", False),
+                ("no", False),
+                ("off", False),
+            ):
+                cfg_val = config_from_args(parser.parse_args([]), environ={"PROVISION_NO_STUB": raw})
+                self.assertIs(cfg_val.no_stub, expected)
+
+            # Invalid values in env fail closed
+            for bad in ("2", "maybe", "tru"):
+                with self.assertRaises(ProvisioningError):
+                    config_from_args(parser.parse_args([]), environ={"PROVISION_NO_STUB": bad})
+
+            # Invalid values in --env-file fail closed
+            for idx, bad in enumerate(("2", "maybe", "tru")):
+                bad_file = root / f"bad_{idx}.env"
+                bad_file.write_text(f"PROVISION_NO_STUB={bad}\n", encoding="utf-8")
+                with self.assertRaises(ProvisioningError):
+                    config_from_args(parser.parse_args(["-e", str(bad_file)]), environ={})
 
 
 if __name__ == "__main__":
