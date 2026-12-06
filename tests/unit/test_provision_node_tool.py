@@ -11,6 +11,7 @@ Verifies:
 
 from __future__ import annotations
 
+import http.server
 import io
 import json
 import logging
@@ -22,6 +23,7 @@ import shutil
 import stat
 import struct
 import tempfile
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 import urllib.error
@@ -61,13 +63,20 @@ from tools.provisioning.nvs_generator import (
     validate_mac,
 )
 from tools.provisioning.provision_node import (
+    ALLOWED_ENV_FILE_KEYS,
+    DEFAULT_BACKEND_URL,
+    DEFAULT_NETWORK_ID,
     EXIT_CONFLICT,
     EXIT_ERROR,
     EXIT_SUCCESS,
+    MAX_BACKEND_RESPONSE_BYTES,
+    MAX_BEARER_TOKEN_LEN,
     DeviceAlreadyProvisionedError,
     FlashImageSpec,
     ProvisioningConfig,
     ProvisioningError,
+    _scrub_secret,
+    _validate_bearer_token,
     build_parser,
     config_from_args,
     find_esptool_path,
@@ -75,13 +84,17 @@ from tools.provisioning.provision_node import (
     generate_csprng_key_bytes,
     generate_synthetic_mac,
     inspect_device_nvs_sec,
+    load_provision_env_file,
+    login_with_backend,
     mask_secret,
     parse_flasher_args,
     parse_mac_from_esptool_output,
     register_device_with_backend,
     resolve_full_flash_images,
+    resolve_login_password,
     run_provisioning,
     secure_wipe_file,
+    validate_backend_url,
     validate_no_segment_overlaps,
     validate_safe_binary_path,
     zeroize_memory,
@@ -264,7 +277,7 @@ class TestBackendRegistration(unittest.TestCase):
         self.mac = "001122334455"
         self.k_join = "00" * 32
 
-    @patch("urllib.request.urlopen")
+    @patch("tools.provisioning.provision_node._urlopen_no_redirect")
     def test_successful_registration_201(self, mock_urlopen):
         mock_response = MagicMock()
         mock_response.read.return_value = json.dumps(
@@ -300,7 +313,7 @@ class TestBackendRegistration(unittest.TestCase):
         self.assertEqual(payload["k_join"], self.k_join)
         self.assertEqual(payload["network_id"], 1)
 
-    @patch("urllib.request.urlopen")
+    @patch("tools.provisioning.provision_node._urlopen_no_redirect")
     def test_conflict_409_aborts_immediately(self, mock_urlopen):
         http_error = urllib.error.HTTPError(
             url="http://backend/api/v1/devices/provision",
@@ -322,7 +335,7 @@ class TestBackendRegistration(unittest.TestCase):
         # 409 must not be retried: call count must be 1
         self.assertEqual(mock_urlopen.call_count, 1)
 
-    @patch("urllib.request.urlopen")
+    @patch("tools.provisioning.provision_node._urlopen_no_redirect")
     def test_bad_request_400_aborts_immediately(self, mock_urlopen):
         http_error = urllib.error.HTTPError(
             url="http://backend/api/v1/devices/provision",
@@ -344,7 +357,7 @@ class TestBackendRegistration(unittest.TestCase):
         self.assertEqual(mock_urlopen.call_count, 1)
 
     @patch("time.sleep")
-    @patch("urllib.request.urlopen")
+    @patch("tools.provisioning.provision_node._urlopen_no_redirect")
     def test_retry_on_transient_failure_then_success(self, mock_urlopen, mock_sleep):
         # Attempt 1: 500 Internal Error, Attempt 2: 201 Success
         http_error = urllib.error.HTTPError(
@@ -1528,6 +1541,898 @@ class TestNodeHardwareLifecycleAndDECSec06(unittest.TestCase):
         self.assertEqual(rc_small, EXIT_ERROR)
         self.assertEqual(rc_dash_outdir, EXIT_ERROR)
         mock_backend.assert_not_called()
+
+
+class TestBackendAutoLoginAndURLValidation(unittest.TestCase):
+    """Test Backend auto-login (/api/v1/auth/login), URL transport security, and secret masking."""
+
+    @patch("tools.provisioning.provision_node._urlopen_no_redirect")
+    def test_login_with_backend_success_and_no_secret_logs(self, mock_urlopen):
+        mock_resp = MagicMock()
+        mock_resp.read.return_value = json.dumps(
+            {"token_type": "Bearer", "access_token": "REPLACE_TEST_JWT_TOKEN_123", "expires_in": 900, "role": "ADMIN"}
+        ).encode("utf-8")
+        mock_urlopen.return_value.__enter__.return_value = mock_resp
+
+        with self.assertLogs("provision_node", level="INFO") as logs:
+            tok = login_with_backend(
+                "https://backend.example.invalid/",
+                "admin_user",
+                "REPLACE_TEST_PASS_123",
+            )
+
+        self.assertEqual(tok, "REPLACE_TEST_JWT_TOKEN_123")
+        req = mock_urlopen.call_args[0][0]
+        self.assertEqual(req.get_method(), "POST")
+        self.assertEqual(req.full_url, "https://backend.example.invalid/api/v1/auth/login")
+        body = json.loads(req.data.decode("utf-8"))
+        self.assertEqual(body, {"username": "admin_user", "password": "REPLACE_TEST_PASS_123"})
+
+        joined_logs = "\n".join(logs.output)
+        self.assertNotIn("REPLACE_TEST_PASS_123", joined_logs)
+        self.assertNotIn("REPLACE_TEST_JWT_TOKEN_123", joined_logs)
+        self.assertIn("admin_user", joined_logs)
+
+    @patch("tools.provisioning.provision_node._urlopen_no_redirect")
+    def test_login_401_aborts_immediately_without_retry_or_secret_leak(self, mock_urlopen):
+        http_err = urllib.error.HTTPError(
+            url="https://backend.example.invalid/api/v1/auth/login",
+            code=401,
+            msg="Unauthorized",
+            hdrs={},
+            fp=io.BytesIO(
+                b'{"code": "INVALID_CREDENTIALS", "detail": "echo REPLACE_TEST_SECRET_401"}'
+            ),
+        )
+        mock_urlopen.side_effect = http_err
+
+        with self.assertLogs("provision_node", level="ERROR") as logs:
+            with self.assertRaises(ProvisioningError) as ctx:
+                login_with_backend(
+                    "https://backend.example.invalid",
+                    "admin_user",
+                    "REPLACE_TEST_SECRET_401",
+                    max_retries=3,
+                )
+
+        self.assertEqual(mock_urlopen.call_count, 1)
+        self.assertIn("401", str(ctx.exception))
+        self.assertIn("INVALID_CREDENTIALS", str(ctx.exception))
+        self.assertNotIn("REPLACE_TEST_SECRET_401", str(ctx.exception))
+        self.assertNotIn("REPLACE_TEST_SECRET_401", "\n".join(logs.output))
+
+    @patch("time.sleep")
+    @patch("tools.provisioning.provision_node._urlopen_no_redirect")
+    def test_login_500_transient_retries_then_succeeds(self, mock_urlopen, mock_sleep):
+        http_err = urllib.error.HTTPError(
+            url="https://backend.example.invalid/api/v1/auth/login",
+            code=500,
+            msg="Internal Server Error",
+            hdrs={},
+            fp=io.BytesIO(b'{"code": "INTERNAL_ERROR"}'),
+        )
+        mock_ok = MagicMock()
+        mock_ok.__enter__.return_value.read.return_value = json.dumps(
+            {"token_type": "Bearer", "access_token": "REPLACE_TEST_RETRY_TOKEN", "role": "ADMIN"}
+        ).encode("utf-8")
+        mock_urlopen.side_effect = [http_err, mock_ok]
+
+        tok = login_with_backend(
+            "https://backend.example.invalid",
+            "admin_user",
+            "REPLACE_TEST_PASS_500",
+            max_retries=3,
+        )
+        self.assertEqual(tok, "REPLACE_TEST_RETRY_TOKEN")
+        self.assertEqual(mock_urlopen.call_count, 2)
+        mock_sleep.assert_called_once_with(0.5)
+
+    @patch("time.sleep")
+    @patch("tools.provisioning.provision_node._urlopen_no_redirect")
+    def test_login_network_error_scrubs_secret_and_fails(self, mock_urlopen, mock_sleep):
+        mock_urlopen.side_effect = urllib.error.URLError("dial failed REPLACE_TEST_NET_SECRET")
+
+        with self.assertLogs("provision_node", level="WARNING") as logs:
+            with self.assertRaises(ProvisioningError) as ctx:
+                login_with_backend(
+                    "https://backend.example.invalid",
+                    "admin_user",
+                    "REPLACE_TEST_NET_SECRET",
+                    max_retries=2,
+                )
+
+        self.assertEqual(mock_urlopen.call_count, 2)
+        mock_sleep.assert_called_once_with(0.5)
+        self.assertNotIn("REPLACE_TEST_NET_SECRET", str(ctx.exception))
+        self.assertNotIn("REPLACE_TEST_NET_SECRET", "\n".join(logs.output))
+
+    @patch("tools.provisioning.provision_node._urlopen_no_redirect")
+    def test_login_malformed_json_or_missing_token_fails_closed(self, mock_urlopen):
+        for raw_payload in (
+            b"not-valid-json",
+            b'{"token_type": "Bearer"}',
+            b'{"token_type": "Bearer", "access_token": ""}',
+            b'{"token_type": "Bearer", "access_token": "bad\\ntoken"}',
+        ):
+            mock_resp = MagicMock()
+            mock_resp.read.return_value = raw_payload
+            mock_urlopen.return_value.__enter__.return_value = mock_resp
+            with self.assertRaises(ProvisioningError):
+                login_with_backend(
+                    "https://backend.example.invalid",
+                    "admin_user",
+                    "REPLACE_TEST_PASS_BAD_RESP",
+                    max_retries=1,
+                )
+
+    def test_validate_backend_url_transport_and_credential_rules(self):
+        # Non-loopback HTTP rejected fail-closed by default
+        with self.assertRaises(ProvisioningError):
+            validate_backend_url("http://backend.example.invalid:8080")
+
+        # HTTPS allowed
+        self.assertEqual(
+            validate_backend_url("https://backend.example.invalid/"),
+            "https://backend.example.invalid",
+        )
+
+        # Loopback HTTP allowed (localhost, 127.0.0.1, ::1)
+        self.assertEqual(validate_backend_url("http://localhost:8080/"), "http://localhost:8080")
+        self.assertEqual(validate_backend_url("http://127.0.0.1:8080"), "http://127.0.0.1:8080")
+        self.assertEqual(validate_backend_url("http://[::1]:8080"), "http://[::1]:8080")
+
+        # Non-loopback HTTP allowed ONLY with explicit allow_insecure_http=True and emits warning
+        with self.assertLogs("provision_node", level="WARNING") as logs:
+            url = validate_backend_url("http://backend.example.invalid:8080", allow_insecure_http=True)
+        self.assertEqual(url, "http://backend.example.invalid:8080")
+        self.assertTrue(any("--allow-insecure-http" in line for line in logs.output))
+
+        # Embedded credentials rejected fail-closed without echoing password
+        with self.assertRaises(ProvisioningError) as ctx:
+            validate_backend_url("https://admin:REPLACE_EMBEDDED_SECRET@backend.example.invalid")
+        self.assertNotIn("REPLACE_EMBEDDED_SECRET", str(ctx.exception))
+
+        # Non-HTTP(S) schemes and control chars rejected
+        for bad_url in (
+            "file:///etc/passwd",
+            "ftp://backend.example.invalid",
+            "https://backend.example.invalid\n/evil",
+            "",
+        ):
+            with self.assertRaises(ProvisioningError):
+                validate_backend_url(bad_url)
+
+
+class TestPasswordInputEnvFileAndPrecedence(unittest.TestCase):
+    """Test password resolution, absence of --password flag, --env-file validation, and precedence."""
+
+    def test_no_cli_password_flag_exists(self):
+        parser = build_parser()
+        with io.StringIO() as err_buf, patch("sys.stderr", err_buf):
+            with self.assertRaises(SystemExit) as ctx:
+                parser.parse_args(["--password", "REPLACE_CLI_SECRET"])
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_password_input_methods_and_precedence(self):
+        # 1) --password-stdin overrides PROVISION_PASSWORD and strips only trailing CR/LF
+        cfg_stdin = ProvisioningConfig(
+            port=None,
+            username="admin_user",
+            login_password="REPLACE_ENV_PASS",
+            password_stdin=True,
+        )
+        with patch("sys.stdin", io.StringIO("REPLACE_STDIN_PASS with space \r\nsecond_line\n")):
+            self.assertEqual(resolve_login_password(cfg_stdin, "admin_user"), "REPLACE_STDIN_PASS with space ")
+
+        # Empty stdin fails closed
+        with patch("sys.stdin", io.StringIO("\n")):
+            with self.assertRaises(ProvisioningError):
+                resolve_login_password(cfg_stdin, "admin_user")
+
+        # 2) PROVISION_PASSWORD / env-file used when --password-stdin not set
+        cfg_env = ProvisioningConfig(port=None, username="admin_user", login_password="REPLACE_ENV_PASS")
+        self.assertEqual(resolve_login_password(cfg_env, "admin_user"), "REPLACE_ENV_PASS")
+
+        # 3) Interactive TTY falls back to getpass.getpass()
+        cfg_tty = ProvisioningConfig(port=None, username="admin_user")
+        fake_tty = MagicMock()
+        fake_tty.isatty.return_value = True
+        with (
+            patch("sys.stdin", fake_tty),
+            patch("tools.provisioning.provision_node.getpass.getpass", return_value="REPLACE_TTY_PASS") as mock_gp,
+        ):
+            self.assertEqual(resolve_login_password(cfg_tty, "admin_user"), "REPLACE_TTY_PASS")
+        mock_gp.assert_called_once()
+
+        # 4) Non-TTY without env/stdin fails closed
+        fake_nontty = MagicMock()
+        fake_nontty.isatty.return_value = False
+        with patch("sys.stdin", fake_nontty):
+            with self.assertRaises(ProvisioningError):
+                resolve_login_password(cfg_tty, "admin_user")
+
+    def test_env_file_fail_closed_validation(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+
+            # Parent traversal rejected
+            with self.assertRaises(ProvisioningError):
+                load_provision_env_file(Path("../secret.env"))
+
+            # Leading '-' filename rejected
+            dash_file = root / "-bad.env"
+            dash_file.write_text("PROVISION_USERNAME=admin\n", encoding="utf-8")
+            with self.assertRaises(ProvisioningError):
+                load_provision_env_file(dash_file)
+
+            # Control char in path rejected
+            with self.assertRaises(ProvisioningError):
+                load_provision_env_file(Path(f"{tmpdir}/bad\n.env"))
+
+            # Symlink rejected
+            real_env = root / "real.env"
+            real_env.write_text("PROVISION_USERNAME=admin\n", encoding="utf-8")
+            sym_env = root / "link.env"
+            sym_env.symlink_to(real_env)
+            with self.assertRaises(ProvisioningError):
+                load_provision_env_file(sym_env)
+
+            # Missing file rejected
+            with self.assertRaises(ProvisioningError):
+                load_provision_env_file(root / "missing.env")
+
+            # Disallowed keys rejected (fail-closed allowlist)
+            for bad_line in ("PATH=/tmp", "FOO=bar", "PROVISION_UNKNOWN=1"):
+                bad_key_file = root / "bad_key.env"
+                bad_key_file.write_text(f"{bad_line}\n", encoding="utf-8")
+                with self.assertRaises(ProvisioningError):
+                    load_provision_env_file(bad_key_file)
+
+            # Malformed line without '=' rejected without leaking line content
+            malformed = root / "malformed.env"
+            malformed.write_text("REPLACE_RAW_SECRET_NO_EQUALS\n", encoding="utf-8")
+            with self.assertRaises(ProvisioningError) as ctx:
+                load_provision_env_file(malformed)
+            self.assertNotIn("REPLACE_RAW_SECRET_NO_EQUALS", str(ctx.exception))
+
+            # Permissive permissions warning when secret present, no shell expansion
+            perm_file = root / "perm.env"
+            perm_file.write_text(
+                "# comment line\n"
+                'PROVISION_USERNAME="admin_user"\n'
+                "PROVISION_PASSWORD='REPLACE_$HOME_LITERAL'\n",
+                encoding="utf-8",
+            )
+            os.chmod(perm_file, 0o644)
+            with self.assertLogs("provision_node", level="WARNING") as logs:
+                loaded = load_provision_env_file(perm_file)
+            self.assertEqual(loaded["PROVISION_USERNAME"], "admin_user")
+            self.assertEqual(loaded["PROVISION_PASSWORD"], "REPLACE_$HOME_LITERAL")
+            self.assertTrue(any("chmod 600" in m for m in logs.output))
+            self.assertNotIn("REPLACE_$HOME_LITERAL", "\n".join(logs.output))
+
+    def test_precedence_cli_gt_env_gt_env_file_gt_default_and_short_flags(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            env_file = root / "node.env"
+            env_file.write_text(
+                "\n".join(
+                    [
+                        "PROVISION_PORT=/dev/ttyUSB_FILE",
+                        "ESPPORT=/dev/ttyUSB_FILE_ESP",
+                        "PROVISION_BACKEND_URL=https://file.example.invalid",
+                        "PROVISION_TOKEN=REPLACE_FILE_TOKEN",
+                        "PROVISION_USERNAME=file_user",
+                        "PROVISION_PASSWORD=REPLACE_FILE_PASS",
+                        "PROVISION_NETWORK_ID=7",
+                        f"PROVISION_BUILD_DIR={root / 'file_build'}",
+                        f"PROVISION_FIRMWARE_BIN={root / 'file_fw.bin'}",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            os.chmod(env_file, 0o600)
+            parser = build_parser()
+
+            # Level 1: --env-file beats defaults (and PROVISION_ENV_FILE fallback works)
+            args_file_only = parser.parse_args([])
+            cfg_file = config_from_args(args_file_only, environ={"PROVISION_ENV_FILE": str(env_file)})
+            self.assertEqual(cfg_file.port, "/dev/ttyUSB_FILE")
+            self.assertEqual(cfg_file.backend_url, "https://file.example.invalid")
+            self.assertEqual(cfg_file.token, "REPLACE_FILE_TOKEN")
+            self.assertEqual(cfg_file.username, "file_user")
+            self.assertEqual(cfg_file.login_password, "REPLACE_FILE_PASS")
+            self.assertEqual(cfg_file.network_id, 7)
+            self.assertEqual(cfg_file.build_dir, root / "file_build")
+            self.assertEqual(cfg_file.firmware_bin, root / "file_fw.bin")
+            self.assertEqual(cfg_file.env_file, env_file)
+
+            # Level 2: env vars beat --env-file (and PROVISION_PORT > ESPPORT)
+            env_with_espport = {"ESPPORT": "/dev/ttyUSB_ENV_ESP"}
+            cfg_espport = config_from_args(parser.parse_args(["-e", str(env_file)]), environ=env_with_espport)
+            self.assertEqual(cfg_espport.port, "/dev/ttyUSB_ENV_ESP")
+
+            env_full = {
+                "PROVISION_PORT": "/dev/ttyUSB_ENV",
+                "ESPPORT": "/dev/ttyUSB_ENV_ESP",
+                "PROVISION_BACKEND_URL": "https://env.example.invalid",
+                "PROVISION_TOKEN": "REPLACE_ENV_TOKEN",
+                "PROVISION_USERNAME": "env_user",
+                "PROVISION_PASSWORD": "REPLACE_ENV_PASS",
+                "PROVISION_NETWORK_ID": "9",
+                "PROVISION_BUILD_DIR": str(root / "env_build"),
+                "PROVISION_FIRMWARE_BIN": str(root / "env_fw.bin"),
+            }
+            cfg_env = config_from_args(parser.parse_args(["-e", str(env_file)]), environ=env_full)
+            self.assertEqual(cfg_env.port, "/dev/ttyUSB_ENV")
+            self.assertEqual(cfg_env.backend_url, "https://env.example.invalid")
+            self.assertEqual(cfg_env.token, "REPLACE_ENV_TOKEN")
+            self.assertEqual(cfg_env.username, "env_user")
+            self.assertEqual(cfg_env.login_password, "REPLACE_ENV_PASS")
+            self.assertEqual(cfg_env.network_id, 9)
+            self.assertEqual(cfg_env.build_dir, root / "env_build")
+            self.assertEqual(cfg_env.firmware_bin, root / "env_fw.bin")
+
+            # Level 3: CLI short flags beat env & --env-file, EVEN when CLI explicitly passes default values!
+            args_cli = parser.parse_args(
+                [
+                    "-p",
+                    "/dev/ttyUSB_CLI",
+                    "-b",
+                    str(root / "cli_build"),
+                    "--firmware-bin",
+                    str(root / "cli_fw.bin"),
+                    "--backend-url",
+                    DEFAULT_BACKEND_URL,
+                    "--token",
+                    "REPLACE_CLI_TOKEN",
+                    "-u",
+                    "cli_user",
+                    "-n",
+                    str(DEFAULT_NETWORK_ID),
+                    "-e",
+                    str(env_file),
+                ]
+            )
+            cfg_cli = config_from_args(args_cli, environ=env_full)
+            self.assertEqual(cfg_cli.port, "/dev/ttyUSB_CLI")
+            self.assertEqual(cfg_cli.backend_url, DEFAULT_BACKEND_URL)
+            self.assertEqual(cfg_cli.token, "REPLACE_CLI_TOKEN")
+            self.assertEqual(cfg_cli.username, "cli_user")
+            self.assertEqual(cfg_cli.network_id, DEFAULT_NETWORK_ID)
+            self.assertEqual(cfg_cli.build_dir, root / "cli_build")
+            self.assertEqual(cfg_cli.firmware_bin, root / "cli_fw.bin")
+
+            # repr(config) must never expose sensitive fields
+            cfg_repr = repr(cfg_cli)
+            self.assertNotIn("REPLACE_CLI_TOKEN", cfg_repr)
+            self.assertNotIn("REPLACE_ENV_PASS", cfg_repr)
+
+            # Level 4: defaults when neither CLI nor env nor env-file set
+            cfg_default = config_from_args(parser.parse_args([]), environ={})
+            self.assertIsNone(cfg_default.port)
+            self.assertEqual(cfg_default.backend_url, DEFAULT_BACKEND_URL)
+            self.assertEqual(cfg_default.network_id, DEFAULT_NETWORK_ID)
+            self.assertIn("PROVISION_BACKEND_URL", ALLOWED_ENV_FILE_KEYS)
+
+
+class TestLazyAutoLoginAndDECSec06Integration(unittest.TestCase):
+    """Test lazy auto-login ordering with DEC-SEC-06, --token precedence, and skip/mock modes."""
+
+    def test_already_provisioned_node_never_prompts_or_logs_in(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            build_dir = _create_prebuilt_build_dir(Path(tmpdir))
+            existing_nvs = synthesize_nvs_partition(
+                device_mac="112233445566",
+                k_join_hex="aa" * 32,
+                join_counter=12,
+                k_beacon_hex="bb" * 32,
+            )
+
+            def fake_run(cmd, **kwargs):
+                if "read_flash" in cmd:
+                    Path(cmd[-1]).write_bytes(existing_nvs)
+                    return MagicMock(returncode=0, stdout="Read OK", stderr="")
+                if "write_flash" in cmd:
+                    return MagicMock(returncode=0, stdout="Wrote OK", stderr="")
+                raise AssertionError(f"Unexpected esptool command: {cmd}")
+
+            with (
+                patch("tools.provisioning.provision_node.find_esptool_path", return_value="/usr/bin/esptool.py"),
+                patch("tools.provisioning.provision_node.subprocess.run", side_effect=fake_run),
+                patch("tools.provisioning.provision_node.getpass.getpass") as mock_getpass,
+                patch("tools.provisioning.provision_node.login_with_backend") as mock_login,
+                patch("tools.provisioning.provision_node.register_device_with_backend") as mock_reg,
+            ):
+                config = ProvisioningConfig(
+                    port="/dev/ttyUSB0",
+                    build_dir=build_dir,
+                    backend_url="https://backend.example.invalid",
+                    username="admin_user",
+                    dry_run=False,
+                )
+                rc = run_provisioning(config)
+
+            self.assertEqual(rc, EXIT_SUCCESS)
+            mock_getpass.assert_not_called()
+            mock_login.assert_not_called()
+            mock_reg.assert_not_called()
+
+    def test_erased_node_lazy_auto_login_order_and_zero_secret_logs(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            build_dir = _create_prebuilt_build_dir(Path(tmpdir))
+            call_order: list[str] = []
+
+            def fake_run(cmd, **kwargs):
+                if "read_flash" in cmd:
+                    call_order.append("read_flash")
+                    Path(cmd[-1]).write_bytes(b"\xff" * DEFAULT_PARTITION_SIZE)
+                    return MagicMock(returncode=0, stdout="Read OK", stderr="")
+                if "read_mac" in cmd:
+                    call_order.append("read_mac")
+                    return MagicMock(returncode=0, stdout="MAC: 24:0a:c4:01:02:03\n", stderr="")
+                if "write_flash" in cmd:
+                    call_order.append("write_flash")
+                    return MagicMock(returncode=0, stdout="Wrote OK", stderr="")
+                raise AssertionError(f"Unexpected esptool command: {cmd}")
+
+            def fake_login(backend_url, username, pwd, **kwargs):
+                call_order.append("login")
+                self.assertEqual(backend_url, "https://backend.example.invalid")
+                self.assertEqual(username, "admin_user")
+                self.assertEqual(pwd, "REPLACE_LAZY_LOGIN_PASS")
+                return "REPLACE_LAZY_JWT_TOKEN"
+
+            def fake_register(**kwargs):
+                call_order.append("register")
+                self.assertEqual(kwargs["token"], "REPLACE_LAZY_JWT_TOKEN")
+                return {"device_mac": kwargs["device_mac"], "network_id": 1, "generation": 1, "status": "ACTIVE"}
+
+            with (
+                patch("tools.provisioning.provision_node.find_esptool_path", return_value="/usr/bin/esptool.py"),
+                patch("tools.provisioning.provision_node.subprocess.run", side_effect=fake_run),
+                patch("tools.provisioning.provision_node.login_with_backend", side_effect=fake_login),
+                patch("tools.provisioning.provision_node.register_device_with_backend", side_effect=fake_register),
+                self.assertLogs("provision_node", level="INFO") as logs,
+            ):
+                config = ProvisioningConfig(
+                    port="/dev/ttyUSB0",
+                    build_dir=build_dir,
+                    backend_url="https://backend.example.invalid",
+                    username="admin_user",
+                    login_password="REPLACE_LAZY_LOGIN_PASS",
+                    dry_run=False,
+                )
+                rc = run_provisioning(config)
+
+            self.assertEqual(rc, EXIT_SUCCESS)
+            self.assertEqual(call_order, ["read_flash", "read_mac", "login", "register", "write_flash"])
+            joined = "\n".join(logs.output)
+            self.assertNotIn("REPLACE_LAZY_LOGIN_PASS", joined)
+            self.assertNotIn("REPLACE_LAZY_JWT_TOKEN", joined)
+
+    def test_force_reprovision_with_username_performs_login(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            build_dir = _create_prebuilt_build_dir(Path(tmpdir))
+
+            def fake_run(cmd, **kwargs):
+                if "read_mac" in cmd:
+                    return MagicMock(returncode=0, stdout="MAC: 24:0a:c4:99:88:77\n", stderr="")
+                if "write_flash" in cmd:
+                    return MagicMock(returncode=0, stdout="Wrote OK", stderr="")
+                raise AssertionError(f"Unexpected esptool command: {cmd}")
+
+            with (
+                patch("tools.provisioning.provision_node.find_esptool_path", return_value="/usr/bin/esptool.py"),
+                patch("tools.provisioning.provision_node.subprocess.run", side_effect=fake_run),
+                patch(
+                    "tools.provisioning.provision_node.login_with_backend",
+                    return_value="REPLACE_FORCE_TOKEN",
+                ) as mock_login,
+                patch("tools.provisioning.provision_node.register_device_with_backend") as mock_reg,
+            ):
+                config = ProvisioningConfig(
+                    port="/dev/ttyUSB0",
+                    build_dir=build_dir,
+                    backend_url="https://backend.example.invalid",
+                    username="admin_user",
+                    login_password="REPLACE_FORCE_PASS",
+                    force_reprovision=True,
+                    dry_run=False,
+                )
+                rc = run_provisioning(config)
+
+            self.assertEqual(rc, EXIT_SUCCESS)
+            mock_login.assert_called_once()
+            self.assertEqual(mock_reg.call_args.kwargs["token"], "REPLACE_FORCE_TOKEN")
+
+    def test_explicit_token_and_skip_or_mock_backend_skip_auto_login(self):
+        with (
+            patch("tools.provisioning.provision_node.login_with_backend") as mock_login,
+            patch("tools.provisioning.provision_node.register_device_with_backend") as mock_reg,
+        ):
+            # Case 1: explicit token beats username
+            rc1 = run_provisioning(
+                ProvisioningConfig(
+                    port=None,
+                    mac="001122334455",
+                    backend_url="https://backend.example.invalid",
+                    token="REPLACE_DIRECT_TOKEN",
+                    username="admin_user",
+                    login_password="REPLACE_UNUSED_PASS",
+                    dry_run=True,
+                )
+            )
+            self.assertEqual(rc1, EXIT_SUCCESS)
+            mock_login.assert_not_called()
+            self.assertEqual(mock_reg.call_args.kwargs["token"], "REPLACE_DIRECT_TOKEN")
+
+            # Case 2: --mock-backend skips login_with_backend
+            rc2 = run_provisioning(
+                ProvisioningConfig(
+                    port=None,
+                    mac="001122334455",
+                    backend_url="https://backend.example.invalid",
+                    username="admin_user",
+                    login_password="REPLACE_UNUSED_PASS",
+                    dry_run=True,
+                    mock_backend=True,
+                )
+            )
+            self.assertEqual(rc2, EXIT_SUCCESS)
+            mock_login.assert_not_called()
+
+            # Case 3: --skip-backend skips login_with_backend
+            rc3 = run_provisioning(
+                ProvisioningConfig(
+                    port=None,
+                    mac="001122334455",
+                    backend_url="https://backend.example.invalid",
+                    username="admin_user",
+                    login_password="REPLACE_UNUSED_PASS",
+                    dry_run=True,
+                    skip_backend=True,
+                )
+            )
+            self.assertEqual(rc3, EXIT_SUCCESS)
+            mock_login.assert_not_called()
+
+
+class TestSecurityRemediationHardening(unittest.TestCase):
+    """Verify HTTP 3xx fail-closed, strict Bearer token/URL validation, env-file O_NONBLOCK, and bounded reads."""
+
+    def test_real_loopback_http_307_and_308_redirects_fail_closed_without_following(self):
+        """End-to-end loopback HTTPServer test without mocking _urlopen_no_redirect."""
+        sentinel_hits: list[str] = []
+        source_hits: list[tuple[int, str]] = []
+        active_code = [307]
+
+        class SentinelHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > 0:
+                    self.rfile.read(length)
+                sentinel_hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+            def do_GET(self):
+                sentinel_hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+        sentinel_server = http.server.HTTPServer(("127.0.0.1", 0), SentinelHandler)
+        sentinel_port = sentinel_server.server_address[1]
+        sentinel_url = f"http://127.0.0.1:{sentinel_port}/steal-creds-sentinel"
+
+        class RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > 0:
+                    self.rfile.read(length)
+                code = active_code[0]
+                source_hits.append((code, self.path))
+                self.send_response(code)
+                self.send_header("Location", sentinel_url)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+        redirect_server = http.server.HTTPServer(("127.0.0.1", 0), RedirectHandler)
+        redirect_port = redirect_server.server_address[1]
+        redirect_base = f"http://127.0.0.1:{redirect_port}"
+
+        sentinel_thread = threading.Thread(target=sentinel_server.serve_forever, daemon=True)
+        redirect_thread = threading.Thread(target=redirect_server.serve_forever, daemon=True)
+        sentinel_thread.start()
+        redirect_thread.start()
+        try:
+            for redirect_code in (307, 308):
+                active_code[0] = redirect_code
+                source_hits.clear()
+
+                with self.assertRaises(ProvisioningError) as login_ctx:
+                    login_with_backend(
+                        redirect_base,
+                        "admin_user",
+                        "REPLACE_REDIRECT_LOGIN_SECRET",
+                        max_retries=3,
+                        timeout=5.0,
+                    )
+                self.assertIn(f"HTTP {redirect_code}", str(login_ctx.exception))
+                self.assertNotIn("steal-creds-sentinel", str(login_ctx.exception))
+                self.assertNotIn("REPLACE_REDIRECT_LOGIN_SECRET", str(login_ctx.exception))
+                self.assertEqual(len(source_hits), 1, f"Login must not retry HTTP {redirect_code}")
+                self.assertEqual(sentinel_hits, [], f"Login must not follow HTTP {redirect_code}")
+
+                source_hits.clear()
+                with self.assertRaises(ProvisioningError) as reg_ctx:
+                    register_device_with_backend(
+                        backend_url=redirect_base,
+                        network_id=1,
+                        device_mac="001122334455",
+                        k_join_hex="aa" * 32,
+                        token="REPLACE_REDIRECT_BEARER_TOKEN",
+                        max_retries=3,
+                        timeout=5.0,
+                    )
+                self.assertIn(f"HTTP {redirect_code}", str(reg_ctx.exception))
+                self.assertNotIn("steal-creds-sentinel", str(reg_ctx.exception))
+                self.assertNotIn("REPLACE_REDIRECT_BEARER_TOKEN", str(reg_ctx.exception))
+                self.assertNotIn("aa" * 32, str(reg_ctx.exception))
+                self.assertEqual(len(source_hits), 1, f"Registration must not retry HTTP {redirect_code}")
+                self.assertEqual(sentinel_hits, [], f"Registration must not follow HTTP {redirect_code}")
+        finally:
+            redirect_server.shutdown()
+            redirect_server.server_close()
+            sentinel_server.shutdown()
+            sentinel_server.server_close()
+            redirect_thread.join(timeout=5)
+            sentinel_thread.join(timeout=5)
+
+    @patch("tools.provisioning.provision_node._urlopen_no_redirect")
+    def test_invalid_bearer_tokens_rejected_fail_closed_without_raw_or_repr_leak(self, mock_urlopen):
+        bad_tokens = [
+            "REPLACE_TOK_CR\rEvil: 1",
+            "REPLACE_TOK_LF\nEvil: 1",
+            "REPLACE_TOK_CRLF\r\nX-Injected: yes",
+            "REPLACE_TOK_TRAIL_LF\n",
+            "REPLACE_TOK_NUL\x00tail",
+            "REPLACE_TOK internal space",
+            "REPLACE_TOK_NONASCII_\u00e9",
+            "",
+            "   ",
+            "A" * (MAX_BEARER_TOKEN_LEN + 1),
+        ]
+
+        # 1) Direct validator + register_device_with_backend + run_provisioning
+        for bad_tok in bad_tokens:
+            escaped_tok = repr(bad_tok)[1:-1]
+            with self.assertRaises(ProvisioningError) as val_ctx:
+                _validate_bearer_token(bad_tok)
+            if bad_tok.strip():
+                self.assertNotIn(bad_tok, str(val_ctx.exception))
+                self.assertNotIn(escaped_tok, str(val_ctx.exception))
+
+            with self.assertRaises(ProvisioningError) as reg_ctx:
+                register_device_with_backend(
+                    backend_url="https://backend.example.invalid",
+                    network_id=1,
+                    device_mac="001122334455",
+                    k_join_hex="11" * 32,
+                    token=bad_tok,
+                    max_retries=1,
+                )
+            if bad_tok.strip():
+                self.assertNotIn(bad_tok, str(reg_ctx.exception))
+                self.assertNotIn(escaped_tok, str(reg_ctx.exception))
+
+            with self.assertLogs("provision_node", level="ERROR") as logs:
+                rc = run_provisioning(
+                    ProvisioningConfig(
+                        port=None,
+                        mac="001122334455",
+                        backend_url="https://backend.example.invalid",
+                        token=bad_tok,
+                        dry_run=True,
+                    )
+                )
+            self.assertEqual(rc, EXIT_ERROR)
+            joined_logs = "\n".join(logs.output)
+            if bad_tok.strip():
+                self.assertNotIn(bad_tok, joined_logs)
+                self.assertNotIn(escaped_tok, joined_logs)
+
+        mock_urlopen.assert_not_called()
+
+        # 2) login_with_backend rejects malicious access_token returned by server without leaking it
+        for bad_tok in (
+            "REPLACE_SRV_TOK\r\nEvil: 1",
+            "REPLACE_SRV_TOK\x00abc",
+            "REPLACE_SRV_TOK with space",
+            "REPLACE_SRV_TOK_\u00e9",
+        ):
+            mock_resp = MagicMock()
+            mock_resp.read.return_value = json.dumps(
+                {"token_type": "Bearer", "access_token": bad_tok}
+            ).encode("utf-8")
+            mock_urlopen.return_value.__enter__.return_value = mock_resp
+            with self.assertRaises(ProvisioningError) as login_ctx:
+                login_with_backend(
+                    "https://backend.example.invalid",
+                    "admin_user",
+                    "REPLACE_PASS_SRV_TOK",
+                    max_retries=1,
+                )
+            self.assertNotIn(bad_tok, str(login_ctx.exception))
+            self.assertNotIn(repr(bad_tok)[1:-1], str(login_ctx.exception))
+
+        # 3) _scrub_secret scrubs both raw and repr()-escaped bytes/str forms (http.client defense-in-depth)
+        tricky = "REPLACE_CRLF_SECRET\r\nX-Injected: 1"
+        http_client_msg = f"Invalid header value {('Bearer ' + tricky).encode('utf-8')!r}"
+        scrubbed = _scrub_secret(http_client_msg, tricky)
+        self.assertNotIn("REPLACE_CRLF_SECRET", scrubbed)
+        self.assertNotIn("X-Injected", scrubbed)
+        self.assertIn("[REDACTED]", scrubbed)
+
+    def test_non_loopback_http_rejected_for_token_and_before_getpass_prompt(self):
+        # 1) Non-loopback http:// with --token rejected fail-closed in run_provisioning unless --allow-insecure-http
+        with patch("tools.provisioning.provision_node.register_device_with_backend") as mock_reg:
+            rc_blocked = run_provisioning(
+                ProvisioningConfig(
+                    port=None,
+                    mac="001122334455",
+                    backend_url="http://backend.example.invalid:8080",
+                    token="REPLACE_VALID_TOKEN",
+                    dry_run=True,
+                )
+            )
+            self.assertEqual(rc_blocked, EXIT_ERROR)
+            mock_reg.assert_not_called()
+
+            # Explicitly passing allow_insecure_http=True allows non-loopback http:// with warning
+            with self.assertLogs("provision_node", level="WARNING") as logs:
+                rc_allowed = run_provisioning(
+                    ProvisioningConfig(
+                        port=None,
+                        mac="001122334455",
+                        backend_url="http://backend.example.invalid:8080",
+                        token="REPLACE_VALID_TOKEN",
+                        allow_insecure_http=True,
+                        dry_run=True,
+                    )
+                )
+            self.assertEqual(rc_allowed, EXIT_SUCCESS)
+            mock_reg.assert_called_once()
+            self.assertTrue(any("--allow-insecure-http" in line for line in logs.output))
+
+        # 2) register_device_with_backend directly rejects file://, ftp://, control chars, and embedded URL creds
+        with patch("tools.provisioning.provision_node._urlopen_no_redirect") as mock_urlopen:
+            for bad_url in (
+                "file:///etc/passwd",
+                "ftp://backend.example.invalid",
+                "https://admin:REPLACE_URL_EMBED_SECRET@backend.example.invalid",
+                "https://backend.example.invalid\n/evil",
+            ):
+                with self.assertRaises(ProvisioningError) as ctx:
+                    register_device_with_backend(
+                        backend_url=bad_url,
+                        network_id=1,
+                        device_mac="001122334455",
+                        k_join_hex="22" * 32,
+                        token="REPLACE_VALID_TOKEN",
+                    )
+                self.assertNotIn("REPLACE_URL_EMBED_SECRET", str(ctx.exception))
+            mock_urlopen.assert_not_called()
+
+        # 3) UX ordering: non-loopback http:// with --username fails BEFORE calling getpass.getpass()
+        fake_tty = MagicMock()
+        fake_tty.isatty.return_value = True
+        with (
+            patch("sys.stdin", fake_tty),
+            patch("tools.provisioning.provision_node.getpass.getpass") as mock_getpass,
+            patch("tools.provisioning.provision_node.login_with_backend") as mock_login,
+            patch("tools.provisioning.provision_node.register_device_with_backend") as mock_reg,
+        ):
+            rc = run_provisioning(
+                ProvisioningConfig(
+                    port=None,
+                    mac="001122334455",
+                    backend_url="http://backend.example.invalid:8080",
+                    username="admin_user",
+                    dry_run=True,
+                )
+            )
+        self.assertEqual(rc, EXIT_ERROR)
+        mock_getpass.assert_not_called()
+        mock_login.assert_not_called()
+        mock_reg.assert_not_called()
+
+    def test_env_file_rejects_malformed_keys_without_echo_and_rejects_fifo_nonblocking(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+
+            # 1) Malformed key syntax and disallowed raw secret lines never echo raw key text
+            for idx, (line, forbidden_echo) in enumerate(
+                (
+                    ("SECRET_PAYLOAD==\n", "SECRET_PAYLOAD"),
+                    ("secret-payload==\n", "secret-payload"),
+                    ("\x1b[31mANSI_SECRET=1\n", "\x1b[31m"),
+                    ("A" * 65 + "=1\n", "A" * 65),
+                )
+            ):
+                env_path = root / f"bad_syntax_{idx}.env"
+                env_path.write_text(line, encoding="utf-8")
+                with self.assertRaises(ProvisioningError) as ctx:
+                    load_provision_env_file(env_path)
+                self.assertNotIn(forbidden_echo, str(ctx.exception))
+
+            # 2) FIFO rejected immediately via O_NONBLOCK without hanging
+            if hasattr(os, "mkfifo"):
+                fifo_path = root / "hanging.env"
+                os.mkfifo(fifo_path)
+                with self.assertRaises(ProvisioningError) as fifo_ctx:
+                    load_provision_env_file(fifo_path)
+                self.assertIn("regular file", str(fifo_ctx.exception))
+
+    @patch("tools.provisioning.provision_node._urlopen_no_redirect")
+    def test_oversized_http_responses_and_invalid_token_type_fail_closed(self, mock_urlopen):
+        oversized_payload = b"{" + b" " * (MAX_BACKEND_RESPONSE_BYTES + 16) + b"}"
+
+        # 1) Oversized login response rejected fail-closed immediately (no retry)
+        mock_big_login = MagicMock()
+        mock_big_login.read.side_effect = lambda n=-1: oversized_payload[:n] if n >= 0 else oversized_payload
+        mock_urlopen.return_value.__enter__.return_value = mock_big_login
+        with self.assertRaises(ProvisioningError) as login_big_ctx:
+            login_with_backend(
+                "https://backend.example.invalid",
+                "admin_user",
+                "REPLACE_PASS_OVERSIZE",
+                max_retries=3,
+            )
+        self.assertIn("maximum allowed size", str(login_big_ctx.exception))
+        self.assertEqual(mock_urlopen.call_count, 1)
+
+        # 2) Oversized registration response rejected fail-closed immediately (no retry)
+        mock_urlopen.reset_mock()
+        mock_big_reg = MagicMock()
+        mock_big_reg.read.side_effect = lambda n=-1: oversized_payload[:n] if n >= 0 else oversized_payload
+        mock_urlopen.return_value.__enter__.return_value = mock_big_reg
+        with self.assertRaises(ProvisioningError) as reg_big_ctx:
+            register_device_with_backend(
+                backend_url="https://backend.example.invalid",
+                network_id=1,
+                device_mac="001122334455",
+                k_join_hex="33" * 32,
+                token="REPLACE_VALID_TOKEN",
+                max_retries=3,
+            )
+        self.assertIn("maximum allowed size", str(reg_big_ctx.exception))
+        self.assertEqual(mock_urlopen.call_count, 1)
+
+        # 3) Non-Bearer token_type (e.g., Basic, empty, non-string) rejected fail-closed
+        for bad_type in ("Basic", "Digest", "", 123):
+            mock_urlopen.reset_mock()
+            mock_bad_type = MagicMock()
+            mock_bad_type.read.return_value = json.dumps(
+                {"token_type": bad_type, "access_token": "REPLACE_VALID_TOKEN"}
+            ).encode("utf-8")
+            mock_urlopen.return_value.__enter__.return_value = mock_bad_type
+            with self.assertRaises(ProvisioningError) as type_ctx:
+                login_with_backend(
+                    "https://backend.example.invalid",
+                    "admin_user",
+                    "REPLACE_PASS_BAD_TYPE",
+                    max_retries=2,
+                )
+            self.assertIn("token_type", str(type_ctx.exception))
+            self.assertEqual(mock_urlopen.call_count, 1)
 
 
 if __name__ == "__main__":
