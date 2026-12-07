@@ -163,6 +163,7 @@ func TestTestModeHandler_RBAC_UnauthorizedAndForbidden(t *testing.T) {
 		body   string
 	}{
 		{http.MethodPost, "/api/v1/admin/test-mode/start", `{"nodes":[{"gateway_id":"gw01","node_id":1}]}`},
+		{http.MethodPost, "/api/v1/admin/test-mode/stop", ""},
 		{http.MethodGet, "/api/v1/admin/test-mode/status", ""},
 	}
 
@@ -758,4 +759,142 @@ func TestTestModeHandler_Start_AuthoritativeDBGatewayResolution(t *testing.T) {
 			t.Errorf("expected server log with request_id and nil/unconfigured cause, got: %s", logged)
 		}
 	})
+}
+
+func TestTestModeHandler_Stop_LifecycleAndErrors(t *testing.T) {
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	now := time.Date(2026, 12, 7, 14, 0, 0, 0, time.UTC)
+	tracker := testmode.NewSessionTracker(testmode.WithClock(func() time.Time { return now }))
+	pub := &stubTestModePublisher{}
+	mux := newTestModeMux(tracker, pub)
+
+	// 1. Stop when IDLE -> 409 NO_ACTIVE_SESSION
+	reqIdle := httptest.NewRequest(http.MethodPost, "/api/v1/admin/test-mode/stop", nil)
+	reqIdle.Header.Set("Authorization", "Bearer admin-token")
+	reqIdle.Header.Set("X-Request-Id", "req-stop-idle-409")
+	recIdle := httptest.NewRecorder()
+	mux.ServeHTTP(recIdle, reqIdle)
+	assertOpenAPIErrorResponse(t, recIdle, http.StatusConflict, "NO_ACTIVE_SESSION", "req-stop-idle-409")
+
+	// 2. Start session with 2 nodes
+	reqStart := httptest.NewRequest(http.MethodPost, "/api/v1/admin/test-mode/start",
+		bytes.NewBufferString(`{"nodes":[{"gateway_id":"gw01","node_id":1},{"gateway_id":"gw01","node_id":2}]}`))
+	reqStart.Header.Set("Authorization", "Bearer admin-token")
+	recStart := httptest.NewRecorder()
+	mux.ServeHTTP(recStart, reqStart)
+	if recStart.Code != http.StatusOK {
+		t.Fatalf("expected 200 on start, got %d (%s)", recStart.Code, recStart.Body.String())
+	}
+	var startSnap testmode.StatusSnapshot
+	if err := json.Unmarshal(recStart.Body.Bytes(), &startSnap); err != nil {
+		t.Fatalf("decode start snapshot: %v", err)
+	}
+	if startSnap.SessionID == nil || *startSnap.SessionID == "" {
+		t.Fatal("expected non-empty session_id on start")
+	}
+	pubCountAfterStart := len(pub.Published())
+
+	// Record 42 packets for node 1, 0 packets for node 2
+	rssi := -76.5
+	snr := 9.25
+	for i := 0; i < 42; i++ {
+		if !tracker.RecordPacket("gw01", 1, &rssi, &snr, now.Add(time.Duration(i+1)*time.Second)) {
+			t.Fatalf("expected packet %d to be recorded", i+1)
+		}
+	}
+
+	// 3. Stop while RUNNING with nil body -> 200 OK COMPLETED snapshot + audit log
+	now = now.Add(60 * time.Second)
+	stopTime := now
+	logBuf.Reset()
+
+	reqStop := httptest.NewRequest(http.MethodPost, "/api/v1/admin/test-mode/stop", nil)
+	reqStop.Header.Set("Authorization", "Bearer admin-token")
+	reqStop.Header.Set("X-Request-Id", "req-stop-ok-01")
+	recStop := httptest.NewRecorder()
+	mux.ServeHTTP(recStop, reqStop)
+	if recStop.Code != http.StatusOK {
+		t.Fatalf("expected 200 on stop, got %d (%s)", recStop.Code, recStop.Body.String())
+	}
+
+	var stopSnap testmode.StatusSnapshot
+	if err := json.Unmarshal(recStop.Body.Bytes(), &stopSnap); err != nil {
+		t.Fatalf("decode stop snapshot: %v", err)
+	}
+	if stopSnap.Status != testmode.StatusCompleted {
+		t.Errorf("expected COMPLETED, got %q", stopSnap.Status)
+	}
+	if stopSnap.RemainingSeconds != 0 {
+		t.Errorf("expected remaining_seconds=0, got %d", stopSnap.RemainingSeconds)
+	}
+	if stopSnap.DurationSeconds != testmode.SessionDurationSeconds {
+		t.Errorf("expected duration_seconds=%d, got %d", testmode.SessionDurationSeconds, stopSnap.DurationSeconds)
+	}
+	if stopSnap.EndsAt == nil || !stopSnap.EndsAt.Equal(stopTime) {
+		t.Errorf("expected ends_at=%v, got %v", stopTime, stopSnap.EndsAt)
+	}
+	if len(stopSnap.Nodes) != 2 {
+		t.Fatalf("expected 2 nodes, got %d", len(stopSnap.Nodes))
+	}
+	if stopSnap.Nodes[0].CompletionRate == nil || math.Abs(*stopSnap.Nodes[0].CompletionRate-0.42) > 1e-9 {
+		t.Errorf("expected node 1 completion_rate=0.42, got %v", stopSnap.Nodes[0].CompletionRate)
+	}
+	if stopSnap.Nodes[1].CompletionRate == nil || *stopSnap.Nodes[1].CompletionRate != 0.0 {
+		t.Errorf("expected node 2 completion_rate=0.0, got %v", stopSnap.Nodes[1].CompletionRate)
+	}
+	if len(pub.Published()) != pubCountAfterStart {
+		t.Errorf("expected 0 extra MQTT publishes on /stop, before=%d after=%d", pubCountAfterStart, len(pub.Published()))
+	}
+
+	logged := logBuf.String()
+	for _, want := range []string{
+		"request_id=req-stop-ok-01",
+		"actor=ADMIN",
+		"session_id=" + *startSnap.SessionID,
+	} {
+		if !strings.Contains(logged, want) {
+			t.Errorf("expected stop audit log to contain %q, got: %s", want, logged)
+		}
+	}
+
+	// 4. Calling /stop again after already stopped -> 409 NO_ACTIVE_SESSION
+	reqStopAgain := httptest.NewRequest(http.MethodPost, "/api/v1/admin/test-mode/stop", nil)
+	reqStopAgain.Header.Set("Authorization", "Bearer admin-token")
+	reqStopAgain.Header.Set("X-Request-Id", "req-stop-twice-409")
+	recStopAgain := httptest.NewRecorder()
+	mux.ServeHTTP(recStopAgain, reqStopAgain)
+	assertOpenAPIErrorResponse(t, recStopAgain, http.StatusConflict, "NO_ACTIVE_SESSION", "req-stop-twice-409")
+
+	// 5. Calling /start immediately after /stop (same timestamp) -> 200 OK RUNNING new session
+	reqRestart := httptest.NewRequest(http.MethodPost, "/api/v1/admin/test-mode/start",
+		bytes.NewBufferString(`{"nodes":[{"gateway_id":"gw01","node_id":1}]}`))
+	reqRestart.Header.Set("Authorization", "Bearer admin-token")
+	recRestart := httptest.NewRecorder()
+	mux.ServeHTTP(recRestart, reqRestart)
+	if recRestart.Code != http.StatusOK {
+		t.Fatalf("expected 200 on immediate restart after /stop, got %d (%s)", recRestart.Code, recRestart.Body.String())
+	}
+	var restartSnap testmode.StatusSnapshot
+	if err := json.Unmarshal(recRestart.Body.Bytes(), &restartSnap); err != nil {
+		t.Fatalf("decode restart snapshot: %v", err)
+	}
+	if restartSnap.Status != testmode.StatusRunning {
+		t.Errorf("expected RUNNING on restart, got %q", restartSnap.Status)
+	}
+	if restartSnap.SessionID == nil || *restartSnap.SessionID == *startSnap.SessionID {
+		t.Errorf("expected distinct new session_id on restart")
+	}
+
+	// 6. Calling /stop after natural expiry -> 409 NO_ACTIVE_SESSION
+	now = now.Add(time.Duration(testmode.SessionDurationSeconds) * time.Second)
+	reqStopExpired := httptest.NewRequest(http.MethodPost, "/api/v1/admin/test-mode/stop", nil)
+	reqStopExpired.Header.Set("Authorization", "Bearer admin-token")
+	reqStopExpired.Header.Set("X-Request-Id", "req-stop-expired-409")
+	recStopExpired := httptest.NewRecorder()
+	mux.ServeHTTP(recStopExpired, reqStopExpired)
+	assertOpenAPIErrorResponse(t, recStopExpired, http.StatusConflict, "NO_ACTIVE_SESSION", "req-stop-expired-409")
 }

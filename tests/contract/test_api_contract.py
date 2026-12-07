@@ -40,6 +40,7 @@ class ApiContractTest(unittest.TestCase):
         expected_operation_ids = {
             "admin_test_mode_start",
             "admin_test_mode_status",
+            "admin_test_mode_stop",
             "alerts_acknowledge",
             "alerts_list",
             "audit_list",
@@ -57,7 +58,7 @@ class ApiContractTest(unittest.TestCase):
             "nodes_telemetry",
         }
         self.assertEqual(set(operations.keys()), expected_operation_ids)
-        self.assertEqual(len(operations), 17)
+        self.assertEqual(len(operations), 18)
 
         # Removed TDMA schedule endpoints must remain absent per ADR-0004
         removed_schedule_endpoints = (
@@ -93,6 +94,8 @@ class ApiContractTest(unittest.TestCase):
         self.assertEqual(operations["channels_release"]["x-roles"], ["ADMIN"])
         self.assertEqual(operations["admin_test_mode_start"]["x-roles"], ["ADMIN"])
         self.assertEqual(operations["admin_test_mode_status"]["x-roles"], ["ADMIN"])
+        self.assertEqual(operations["admin_test_mode_stop"]["x-roles"], ["ADMIN"])
+        self.assertIn("409", operations["admin_test_mode_stop"]["responses"])
         self.assertIn("WWW-Authenticate", self.openapi["components"]["responses"]["Unauthorized"]["headers"])
         telemetry_get = self.openapi["paths"]["/api/v1/nodes/{node_id}/telemetry"]["get"]
         self.assertTrue(telemetry_get.get("deprecated"), "Legacy telemetry must be marked deprecated")

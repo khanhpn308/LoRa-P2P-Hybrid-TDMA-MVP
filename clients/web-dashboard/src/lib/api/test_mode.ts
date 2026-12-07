@@ -29,6 +29,18 @@ export async function startTestMode(
 }
 
 /**
+ * Stops the active ADMIN RF test-mode session early via POST /api/v1/admin/test-mode/stop.
+ */
+export async function stopTestMode(
+  options?: { signal?: AbortSignal }
+): Promise<TestModeStatusResponse> {
+  return apiFetch<TestModeStatusResponse>("/api/v1/admin/test-mode/stop", {
+    method: "POST",
+    signal: options?.signal,
+  });
+}
+
+/**
  * Fetches current or last completed ADMIN test-mode session status via GET /api/v1/admin/test-mode/status.
  */
 export async function getTestModeStatus(
