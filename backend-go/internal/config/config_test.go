@@ -853,3 +853,35 @@ func TestLoad_PostgresSSLMode(t *testing.T) {
 		t.Errorf("error leaked database password: %s", err.Error())
 	}
 }
+
+func TestConfig_MapStorageDir(t *testing.T) {
+	cfgDefault, err := config.LoadFromEnvWithError(func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("unexpected default error: %v", err)
+	}
+	if cfgDefault.MapStorageDir != config.DefaultMapStorageDir {
+		t.Fatalf("expected default MapStorageDir %q, got %q", config.DefaultMapStorageDir, cfgDefault.MapStorageDir)
+	}
+
+	cfgCustom, err := config.LoadFromEnvWithError(func(key string) string {
+		if key == "MAP_STORAGE_DIR" {
+			return " /var/lib/lora/maps/ "
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatalf("unexpected custom error: %v", err)
+	}
+	if cfgCustom.MapStorageDir != "/var/lib/lora/maps" {
+		t.Fatalf("expected cleaned MapStorageDir /var/lib/lora/maps, got %q", cfgCustom.MapStorageDir)
+	}
+
+	if _, err := config.LoadFromEnvWithError(func(key string) string {
+		if key == "MAP_STORAGE_DIR" {
+			return "/tmp/bad\x00path"
+		}
+		return ""
+	}); err == nil {
+		t.Fatal("expected error for NUL byte in MAP_STORAGE_DIR")
+	}
+}

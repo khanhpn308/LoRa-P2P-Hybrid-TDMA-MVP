@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -29,6 +30,7 @@ const (
 	DefaultWriteTimeout     = 15 * time.Second
 	DefaultIdleTimeout      = 60 * time.Second
 	DefaultShutdownTimeout  = 5 * time.Second
+	DefaultMapStorageDir    = "./data/maps"
 )
 
 const legacyComposeDevJWTSecret = "default-dev-jwt-secret-key-min-32-bytes-secure!!"
@@ -65,6 +67,7 @@ type Config struct {
 	WriteTimeout             time.Duration
 	IdleTimeout              time.Duration
 	ShutdownTimeout          time.Duration
+	MapStorageDir            string
 	validationErr            error
 }
 
@@ -92,11 +95,12 @@ func sanitizeHost(host string) string {
 func (c *Config) String() string {
 	hasMasterKey := c.DeviceProvisionMasterKey != [32]byte{}
 	return fmt.Sprintf(
-		"Config{AppEnv:%s, Port:%s, DatabaseURLSet:%t, PostgresSSLMode:%s, MQTTHost:%s, MQTTPort:%s, MQTTBrokerURI:%s, MQTTTLSEnabled:%t, MQTTTLSCAFileSet:%t, MQTTTLSCertSet:%t, MQTTTLSKeySet:%t, MQTTUsernameSet:%t, MQTTPasswordSet:%t, JWTSecretKeyLen:%d, MasterKeySet:%t}",
+		"Config{AppEnv:%s, Port:%s, DatabaseURLSet:%t, PostgresSSLMode:%s, MapStorageDir:%s, MQTTHost:%s, MQTTPort:%s, MQTTBrokerURI:%s, MQTTTLSEnabled:%t, MQTTTLSCAFileSet:%t, MQTTTLSCertSet:%t, MQTTTLSKeySet:%t, MQTTUsernameSet:%t, MQTTPasswordSet:%t, JWTSecretKeyLen:%d, MasterKeySet:%t}",
 		c.AppEnv,
 		c.Port,
 		c.DatabaseURL != "",
 		c.PostgresSSLMode,
+		c.MapStorageDir,
 		sanitizeHost(c.MQTTHost),
 		c.MQTTPort,
 		RedactURI(c.MQTTBrokerURI),
@@ -247,6 +251,11 @@ func (c *Config) Validate() error {
 	}
 	if _, err := validatePostgresSSLMode(c.PostgresSSLMode); err != nil {
 		errs = append(errs, err)
+	}
+	if c.MapStorageDir != "" {
+		if strings.ContainsRune(c.MapStorageDir, 0) || strings.TrimSpace(c.MapStorageDir) == "" || filepath.Clean(strings.TrimSpace(c.MapStorageDir)) == "" {
+			errs = append(errs, errors.New("invalid MAP_STORAGE_DIR: must be a valid non-empty filesystem path"))
+		}
 	}
 	if env == EnvProduction || env == EnvStaging {
 		if err := validateJWTSecret(c.JWTSecretKey); err != nil {
@@ -515,6 +524,15 @@ func LoadFromEnv(getEnv func(string) string, lookupHost ...LookupHostFunc) *Conf
 		masterKey = deriveProvisionMasterKey(jwtSecret)
 	}
 
+	mapStorageDir := strings.TrimSpace(getEnv("MAP_STORAGE_DIR"))
+	if mapStorageDir == "" {
+		mapStorageDir = DefaultMapStorageDir
+	} else if strings.ContainsRune(mapStorageDir, 0) {
+		errs = append(errs, errors.New("invalid MAP_STORAGE_DIR: must not contain NUL bytes"))
+	} else {
+		mapStorageDir = filepath.Clean(mapStorageDir)
+	}
+
 	return &Config{
 		AppEnv:                   appEnv,
 		Port:                     port,
@@ -538,6 +556,7 @@ func LoadFromEnv(getEnv func(string) string, lookupHost ...LookupHostFunc) *Conf
 		WriteTimeout:             DefaultWriteTimeout,
 		IdleTimeout:              DefaultIdleTimeout,
 		ShutdownTimeout:          DefaultShutdownTimeout,
+		MapStorageDir:            mapStorageDir,
 		validationErr:            errors.Join(errs...),
 	}
 }

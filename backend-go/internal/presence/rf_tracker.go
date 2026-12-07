@@ -492,6 +492,14 @@ func (t *RFTracker) GetChannelRFView(gatewayID string, channelIdx int) *ChannelR
 	}
 }
 
+// RemoveNodeForGateway purges RF records strictly for the composite (gatewayID, nodeID) key,
+// preventing multi-gateway cross-bleed when two gateways share a numeric node_id (1..254).
+func (t *RFTracker) RemoveNodeForGateway(gatewayID string, nodeID int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.nodeSnapshots, nodeRFKey{gatewayID: gatewayID, nodeID: nodeID})
+}
+
 // RemoveNode purges all RF records for the specified nodeID.
 func (t *RFTracker) RemoveNode(nodeID int) {
 	t.mu.Lock()

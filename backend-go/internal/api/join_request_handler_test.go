@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -915,6 +916,93 @@ func TestJoinRequestHandler_ABAFencedTimeoutAndDBErrorDoNotBroadcastHandshakeFai
 		got := broadcaster.snapshot()
 		if len(got) != 1 || got[0].Status != string(domain.HealthStatusWaiting) {
 			t.Fatalf("expected only initial WAITING broadcast when timeout DB CAS fails, got %+v", got)
+		}
+	})
+}
+
+type mockSpatialAssigner struct {
+	called    bool
+	gatewayID string
+	nodeID    int
+	deviceMAC string
+	mapID     *int64
+	isAdmin   bool
+	err       error
+}
+
+func (m *mockSpatialAssigner) AssignApprovedNodeToMap(ctx context.Context, gatewayID string, nodeID int, deviceMAC string, mapID *int64, isAdmin bool) error {
+	m.called = true
+	m.gatewayID = gatewayID
+	m.nodeID = nodeID
+	m.deviceMAC = deviceMAC
+	m.mapID = mapID
+	m.isAdmin = isAdmin
+	return m.err
+}
+
+func TestJoinRequestHandler_Approve_PostCommitSpatialHookNonRollback(t *testing.T) {
+	t.Run("ADMIN approve with map_id passes isAdmin=true and returns map_id", func(t *testing.T) {
+		store := newMockJoinRequestStorage()
+		pub := &mockDownlinkPublisher{}
+		assigner := &mockSpatialAssigner{}
+		staticAuth := api.NewStaticAuthenticator(map[string]api.Role{"admin-tok": api.RoleAdmin})
+
+		handler := api.NewJoinRequestHandler(store, pub, staticAuth)
+		handler.SetSpatialAssigner(assigner)
+		mux := http.NewServeMux()
+		handler.RegisterRoutes(mux)
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/devices/requests/1/approve", strings.NewReader(`{"map_id":"3"}`))
+		req.Header.Set("Authorization", "Bearer admin-tok")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if !assigner.called || !assigner.isAdmin || assigner.mapID == nil || *assigner.mapID != 3 {
+			t.Fatalf("unexpected assigner invocation: %+v", assigner)
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal response: %v", err)
+		}
+		if resp["map_id"] != "3" {
+			t.Fatalf("expected map_id=3 in response, got %+v", resp)
+		}
+	})
+
+	t.Run("OPERATOR approve with unmapped gateway returns 200 OK with map_assignment_warning and never rolls back", func(t *testing.T) {
+		store := newMockJoinRequestStorage()
+		pub := &mockDownlinkPublisher{}
+		assigner := &mockSpatialAssigner{
+			err: domain.NewSpatialError(domain.ErrGatewayNotAssignedToMap, domain.ErrCodeGatewayNotAssignedToMap, 409, domain.ErrGatewayNotAssignedToMap.Error(), nil),
+		}
+		staticAuth := api.NewStaticAuthenticator(map[string]api.Role{"op-tok": api.RoleOperator})
+
+		handler := api.NewJoinRequestHandler(store, pub, staticAuth)
+		handler.SetSpatialAssigner(assigner)
+		mux := http.NewServeMux()
+		handler.RegisterRoutes(mux)
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/devices/requests/1/approve", strings.NewReader(`{"map_id":"3"}`))
+		req.Header.Set("Authorization", "Bearer op-tok")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("post-commit spatial warning must NOT fail approve: got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if assigner.isAdmin {
+			t.Fatalf("expected isAdmin=false for OPERATOR")
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal response: %v", err)
+		}
+		warn, _ := resp["map_assignment_warning"].(string)
+		if !strings.Contains(warn, domain.ErrCodeGatewayNotAssignedToMap) {
+			t.Fatalf("expected map_assignment_warning with GATEWAY_NOT_ASSIGNED_TO_MAP, got %+v", resp)
 		}
 	})
 }

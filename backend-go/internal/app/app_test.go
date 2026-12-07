@@ -1011,4 +1011,13 @@ func TestApp_New_PersistentMode_WiresJoinRequestHandlerAndHub(t *testing.T) {
 	if recViewer.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for VIEWER on approve route, got %d", recViewer.Code)
 	}
+
+	// VIEWER DELETE /api/v1/maps/1 -> 403 (proves SpatialHandler wired via BuildServeMuxWithSpatial without touching cmd/server)
+	reqSpatial := httptest.NewRequest(http.MethodDelete, "/api/v1/maps/1", nil)
+	reqSpatial.Header.Set("Authorization", "Bearer "+viewerTok)
+	recSpatial := httptest.NewRecorder()
+	handler.ServeHTTP(recSpatial, reqSpatial)
+	if recSpatial.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for VIEWER on spatial delete route, got %d", recSpatial.Code)
+	}
 }

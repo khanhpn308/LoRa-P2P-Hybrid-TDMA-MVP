@@ -37,6 +37,11 @@ type RequestDetailRejecter interface {
 	RejectRequestWithDetails(ctx context.Context, id int64) (*domain.DeviceJoinRequest, error)
 }
 
+// SpatialNodeAssigner handles optional post-commit Co-Map spatial assignment when approving a join request.
+type SpatialNodeAssigner interface {
+	AssignApprovedNodeToMap(ctx context.Context, gatewayID string, nodeID int, deviceMAC string, mapID *int64, isAdmin bool) error
+}
+
 // JoinRequestHandler provides endpoints for inspecting and approving/rejecting node join requests.
 type JoinRequestHandler struct {
 	store           storage.JoinRequestStorage
@@ -44,6 +49,7 @@ type JoinRequestHandler struct {
 	authenticator   Authenticator
 	presenceTracker *presence.Tracker
 	broadcaster     NodeStatusBroadcaster
+	spatialAssigner SpatialNodeAssigner
 }
 
 // NewJoinRequestHandler constructs a new JoinRequestHandler with optional Authenticator.
@@ -66,6 +72,11 @@ func (h *JoinRequestHandler) SetPresenceTracker(tracker *presence.Tracker) {
 // SetNodeStatusBroadcaster attaches a realtime broadcaster for node status transitions.
 func (h *JoinRequestHandler) SetNodeStatusBroadcaster(b NodeStatusBroadcaster) {
 	h.broadcaster = b
+}
+
+// SetSpatialAssigner attaches the post-commit Co-Map spatial assigner used during node approval.
+func (h *JoinRequestHandler) SetSpatialAssigner(assigner SpatialNodeAssigner) {
+	h.spatialAssigner = assigner
 }
 
 // RegisterRoutes registers the join request routes on a ServeMux.
@@ -135,12 +146,28 @@ func (h *JoinRequestHandler) handleListRequests(w http.ResponseWriter, r *http.R
 }
 
 type ApproveRequestDTO struct {
-	RequestedNodeID *int `json:"node_id,omitempty"`
+	RequestedNodeID *int    `json:"node_id,omitempty"`
+	MapID           *string `json:"map_id,omitempty"`
+}
+
+type approveResponseDTO struct {
+	ID                   int64     `json:"id"`
+	DeviceMAC            string    `json:"device_mac"`
+	GatewayID            string    `json:"gateway_id"`
+	RSSI                 int       `json:"rssi"`
+	SNR                  float64   `json:"snr"`
+	RawFrameHex          string    `json:"raw_frame_hex,omitempty"`
+	Status               string    `json:"status"`
+	AssignedNodeID       *int      `json:"assigned_node_id,omitempty"`
+	MapID                *string   `json:"map_id,omitempty"`
+	MapAssignmentWarning *string   `json:"map_assignment_warning,omitempty"`
+	CreatedAt            time.Time `json:"created_at"`
+	UpdatedAt            time.Time `json:"updated_at"`
 }
 
 func (h *JoinRequestHandler) handleApprove(w http.ResponseWriter, r *http.Request) {
 	// RBAC check: OPERATOR or ADMIN required (VIEWER forbidden)
-	_, status, err := h.checkRBAC(r, RoleOperator, RoleAdmin)
+	callerRole, status, err := h.checkRBAC(r, RoleOperator, RoleAdmin)
 	if err != nil {
 		if status == http.StatusForbidden {
 			writeError(w, http.StatusForbidden, "FORBIDDEN", err.Error())
@@ -260,9 +287,59 @@ func (h *JoinRequestHandler) handleApprove(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
+	// Post-commit non-rollback Co-Map spatial assignment hook (GAP-INT-05 / DEC-R0-03).
+	var assignedMapID *string
+	var mapWarning *string
+	if h.spatialAssigner != nil && req.AssignedNodeID != nil {
+		isAdmin := callerRole == string(RoleAdmin)
+		var parsedMapID *int64
+		var parseErr error
+		if dto.MapID != nil && strings.TrimSpace(*dto.MapID) != "" {
+			rawMapID := strings.TrimSpace(*dto.MapID)
+			idVal, pErr := domain.ParseSpatialID(rawMapID, domain.ErrInvalidMapID, domain.ErrCodeInvalidMapID)
+			if pErr != nil {
+				parseErr = pErr
+			} else {
+				parsedMapID = &idVal
+			}
+		}
+
+		if parseErr != nil {
+			warn := domain.ErrCodeInvalidMapID + ": invalid map_id format; node approved without spatial assignment"
+			mapWarning = &warn
+			log.Printf("[JoinRequestHandler] Warning: %s (gw=%s node_id=%d)", warn, req.GatewayID, *req.AssignedNodeID)
+		} else if assignErr := h.spatialAssigner.AssignApprovedNodeToMap(r.Context(), req.GatewayID, *req.AssignedNodeID, req.DeviceMAC, parsedMapID, isAdmin); assignErr != nil {
+			var spErr *domain.SpatialError
+			warn := "spatial map assignment failed; node approved without spatial assignment"
+			if errors.As(assignErr, &spErr) {
+				warn = spErr.Code + ": " + spErr.Message
+			}
+			mapWarning = &warn
+			log.Printf("[JoinRequestHandler] Warning: post-commit spatial assignment failed for gw=%s node_id=%d: %v", req.GatewayID, *req.AssignedNodeID, assignErr)
+		} else if parsedMapID != nil {
+			formatted := domain.FormatSpatialID(*parsedMapID)
+			assignedMapID = &formatted
+		}
+	}
+
+	resp := approveResponseDTO{
+		ID:                   req.ID,
+		DeviceMAC:            req.DeviceMAC,
+		GatewayID:            req.GatewayID,
+		RSSI:                 req.RSSI,
+		SNR:                  req.SNR,
+		RawFrameHex:          req.RawFrameHex,
+		Status:               req.Status,
+		AssignedNodeID:       req.AssignedNodeID,
+		MapID:                assignedMapID,
+		MapAssignmentWarning: mapWarning,
+		CreatedAt:            req.CreatedAt,
+		UpdatedAt:            req.UpdatedAt,
+	}
+
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(req)
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func (h *JoinRequestHandler) handleReject(w http.ResponseWriter, r *http.Request) {
