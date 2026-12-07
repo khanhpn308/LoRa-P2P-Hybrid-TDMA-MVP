@@ -4,7 +4,7 @@
  * Compiles against the real production gateway_radio_bridge.c with minimal
  * local host mock headers and stubbed collaborators under strict C11 flags.
  *
- * Authority: Issue #497 (F6), C Coding Standard v2 (CPL-007/008, C-007/008).
+ * Authority: Issue #497 (F6), Issue #538 (UP_EVENT ARQ dedup), C Coding Standard v2 (CPL-007/008, C-007/008).
  */
 
 #include <assert.h>
@@ -41,16 +41,34 @@ typedef struct {
     uint8_t   confirm_finish_bytes[LORA_MAC_V2_LEN_DOWN_JOIN_FINISH];
     size_t    confirm_finish_len;
 
+    esp_err_t join_ready_ret;
+    uint32_t  join_ready_calls;
+
+    esp_err_t key_lookup_ret;
+    esp_err_t decrypt_ret;
+    esp_err_t deser_ret;
+
     esp_err_t tx_ret;
     uint32_t  tx_calls;
     uint8_t   last_tx_buf[255];
     uint8_t   last_tx_len;
     TickType_t last_tx_timeout;
+    uint8_t   last_ack_node_id;
+    uint8_t   last_ack_session_sel;
+    uint32_t  last_ack_frame_counter;
+    uint32_t  last_ack_event_ref;
 
     esp_err_t hb_ret;
     uint32_t  hb_calls;
     uint8_t   last_hb_buf[32];
     size_t    last_hb_len;
+
+    uint32_t  wal_push_calls;
+    gateway_wal_event_t last_wal_event;
+    uint32_t  publish_event_calls;
+    uint32_t  rf_metrics_calls;
+    uint32_t  liveness_event_calls;
+    uint8_t   last_liveness_node_id;
 
     uint32_t  delay_calls;
 } bridge_mock_state_t;
@@ -63,6 +81,10 @@ static void reset_mock_state(void)
 {
     memset(&s_mock, 0, sizeof(s_mock));
     s_mock.confirm_ret = ESP_OK;
+    s_mock.join_ready_ret = ESP_OK;
+    s_mock.key_lookup_ret = ESP_OK;
+    s_mock.decrypt_ret = ESP_OK;
+    s_mock.deser_ret = ESP_OK;
     s_mock.tx_ret = ESP_OK;
     s_mock.hb_ret = ESP_OK;
     s_mock.confirm_finish_len = LORA_MAC_V2_LEN_DOWN_JOIN_FINISH;
@@ -164,7 +186,8 @@ esp_err_t gateway_v2_join_handle_ready(gateway_v2_join_engine_t *engine,
     (void)engine;
     (void)ready_raw;
     (void)ready_len;
-    return ESP_OK;
+    s_mock.join_ready_calls++;
+    return s_mock.join_ready_ret;
 }
 
 esp_err_t sx1276_tx(const uint8_t *payload, uint8_t length, TickType_t timeout_ticks)
@@ -174,6 +197,19 @@ esp_err_t sx1276_tx(const uint8_t *payload, uint8_t length, TickType_t timeout_t
     s_mock.last_tx_timeout = timeout_ticks;
     if (payload != NULL && length > 0U) {
         memcpy(s_mock.last_tx_buf, payload, length);
+        if (length == LORA_MAC_V2_LEN_DOWN_EVENT_ACK &&
+            payload[0] == LORA_MAC_V2_TYPE_DOWN_EVENT_ACK) {
+            s_mock.last_ack_node_id = payload[1];
+            s_mock.last_ack_session_sel = payload[2];
+            s_mock.last_ack_frame_counter = ((uint32_t)payload[3] << 24) |
+                                            ((uint32_t)payload[4] << 16) |
+                                            ((uint32_t)payload[5] << 8) |
+                                            (uint32_t)payload[6];
+            s_mock.last_ack_event_ref = ((uint32_t)payload[7] << 24) |
+                                        ((uint32_t)payload[8] << 16) |
+                                        ((uint32_t)payload[9] << 8) |
+                                        (uint32_t)payload[10];
+        }
     }
     return s_mock.tx_ret;
 }
@@ -215,6 +251,7 @@ esp_err_t gateway_transport_publish_event(const uint8_t *payload, size_t len)
 {
     (void)payload;
     (void)len;
+    s_mock.publish_event_calls++;
     return ESP_OK;
 }
 
@@ -246,8 +283,9 @@ esp_err_t gateway_rf_metrics_record_and_publish_node(uint8_t node_id,
     (void)rx_monotonic_us;
     (void)source;
     (void)is_mic_verified;
+    s_mock.rf_metrics_calls++;
     if (out_sample_seq != NULL) {
-        *out_sample_seq = 1ULL;
+        *out_sample_seq = (uint64_t)s_mock.rf_metrics_calls;
     }
     return ESP_OK;
 }
@@ -311,17 +349,28 @@ esp_err_t hal_session_key_lookup(uint8_t node_id,
                                  uint8_t out_k_session_dl[16],
                                  uint8_t out_nonce_prefix[8])
 {
-    (void)node_id;
-    (void)out_session_sel;
-    (void)out_k_session_up;
-    (void)out_k_session_dl;
-    (void)out_nonce_prefix;
-    return ESP_ERR_NOT_FOUND;
+    if (s_mock.key_lookup_ret != ESP_OK) {
+        return s_mock.key_lookup_ret;
+    }
+    if (out_session_sel != NULL) {
+        *out_session_sel = 0U;
+    }
+    if (out_k_session_up != NULL) {
+        memset(out_k_session_up, (int)(0x10U + (node_id & 0x0FU)), 16U);
+    }
+    if (out_k_session_dl != NULL) {
+        memset(out_k_session_dl, (int)(0x20U + (node_id & 0x0FU)), 16U);
+    }
+    if (out_nonce_prefix != NULL) {
+        memcpy(out_nonce_prefix, DEFAULT_NONCE_PREFIX, 8U);
+    }
+    return ESP_OK;
 }
 
 void gateway_liveness_record_event(uint8_t node_id)
 {
-    (void)node_id;
+    s_mock.liveness_event_calls++;
+    s_mock.last_liveness_node_id = node_id;
 }
 
 void gateway_liveness_record_node_alive(uint8_t node_id)
@@ -332,16 +381,34 @@ void gateway_liveness_record_node_alive(uint8_t node_id)
 esp_err_t gateway_wal_push(gateway_wal_t *wal, const gateway_wal_event_t *event)
 {
     (void)wal;
-    (void)event;
+    s_mock.wal_push_calls++;
+    if (event != NULL) {
+        s_mock.last_wal_event = *event;
+    }
     return ESP_OK;
 }
 
 esp_err_t lora_mac_v2_header_parse(const uint8_t *raw_buf, size_t len, lora_mac_v2_header_t *out_hdr)
 {
-    (void)raw_buf;
-    (void)len;
-    (void)out_hdr;
-    return ESP_ERR_INVALID_ARG;
+    if (raw_buf == NULL || out_hdr == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (len < LORA_MAC_V2_HEADER_LEN) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    uint8_t ver_type = raw_buf[0];
+    uint8_t version = (uint8_t)((ver_type >> 5) & 0x07U);
+    if (version != LORA_MAC_V2_PROTOCOL_VERSION || ver_type < 0x40U || ver_type > 0x5FU) {
+        return ESP_ERR_INVALID_VERSION;
+    }
+    out_hdr->ver_type = ver_type;
+    out_hdr->node_id = raw_buf[1];
+    out_hdr->session_sel = raw_buf[2];
+    out_hdr->frame_counter = ((uint32_t)raw_buf[3] << 24) |
+                             ((uint32_t)raw_buf[4] << 16) |
+                             ((uint32_t)raw_buf[5] << 8) |
+                             (uint32_t)raw_buf[6];
+    return ESP_OK;
 }
 
 esp_err_t lora_mac_v2_header_encode(const lora_mac_v2_header_t *hdr,
@@ -349,11 +416,25 @@ esp_err_t lora_mac_v2_header_encode(const lora_mac_v2_header_t *hdr,
                                     size_t buf_size,
                                     size_t *out_written)
 {
-    (void)hdr;
-    (void)out_buf;
-    (void)buf_size;
+    if (hdr == NULL || out_buf == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (buf_size < LORA_MAC_V2_HEADER_LEN) {
+        return ESP_ERR_NO_MEM;
+    }
+    uint8_t version = (uint8_t)((hdr->ver_type >> 5) & 0x07U);
+    if (version != LORA_MAC_V2_PROTOCOL_VERSION) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    out_buf[0] = hdr->ver_type;
+    out_buf[1] = hdr->node_id;
+    out_buf[2] = hdr->session_sel;
+    out_buf[3] = (uint8_t)((hdr->frame_counter >> 24) & 0xFFU);
+    out_buf[4] = (uint8_t)((hdr->frame_counter >> 16) & 0xFFU);
+    out_buf[5] = (uint8_t)((hdr->frame_counter >> 8) & 0xFFU);
+    out_buf[6] = (uint8_t)(hdr->frame_counter & 0xFFU);
     if (out_written != NULL) {
-        *out_written = 0U;
+        *out_written = LORA_MAC_V2_HEADER_LEN;
     }
     return ESP_OK;
 }
@@ -363,12 +444,18 @@ esp_err_t lora_mac_v2_build_nonce(const uint8_t prefix[8],
                                   uint32_t frame_counter,
                                   uint8_t out_nonce[LORA_MAC_V2_CCM_NONCE_LEN])
 {
-    (void)prefix;
-    (void)direction;
-    (void)frame_counter;
-    if (out_nonce != NULL) {
-        memset(out_nonce, 0, LORA_MAC_V2_CCM_NONCE_LEN);
+    if (prefix == NULL || out_nonce == NULL) {
+        return ESP_ERR_INVALID_ARG;
     }
+    if (direction != LORA_MAC_V2_DIR_UPLINK && direction != LORA_MAC_V2_DIR_DOWNLINK) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    memcpy(out_nonce, prefix, 8U);
+    out_nonce[8] = direction;
+    out_nonce[9] = (uint8_t)((frame_counter >> 24) & 0xFFU);
+    out_nonce[10] = (uint8_t)((frame_counter >> 16) & 0xFFU);
+    out_nonce[11] = (uint8_t)((frame_counter >> 8) & 0xFFU);
+    out_nonce[12] = (uint8_t)(frame_counter & 0xFFU);
     return ESP_OK;
 }
 
@@ -390,11 +477,25 @@ esp_err_t lora_mac_v2_up_event_deserialize(const uint8_t *buf,
                                            size_t len,
                                            lora_mac_v2_up_event_t *out_event)
 {
-    (void)buf;
-    (void)len;
-    if (out_event != NULL) {
-        memset(out_event, 0, sizeof(*out_event));
+    if (s_mock.deser_ret != ESP_OK) {
+        return s_mock.deser_ret;
     }
+    if (buf == NULL || out_event == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (len < 11U) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    out_event->event_ref = ((uint32_t)buf[0] << 24) |
+                           ((uint32_t)buf[1] << 16) |
+                           ((uint32_t)buf[2] << 8) |
+                           (uint32_t)buf[3];
+    out_event->event_time = ((uint32_t)buf[4] << 24) |
+                            ((uint32_t)buf[5] << 16) |
+                            ((uint32_t)buf[6] << 8) |
+                            (uint32_t)buf[7];
+    out_event->event_code = buf[8];
+    out_event->event_value = (int16_t)(((uint16_t)buf[9] << 8) | (uint16_t)buf[10]);
     return ESP_OK;
 }
 
@@ -403,11 +504,18 @@ esp_err_t lora_mac_v2_down_event_ack_serialize(const lora_mac_v2_down_event_ack_
                                                size_t buf_size,
                                                size_t *out_written)
 {
-    (void)ack;
-    (void)out_buf;
-    (void)buf_size;
+    if (ack == NULL || out_buf == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (buf_size < 4U) {
+        return ESP_ERR_NO_MEM;
+    }
+    out_buf[0] = (uint8_t)((ack->event_ref >> 24) & 0xFFU);
+    out_buf[1] = (uint8_t)((ack->event_ref >> 16) & 0xFFU);
+    out_buf[2] = (uint8_t)((ack->event_ref >> 8) & 0xFFU);
+    out_buf[3] = (uint8_t)(ack->event_ref & 0xFFU);
     if (out_written != NULL) {
-        *out_written = 0U;
+        *out_written = 4U;
     }
     return ESP_OK;
 }
@@ -445,10 +553,14 @@ esp_err_t lora_mac_crypto_decrypt_up_event(const uint8_t *k_session_up,
     (void)nonce;
     (void)aad;
     (void)aad_len;
-    (void)ciphertext;
-    (void)ct_len;
     (void)tag;
-    (void)out_plaintext;
+    if (s_mock.decrypt_ret != ESP_OK) {
+        return s_mock.decrypt_ret;
+    }
+    if (ciphertext == NULL || out_plaintext == NULL || ct_len != 11U) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    memcpy(out_plaintext, ciphertext, ct_len);
     return ESP_OK;
 }
 
@@ -465,10 +577,11 @@ esp_err_t lora_mac_crypto_encrypt_down_ack(const uint8_t *k_session_dl,
     (void)nonce;
     (void)aad;
     (void)aad_len;
-    (void)plaintext;
-    (void)pt_len;
-    (void)out_ciphertext;
-    (void)out_tag;
+    if (plaintext == NULL || out_ciphertext == NULL || out_tag == NULL || pt_len != 4U) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    memcpy(out_ciphertext, plaintext, pt_len);
+    memset(out_tag, 0xCC, LORA_MAC_V2_CCM_TAG_LEN);
     return ESP_OK;
 }
 
@@ -488,6 +601,60 @@ static sx1276_rx_frame_t build_key_confirm_frame(uint8_t node_id, uint8_t length
     frame.snr_db_quarter = 32;
     frame.channel_idx = 0U;
     frame.timestamp_us = 123456ULL;
+    return frame;
+}
+
+static sx1276_rx_frame_t build_join_ready_frame(uint8_t node_id)
+{
+    sx1276_rx_frame_t frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.length = LORA_MAC_V2_LEN_UP_JOIN_READY;
+    frame.payload[0] = LORA_MAC_V2_TYPE_UP_JOIN_READY;
+    frame.payload[1] = 1U;       /* target gw_id */
+    frame.payload[2] = node_id;  /* assigned node_id */
+    frame.rssi_dbm = -70;
+    frame.snr_db_quarter = 28;
+    frame.channel_idx = 0U;
+    frame.timestamp_us = 234567ULL;
+    return frame;
+}
+
+static sx1276_rx_frame_t build_up_event_frame(uint8_t node_id,
+                                              uint8_t session_sel,
+                                              uint32_t frame_counter,
+                                              uint32_t event_ref,
+                                              uint32_t event_time,
+                                              uint8_t event_code,
+                                              int16_t event_value)
+{
+    sx1276_rx_frame_t frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.length = LORA_MAC_V2_LEN_UP_EVENT;
+    frame.payload[0] = LORA_MAC_V2_TYPE_UP_EVENT;
+    frame.payload[1] = node_id;
+    frame.payload[2] = session_sel;
+    frame.payload[3] = (uint8_t)((frame_counter >> 24) & 0xFFU);
+    frame.payload[4] = (uint8_t)((frame_counter >> 16) & 0xFFU);
+    frame.payload[5] = (uint8_t)((frame_counter >> 8) & 0xFFU);
+    frame.payload[6] = (uint8_t)(frame_counter & 0xFFU);
+
+    frame.payload[7]  = (uint8_t)((event_ref >> 24) & 0xFFU);
+    frame.payload[8]  = (uint8_t)((event_ref >> 16) & 0xFFU);
+    frame.payload[9]  = (uint8_t)((event_ref >> 8) & 0xFFU);
+    frame.payload[10] = (uint8_t)(event_ref & 0xFFU);
+    frame.payload[11] = (uint8_t)((event_time >> 24) & 0xFFU);
+    frame.payload[12] = (uint8_t)((event_time >> 16) & 0xFFU);
+    frame.payload[13] = (uint8_t)((event_time >> 8) & 0xFFU);
+    frame.payload[14] = (uint8_t)(event_time & 0xFFU);
+    frame.payload[15] = event_code;
+    frame.payload[16] = (uint8_t)(((uint16_t)event_value >> 8) & 0xFFU);
+    frame.payload[17] = (uint8_t)((uint16_t)event_value & 0xFFU);
+    memset(&frame.payload[18], 0xEE, LORA_MAC_V2_CCM_TAG_LEN);
+
+    frame.rssi_dbm = -68;
+    frame.snr_db_quarter = 36;
+    frame.channel_idx = 0U;
+    frame.timestamp_us = 345678ULL;
     return frame;
 }
 
@@ -614,6 +781,285 @@ static void test_defensive_null_zero_and_wrong_length_checks(void)
     printf("PASSED\n");
 }
 
+static void test_up_event_first_valid_publishes_wal_mqtt_metrics_and_ack(void)
+{
+    printf("Running test_up_event_first_valid_publishes_wal_mqtt_metrics_and_ack ... ");
+    reset_mock_state();
+
+    sx1276_rx_frame_t frame = build_up_event_frame(7U, 0U, 100U, 500U, 1700000000U, 2U, 420);
+    esp_err_t err = process_radio_frame(&frame);
+
+    assert(err == ESP_OK);
+    assert(s_mock.wal_push_calls == 1U);
+    assert(s_mock.last_wal_event.node_id == 7U);
+    assert(s_mock.last_wal_event.session_sel == 0U);
+    assert(s_mock.last_wal_event.frame_counter == 100U);
+    assert(s_mock.last_wal_event.event_ref == 500U);
+    assert(s_mock.last_wal_event.event_code == 2U);
+    assert(s_mock.last_wal_event.event_value == 420);
+    assert(s_mock.publish_event_calls == 1U);
+    assert(s_mock.rf_metrics_calls == 1U);
+    assert(s_mock.liveness_event_calls == 1U);
+    assert(s_mock.last_liveness_node_id == 7U);
+
+    assert(s_mock.tx_calls == 1U);
+    assert(s_mock.last_tx_len == LORA_MAC_V2_LEN_DOWN_EVENT_ACK);
+    assert(s_mock.last_tx_buf[0] == LORA_MAC_V2_TYPE_DOWN_EVENT_ACK);
+    assert(s_mock.last_ack_node_id == 7U);
+    assert(s_mock.last_ack_session_sel == 0U);
+    assert(s_mock.last_ack_event_ref == 500U);
+    assert(s_mock.last_ack_frame_counter > 0U);
+    printf("PASSED\n");
+}
+
+static void test_up_event_arq_retries_deduplicated_but_reack_sent(void)
+{
+    printf("Running test_up_event_arq_retries_deduplicated_but_reack_sent ... ");
+    reset_mock_state();
+
+    sx1276_rx_frame_t initial = build_up_event_frame(7U, 0U, 100U, 500U, 1700000000U, 2U, 420);
+    esp_err_t err = process_radio_frame(&initial);
+    assert(err == ESP_OK);
+    assert(s_mock.wal_push_calls == 1U);
+    assert(s_mock.publish_event_calls == 1U);
+    assert(s_mock.rf_metrics_calls == 1U);
+    assert(s_mock.liveness_event_calls == 1U);
+    assert(s_mock.tx_calls == 1U);
+    uint32_t ack_fc_1 = s_mock.last_ack_frame_counter;
+
+    /* Retry 1: exact same (frame_counter, event_ref) */
+    sx1276_rx_frame_t retry_same_both = build_up_event_frame(7U, 0U, 100U, 500U, 1700000000U, 2U, 420);
+    err = process_radio_frame(&retry_same_both);
+    assert(err == ESP_OK);
+    assert(s_mock.wal_push_calls == 1U);
+    assert(s_mock.publish_event_calls == 1U);
+    assert(s_mock.rf_metrics_calls == 1U);
+    assert(s_mock.liveness_event_calls == 2U);
+    assert(s_mock.tx_calls == 2U);
+    assert(s_mock.last_ack_node_id == 7U);
+    assert(s_mock.last_ack_event_ref == 500U);
+    uint32_t ack_fc_2 = s_mock.last_ack_frame_counter;
+    assert(ack_fc_2 > ack_fc_1);
+
+    /* Retry 2: same event_ref with incremented frame_counter */
+    sx1276_rx_frame_t retry_same_ref = build_up_event_frame(7U, 0U, 101U, 500U, 1700000000U, 2U, 420);
+    err = process_radio_frame(&retry_same_ref);
+    assert(err == ESP_OK);
+    assert(s_mock.wal_push_calls == 1U);
+    assert(s_mock.publish_event_calls == 1U);
+    assert(s_mock.rf_metrics_calls == 1U);
+    assert(s_mock.liveness_event_calls == 3U);
+    assert(s_mock.tx_calls == 3U);
+    assert(s_mock.last_ack_event_ref == 500U);
+    uint32_t ack_fc_3 = s_mock.last_ack_frame_counter;
+    assert(ack_fc_3 > ack_fc_2);
+
+    /* Retry 3: same frame_counter with different event_ref */
+    sx1276_rx_frame_t retry_same_fc = build_up_event_frame(7U, 0U, 100U, 501U, 1700000001U, 2U, 421);
+    err = process_radio_frame(&retry_same_fc);
+    assert(err == ESP_OK);
+    assert(s_mock.wal_push_calls == 1U);
+    assert(s_mock.publish_event_calls == 1U);
+    assert(s_mock.rf_metrics_calls == 1U);
+    assert(s_mock.liveness_event_calls == 4U);
+    assert(s_mock.tx_calls == 4U);
+    assert(s_mock.last_ack_event_ref == 501U);
+    assert(s_mock.last_ack_frame_counter > ack_fc_3);
+    printf("PASSED\n");
+}
+
+static void test_up_event_new_event_different_node_boundaries_and_session_sel(void)
+{
+    printf("Running test_up_event_new_event_different_node_boundaries_and_session_sel ... ");
+    reset_mock_state();
+
+    sx1276_rx_frame_t ev1 = build_up_event_frame(7U, 0U, 100U, 500U, 1700000000U, 1U, 100);
+    esp_err_t err = process_radio_frame(&ev1);
+    assert(err == ESP_OK);
+    assert(s_mock.wal_push_calls == 1U);
+    assert(s_mock.publish_event_calls == 1U);
+    assert(s_mock.tx_calls == 1U);
+
+    /* New event on same node (new frame_counter and new event_ref) */
+    sx1276_rx_frame_t ev2 = build_up_event_frame(7U, 0U, 101U, 501U, 1700000001U, 1U, 105);
+    err = process_radio_frame(&ev2);
+    assert(err == ESP_OK);
+    assert(s_mock.wal_push_calls == 2U);
+    assert(s_mock.publish_event_calls == 2U);
+    assert(s_mock.last_wal_event.event_ref == 501U);
+    assert(s_mock.last_ack_event_ref == 501U);
+    assert(s_mock.tx_calls == 2U);
+
+    /* Different session_sel on same node with same (fc, ref) is accepted */
+    sx1276_rx_frame_t ev_sess = build_up_event_frame(7U, 1U, 101U, 501U, 1700000002U, 1U, 110);
+    err = process_radio_frame(&ev_sess);
+    assert(err == ESP_OK);
+    assert(s_mock.wal_push_calls == 3U);
+    assert(s_mock.publish_event_calls == 3U);
+    assert(s_mock.last_wal_event.session_sel == 1U);
+    assert(s_mock.last_ack_session_sel == 1U);
+    assert(s_mock.tx_calls == 3U);
+
+    /* Boundary node_id = 1 */
+    sx1276_rx_frame_t ev_min = build_up_event_frame(1U, 1U, 101U, 501U, 1700000003U, 1U, 111);
+    err = process_radio_frame(&ev_min);
+    assert(err == ESP_OK);
+    assert(s_mock.wal_push_calls == 4U);
+    assert(s_mock.publish_event_calls == 4U);
+    assert(s_mock.last_ack_node_id == 1U);
+    assert(s_mock.tx_calls == 4U);
+
+    /* Retry on node_id = 1 is suppressed */
+    err = process_radio_frame(&ev_min);
+    assert(err == ESP_OK);
+    assert(s_mock.wal_push_calls == 4U);
+    assert(s_mock.publish_event_calls == 4U);
+    assert(s_mock.tx_calls == 5U);
+
+    /* Boundary node_id = 254 */
+    sx1276_rx_frame_t ev_max = build_up_event_frame(254U, 1U, 101U, 501U, 1700000004U, 1U, 112);
+    err = process_radio_frame(&ev_max);
+    assert(err == ESP_OK);
+    assert(s_mock.wal_push_calls == 5U);
+    assert(s_mock.publish_event_calls == 5U);
+    assert(s_mock.last_ack_node_id == 254U);
+    assert(s_mock.tx_calls == 6U);
+
+    /* Retry on node_id = 254 is suppressed */
+    err = process_radio_frame(&ev_max);
+    assert(err == ESP_OK);
+    assert(s_mock.wal_push_calls == 5U);
+    assert(s_mock.publish_event_calls == 5U);
+    assert(s_mock.tx_calls == 7U);
+    printf("PASSED\n");
+}
+
+static void test_up_event_dedup_cleared_on_join_ready_and_init_reset(void)
+{
+    printf("Running test_up_event_dedup_cleared_on_join_ready_and_init_reset ... ");
+    reset_mock_state();
+
+    sx1276_rx_frame_t ev_n10 = build_up_event_frame(10U, 0U, 10U, 77U, 1700000010U, 3U, 200);
+    sx1276_rx_frame_t ev_n20 = build_up_event_frame(20U, 0U, 10U, 77U, 1700000010U, 3U, 201);
+    esp_err_t err = process_radio_frame(&ev_n10);
+    assert(err == ESP_OK);
+    err = process_radio_frame(&ev_n20);
+    assert(err == ESP_OK);
+    assert(s_mock.wal_push_calls == 2U);
+    assert(s_mock.publish_event_calls == 2U);
+    assert(s_mock.tx_calls == 2U);
+
+    /* Failed UP_JOIN_READY must NOT clear dedup state */
+    s_mock.join_ready_ret = ESP_ERR_INVALID_MAC;
+    sx1276_rx_frame_t ready_n10 = build_join_ready_frame(10U);
+    err = process_radio_frame(&ready_n10);
+    assert(err == ESP_ERR_INVALID_MAC);
+    assert(s_mock.join_ready_calls == 1U);
+
+    err = process_radio_frame(&ev_n10);
+    assert(err == ESP_OK);
+    assert(s_mock.wal_push_calls == 2U);
+    assert(s_mock.publish_event_calls == 2U);
+    assert(s_mock.tx_calls == 3U);
+
+    /* Successful UP_JOIN_READY clears dedup ONLY for node 10 */
+    s_mock.join_ready_ret = ESP_OK;
+    err = process_radio_frame(&ready_n10);
+    assert(err == ESP_OK);
+    assert(s_mock.join_ready_calls == 2U);
+
+    err = process_radio_frame(&ev_n10);
+    assert(err == ESP_OK);
+    assert(s_mock.wal_push_calls == 3U);
+    assert(s_mock.publish_event_calls == 3U);
+    assert(s_mock.tx_calls == 4U);
+
+    /* Node 20 dedup state must remain intact */
+    err = process_radio_frame(&ev_n20);
+    assert(err == ESP_OK);
+    assert(s_mock.wal_push_calls == 3U);
+    assert(s_mock.publish_event_calls == 3U);
+    assert(s_mock.tx_calls == 5U);
+
+    /* Re-init resets dedup for all nodes without resetting downlink frame counter */
+    uint32_t fc_before_reinit = s_mock.last_ack_frame_counter;
+    gateway_radio_bridge_config_t cfg = {
+        .join_engine = &s_test_join_engine,
+        .wal = &s_test_wal,
+        .gateway_id = "gw-test-01",
+        .gateway_epoch = "01234567-89ab-cdef-0123-456789abcdef",
+    };
+    err = gateway_radio_bridge_init(&cfg);
+    assert(err == ESP_OK);
+
+    err = process_radio_frame(&ev_n20);
+    assert(err == ESP_OK);
+    assert(s_mock.wal_push_calls == 4U);
+    assert(s_mock.publish_event_calls == 4U);
+    assert(s_mock.tx_calls == 6U);
+    assert(s_mock.last_ack_frame_counter > fc_before_reinit);
+    printf("PASSED\n");
+}
+
+static void test_up_event_mic_and_deser_failure_do_not_mutate_dedup(void)
+{
+    printf("Running test_up_event_mic_and_deser_failure_do_not_mutate_dedup ... ");
+    reset_mock_state();
+
+    sx1276_rx_frame_t ev = build_up_event_frame(12U, 0U, 55U, 900U, 1700000020U, 4U, -15);
+
+    /* MIC/decrypt failure must not mutate dedup state or trigger side effects */
+    s_mock.decrypt_ret = ESP_ERR_INVALID_MAC;
+    esp_err_t err = process_radio_frame(&ev);
+    assert(err == ESP_ERR_INVALID_MAC);
+    assert(s_mock.wal_push_calls == 0U);
+    assert(s_mock.publish_event_calls == 0U);
+    assert(s_mock.rf_metrics_calls == 0U);
+    assert(s_mock.liveness_event_calls == 0U);
+    assert(s_mock.tx_calls == 0U);
+
+    /* Deserialize failure must not mutate dedup state or trigger side effects */
+    s_mock.decrypt_ret = ESP_OK;
+    s_mock.deser_ret = ESP_ERR_INVALID_SIZE;
+    err = process_radio_frame(&ev);
+    assert(err == ESP_ERR_INVALID_SIZE);
+    assert(s_mock.wal_push_calls == 0U);
+    assert(s_mock.publish_event_calls == 0U);
+    assert(s_mock.rf_metrics_calls == 0U);
+    assert(s_mock.liveness_event_calls == 0U);
+    assert(s_mock.tx_calls == 0U);
+
+    /* Subsequent valid frame with same (fc, ref) succeeds normally */
+    s_mock.deser_ret = ESP_OK;
+    err = process_radio_frame(&ev);
+    assert(err == ESP_OK);
+    assert(s_mock.wal_push_calls == 1U);
+    assert(s_mock.publish_event_calls == 1U);
+    assert(s_mock.rf_metrics_calls == 1U);
+    assert(s_mock.liveness_event_calls == 1U);
+    assert(s_mock.tx_calls == 1U);
+    printf("PASSED\n");
+}
+
+static void test_up_event_invalid_node_id_bounds_rejected(void)
+{
+    printf("Running test_up_event_invalid_node_id_bounds_rejected ... ");
+    const uint8_t bad_ids[2] = {0U, 255U};
+
+    for (size_t i = 0; i < 2U; i++) {
+        reset_mock_state();
+        sx1276_rx_frame_t ev = build_up_event_frame(bad_ids[i], 0U, 10U, 100U, 1700000030U, 1U, 50);
+        esp_err_t err = process_radio_frame(&ev);
+        assert(err == ESP_ERR_INVALID_ARG);
+        assert(s_mock.wal_push_calls == 0U);
+        assert(s_mock.publish_event_calls == 0U);
+        assert(s_mock.rf_metrics_calls == 0U);
+        assert(s_mock.liveness_event_calls == 0U);
+        assert(s_mock.tx_calls == 0U);
+    }
+    printf("PASSED\n");
+}
+
 int main(void)
 {
     test_up_join_key_conf_valid_publishes_handshake_done();
@@ -622,6 +1068,12 @@ int main(void)
     test_up_join_key_conf_invalid_node_id_bounds_rejected();
     test_up_join_key_conf_heartbeat_queue_full_handled_gracefully();
     test_defensive_null_zero_and_wrong_length_checks();
+    test_up_event_first_valid_publishes_wal_mqtt_metrics_and_ack();
+    test_up_event_arq_retries_deduplicated_but_reack_sent();
+    test_up_event_new_event_different_node_boundaries_and_session_sel();
+    test_up_event_dedup_cleared_on_join_ready_and_init_reset();
+    test_up_event_mic_and_deser_failure_do_not_mutate_dedup();
+    test_up_event_invalid_node_id_bounds_rejected();
 
     printf("All Gateway Radio Bridge unit tests PASSED successfully!\n");
     return 0;

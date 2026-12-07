@@ -18,6 +18,17 @@
 
 static const char *TAG = "gateway_master";
 
+#define GATEWAY_UP_EVENT_DEDUP_MIN_NODE_ID (1U)
+#define GATEWAY_UP_EVENT_DEDUP_MAX_NODE_ID (254U)
+#define GATEWAY_UP_EVENT_DEDUP_SLOTS       (254U)
+
+typedef struct {
+    bool     valid;
+    uint8_t  session_sel;
+    uint32_t last_frame_counter;
+    uint32_t last_event_ref;
+} gateway_up_event_dedup_t;
+
 static StackType_t s_gateway_task_stack[GATEWAY_TASK_STACK_SIZE_BYTES];
 static StaticTask_t s_gateway_task_tcb;
 static TaskHandle_t s_gateway_rx_task_handle = NULL;
@@ -25,12 +36,134 @@ static uint32_t s_downlink_frame_counter = 0;
 static gateway_v2_join_engine_t *s_join_engine_ptr = NULL;
 static gateway_wal_t *s_wal_ptr = NULL;
 static char s_gateway_id[32] = "gw-a";
+/* Single-owner RX-task dedup table for node_id 1..254 (MEM-001/MEM-002, zero heap). */
+static gateway_up_event_dedup_t s_up_event_dedup[GATEWAY_UP_EVENT_DEDUP_SLOTS];
+
+static void gateway_up_event_dedup_reset_all(void)
+{
+    memset(s_up_event_dedup, 0, sizeof(s_up_event_dedup));
+}
+
+static void gateway_up_event_dedup_clear_node(uint8_t node_id)
+{
+    if (node_id < GATEWAY_UP_EVENT_DEDUP_MIN_NODE_ID || node_id > GATEWAY_UP_EVENT_DEDUP_MAX_NODE_ID) {
+        return;
+    }
+    memset(&s_up_event_dedup[node_id - 1U], 0, sizeof(s_up_event_dedup[0]));
+}
+
+static bool gateway_up_event_is_duplicate(uint8_t node_id,
+                                          uint8_t session_sel,
+                                          uint32_t frame_counter,
+                                          uint32_t event_ref)
+{
+    if (node_id < GATEWAY_UP_EVENT_DEDUP_MIN_NODE_ID || node_id > GATEWAY_UP_EVENT_DEDUP_MAX_NODE_ID) {
+        return false;
+    }
+    const gateway_up_event_dedup_t *slot = &s_up_event_dedup[node_id - 1U];
+    if (!slot->valid || slot->session_sel != session_sel) {
+        return false;
+    }
+    return (slot->last_frame_counter == frame_counter) || (slot->last_event_ref == event_ref);
+}
+
+static void gateway_up_event_dedup_record(uint8_t node_id,
+                                          uint8_t session_sel,
+                                          uint32_t frame_counter,
+                                          uint32_t event_ref)
+{
+    if (node_id < GATEWAY_UP_EVENT_DEDUP_MIN_NODE_ID || node_id > GATEWAY_UP_EVENT_DEDUP_MAX_NODE_ID) {
+        return;
+    }
+    gateway_up_event_dedup_t *slot = &s_up_event_dedup[node_id - 1U];
+    slot->valid = true;
+    slot->session_sel = session_sel;
+    slot->last_frame_counter = frame_counter;
+    slot->last_event_ref = event_ref;
+}
+
+static esp_err_t send_down_event_ack(uint8_t node_id,
+                                     uint8_t session_sel,
+                                     uint32_t event_ref,
+                                     const uint8_t k_session_dl[16],
+                                     const uint8_t nonce_prefix[8])
+{
+    if (k_session_dl == NULL || nonce_prefix == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (s_downlink_frame_counter == UINT32_MAX) {
+        ESP_LOGE(TAG, "[EVENT ACK TX] Downlink frame counter exhausted; blocking DOWN_EVENT_ACK for Node #%u",
+                 node_id);
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* Small turnaround delay before sending ACK */
+    vTaskDelay(pdMS_TO_TICKS(20));
+
+    uint8_t ack_packet[LORA_MAC_V2_LEN_DOWN_EVENT_ACK];
+    lora_mac_v2_header_t ack_hdr = {
+        .ver_type = LORA_MAC_V2_TYPE_DOWN_EVENT_ACK,
+        .node_id = node_id,
+        .session_sel = session_sel,
+        .frame_counter = ++s_downlink_frame_counter,
+    };
+    size_t ack_hdr_written = 0U;
+    esp_err_t enc_hdr_err = lora_mac_v2_header_encode(&ack_hdr, ack_packet, sizeof(ack_packet), &ack_hdr_written);
+    if (enc_hdr_err != ESP_OK || ack_hdr_written != LORA_MAC_V2_HEADER_LEN) {
+        ESP_LOGE(TAG, "[EVENT ACK TX] Failed to encode DOWN_EVENT_ACK header for Node #%u: %s",
+                 node_id, esp_err_to_name(enc_hdr_err));
+        return (enc_hdr_err != ESP_OK) ? enc_hdr_err : ESP_ERR_INVALID_SIZE;
+    }
+
+    lora_mac_v2_down_event_ack_t ack_payload = {
+        .event_ref = event_ref,
+    };
+    uint8_t ack_pt[4];
+    size_t pt_written = 0U;
+    esp_err_t ser_err = lora_mac_v2_down_event_ack_serialize(&ack_payload, ack_pt, sizeof(ack_pt), &pt_written);
+    if (ser_err != ESP_OK || pt_written != sizeof(ack_pt)) {
+        ESP_LOGE(TAG, "[EVENT ACK TX] Failed to serialize DOWN_EVENT_ACK for Node #%u: %s",
+                 node_id, esp_err_to_name(ser_err));
+        return (ser_err != ESP_OK) ? ser_err : ESP_ERR_INVALID_SIZE;
+    }
+
+    uint8_t dl_nonce[LORA_MAC_V2_CCM_NONCE_LEN];
+    esp_err_t nonce_err = lora_mac_v2_build_nonce(nonce_prefix, LORA_MAC_V2_DIR_DOWNLINK, ack_hdr.frame_counter, dl_nonce);
+    if (nonce_err != ESP_OK) {
+        ESP_LOGE(TAG, "[EVENT ACK TX] Failed to build downlink nonce for Node #%u: %s",
+                 node_id, esp_err_to_name(nonce_err));
+        return nonce_err;
+    }
+
+    esp_err_t enc_err = lora_mac_crypto_encrypt_down_ack(k_session_dl,
+                                                         dl_nonce,
+                                                         ack_packet, LORA_MAC_V2_HEADER_LEN,
+                                                         ack_pt, sizeof(ack_pt),
+                                                         &ack_packet[LORA_MAC_V2_HEADER_LEN],
+                                                         &ack_packet[11]);
+    if (enc_err != ESP_OK) {
+        ESP_LOGE(TAG, "[EVENT ACK TX] Failed to encrypt DOWN_EVENT_ACK for Node #%u: %s",
+                 node_id, esp_err_to_name(enc_err));
+        return enc_err;
+    }
+
+    ESP_LOGI(TAG, "[EVENT ACK TX] Sending DOWN_EVENT_ACK (19B) for Ref=%" PRIu32 " to Node #%u...",
+             event_ref, node_id);
+    esp_err_t tx_ack_err = sx1276_tx(ack_packet, (uint8_t)sizeof(ack_packet), pdMS_TO_TICKS(600));
+    if (tx_ack_err == ESP_OK) {
+        ESP_LOGI(TAG, "[EVENT ACK TX] DOWN_EVENT_ACK transmitted successfully");
+    } else {
+        ESP_LOGE(TAG, "[EVENT ACK TX] Failed to transmit ACK: %s", esp_err_to_name(tx_ack_err));
+    }
+    return tx_ack_err;
+}
 
 esp_err_t gateway_radio_bridge_init(const gateway_radio_bridge_config_t *cfg)
 {
     if (cfg == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
+    gateway_up_event_dedup_reset_all();
     s_join_engine_ptr = cfg->join_engine;
     s_wal_ptr = cfg->wal;
     if (cfg->gateway_id != NULL) {
@@ -188,6 +321,7 @@ esp_err_t process_radio_frame(const sx1276_rx_frame_t *frame)
                     ESP_LOGI(TAG, "[JOIN SUCCESS] Node #%u Join complete! Session committed in INSTALLED_INACTIVE state.", payload[2]);
                     (void)gateway_save_node_session(payload[2]);
                     gateway_session_mgr_clear_revocation(payload[2]);
+                    gateway_up_event_dedup_clear_node(payload[2]);
                 } else {
                     ESP_LOGW(TAG, "[JOIN] Failed to handle UP_JOIN_READY: %s", esp_err_to_name(r_err));
                 }
@@ -204,8 +338,13 @@ esp_err_t process_radio_frame(const sx1276_rx_frame_t *frame)
                     ESP_LOGW(TAG, "[EVENT RX] Invalid UP_EVENT header");
                     return ESP_ERR_INVALID_ARG;
                 }
+                if (hdr.node_id < GATEWAY_UP_EVENT_DEDUP_MIN_NODE_ID ||
+                    hdr.node_id > GATEWAY_UP_EVENT_DEDUP_MAX_NODE_ID) {
+                    ESP_LOGW(TAG, "[EVENT RX] Invalid UP_EVENT node_id=%u", hdr.node_id);
+                    return ESP_ERR_INVALID_ARG;
+                }
 
-                if (hdr.node_id > 0 && gateway_session_mgr_is_node_revoked(hdr.node_id)) {
+                if (gateway_session_mgr_is_node_revoked(hdr.node_id)) {
                     gateway_revoked_node_info_t *rev_info = gateway_session_mgr_get_revoked_info(hdr.node_id);
                     ESP_LOGW(TAG, "[EVENT RX] Node #%u is REVOKED. Sending DOWN_REVOKE instead of ACK.", hdr.node_id);
                     vTaskDelay(pdMS_TO_TICKS(20));
@@ -273,14 +412,19 @@ esp_err_t process_radio_frame(const sx1276_rx_frame_t *frame)
                     return key_err;
                 }
 
-                uint8_t nonce[13];
-                (void)lora_mac_v2_build_nonce(nonce_prefix, LORA_MAC_V2_DIR_UPLINK, hdr.frame_counter, nonce);
+                uint8_t nonce[LORA_MAC_V2_CCM_NONCE_LEN];
+                esp_err_t nonce_err = lora_mac_v2_build_nonce(nonce_prefix, LORA_MAC_V2_DIR_UPLINK, hdr.frame_counter, nonce);
+                if (nonce_err != ESP_OK) {
+                    ESP_LOGW(TAG, "[EVENT RX] Failed to build uplink nonce for Node #%u: %s",
+                             hdr.node_id, esp_err_to_name(nonce_err));
+                    return nonce_err;
+                }
 
                 uint8_t pt[11];
                 esp_err_t dec_err = lora_mac_crypto_decrypt_up_event(k_session_up,
                                                                      nonce,
-                                                                     payload, 7U,
-                                                                     &payload[7], 11U,
+                                                                     payload, LORA_MAC_V2_HEADER_LEN,
+                                                                     &payload[LORA_MAC_V2_HEADER_LEN], sizeof(pt),
                                                                      &payload[18],
                                                                      pt);
                 if (dec_err != ESP_OK) {
@@ -289,14 +433,29 @@ esp_err_t process_radio_frame(const sx1276_rx_frame_t *frame)
                 }
 
                 lora_mac_v2_up_event_t up_ev;
-                (void)lora_mac_v2_up_event_deserialize(pt, 11U, &up_ev);
+                esp_err_t deser_err = lora_mac_v2_up_event_deserialize(pt, sizeof(pt), &up_ev);
+                if (deser_err != ESP_OK) {
+                    ESP_LOGW(TAG, "[EVENT RX] Failed to deserialize UP_EVENT for Node #%u: %s",
+                             hdr.node_id, esp_err_to_name(deser_err));
+                    return deser_err;
+                }
+
+                /* Update node liveness tracking */
+                gateway_liveness_record_event(hdr.node_id);
+
+                if (gateway_up_event_is_duplicate(hdr.node_id, hdr.session_sel, hdr.frame_counter, up_ev.event_ref)) {
+                    ESP_LOGI(TAG,
+                             "[EVENT RX] Duplicate UP_EVENT ARQ retry from Node #%u (session=%u, fc=%" PRIu32 ", ref=%" PRIu32 "); suppressing WAL/MQTT and re-sending DOWN_EVENT_ACK",
+                             hdr.node_id, hdr.session_sel, hdr.frame_counter, up_ev.event_ref);
+                    return send_down_event_ack(hdr.node_id, hdr.session_sel, up_ev.event_ref, k_session_dl, nonce_prefix);
+                }
+
+                gateway_up_event_dedup_record(hdr.node_id, hdr.session_sel, hdr.frame_counter, up_ev.event_ref);
+
                 ESP_LOGI(TAG, "==================================================");
                 ESP_LOGI(TAG, ">>> VALID UP_EVENT RECEIVED! <<< Node #%u: Ref=%" PRIu32 ", Code=%u, Val=%d | RSSI=%d dBm, SNR=%.1f dB",
                          hdr.node_id, up_ev.event_ref, up_ev.event_code, up_ev.event_value, rssi, (double)snr_f);
                 ESP_LOGI(TAG, "==================================================");
-
-                /* Update node liveness tracking */
-                gateway_liveness_record_event(hdr.node_id);
 
                 /* Record and publish RF metrics for validated UP_EVENT (MIC verified) */
                 uint64_t sample_seq = 0;
@@ -383,46 +542,7 @@ esp_err_t process_radio_frame(const sx1276_rx_frame_t *frame)
                     ESP_LOGE(TAG, "[EVENT TX] Alert payload format error or truncation: len=%d", alert_len);
                 }
 
-                /* Small turnaround delay before sending ACK */
-                vTaskDelay(pdMS_TO_TICKS(20));
-
-                uint8_t ack_packet[19];
-                lora_mac_v2_header_t ack_hdr = {
-                    .ver_type = LORA_MAC_V2_TYPE_DOWN_EVENT_ACK,
-                    .node_id = hdr.node_id,
-                    .session_sel = hdr.session_sel,
-                    .frame_counter = ++s_downlink_frame_counter,
-                };
-                size_t ack_hdr_written = 0;
-                (void)lora_mac_v2_header_encode(&ack_hdr, ack_packet, 19U, &ack_hdr_written);
-
-                lora_mac_v2_down_event_ack_t ack_payload = {
-                    .event_ref = up_ev.event_ref,
-                };
-                uint8_t ack_pt[4];
-                size_t pt_written = 0;
-                (void)lora_mac_v2_down_event_ack_serialize(&ack_payload, ack_pt, 4U, &pt_written);
-
-                uint8_t dl_nonce[13];
-                (void)lora_mac_v2_build_nonce(nonce_prefix, LORA_MAC_V2_DIR_DOWNLINK, ack_hdr.frame_counter, dl_nonce);
-
-                esp_err_t enc_err = lora_mac_crypto_encrypt_down_ack(k_session_dl,
-                                                                     dl_nonce,
-                                                                     ack_packet, 7U,
-                                                                     ack_pt, 4U,
-                                                                     &ack_packet[7],
-                                                                     &ack_packet[11]);
-                if (enc_err == ESP_OK) {
-                    ESP_LOGI(TAG, "[EVENT ACK TX] Sending DOWN_EVENT_ACK (19B) for Ref=%" PRIu32 " to Node #%u...",
-                             up_ev.event_ref, hdr.node_id);
-                    esp_err_t tx_ack_err = sx1276_tx(ack_packet, 19U, pdMS_TO_TICKS(600));
-                    if (tx_ack_err == ESP_OK) {
-                        ESP_LOGI(TAG, "[EVENT ACK TX] DOWN_EVENT_ACK transmitted successfully");
-                    } else {
-                        ESP_LOGE(TAG, "[EVENT ACK TX] Failed to transmit ACK: %s", esp_err_to_name(tx_ack_err));
-                    }
-                }
-                return ESP_OK;
+                return send_down_event_ack(hdr.node_id, hdr.session_sel, up_ev.event_ref, k_session_dl, nonce_prefix);
             }
             break;
         }
