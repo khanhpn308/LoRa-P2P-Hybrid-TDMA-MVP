@@ -27,6 +27,14 @@ type StatusStorage interface {
 	ListNodes(ctx context.Context, filter domain.NodeFilter) (*domain.NodePage, error)
 }
 
+const maxResolveNodeGatewayPairs = 254
+
+// NodeGatewayPair identifies an authoritative (gateway_id, node_id) pair in node_health.
+type NodeGatewayPair struct {
+	GatewayID string
+	NodeID    int
+}
+
 // NodePurgeResult reports the resolved numeric node ID and affected gateway IDs from a node purge.
 type NodePurgeResult struct {
 	TargetNodeID int
@@ -334,6 +342,87 @@ func (s *PostgresStatusStorage) ListNodes(ctx context.Context, filter domain.Nod
 		Items:      items,
 		NextCursor: nextCursor,
 	}, nil
+}
+
+// ResolveNodeGateways verifies requested (gateway_id, node_id) pairs against node_health
+// using a single bounded parameterized SQL query and returns matching pairs sorted by
+// (gateway_id ASC, node_id ASC).
+func (s *PostgresStatusStorage) ResolveNodeGateways(ctx context.Context, targets []NodeGatewayPair) ([]NodeGatewayPair, error) {
+	if s == nil || s.db == nil {
+		return nil, errors.New("database handle is nil")
+	}
+	if len(targets) == 0 {
+		return []NodeGatewayPair{}, nil
+	}
+
+	initCap := min(len(targets), maxResolveNodeGatewayPairs)
+	deduped := make([]NodeGatewayPair, 0, initCap)
+	seen := make(map[NodeGatewayPair]struct{}, initCap)
+	for _, t := range targets {
+		if !domain.GatewayIDPattern.MatchString(t.GatewayID) {
+			return nil, fmt.Errorf("%w: %q", domain.ErrInvalidGatewayID, t.GatewayID)
+		}
+		if t.NodeID < 1 || t.NodeID > 254 {
+			return nil, fmt.Errorf("invalid node_id %d: must be between 1 and 254", t.NodeID)
+		}
+		if _, exists := seen[t]; exists {
+			continue
+		}
+		if len(deduped) >= maxResolveNodeGatewayPairs {
+			return nil, fmt.Errorf("target node count exceeds maximum limit of %d", maxResolveNodeGatewayPairs)
+		}
+		seen[t] = struct{}{}
+		deduped = append(deduped, t)
+	}
+
+	var queryBuilder strings.Builder
+	queryBuilder.WriteString("SELECT gateway_id, node_id FROM node_health WHERE (gateway_id, node_id) IN (")
+	args := make([]any, 0, len(deduped)*2)
+	for i, pair := range deduped {
+		if i > 0 {
+			queryBuilder.WriteString(", ")
+		}
+		p1 := i*2 + 1
+		p2 := p1 + 1
+		queryBuilder.WriteString("($")
+		queryBuilder.WriteString(strconv.Itoa(p1))
+		queryBuilder.WriteString(", $")
+		queryBuilder.WriteString(strconv.Itoa(p2))
+		queryBuilder.WriteString(")")
+		args = append(args, pair.GatewayID, pair.NodeID)
+	}
+	queryBuilder.WriteString(") ORDER BY gateway_id ASC, node_id ASC;")
+
+	rows, err := s.db.QueryContext(ctx, queryBuilder.String(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve node gateways: %w", err)
+	}
+	// Idempotent close on early return; happy path checks rows.Close() explicitly below.
+	defer func() { _ = rows.Close() }()
+
+	resolved := make([]NodeGatewayPair, 0, len(deduped))
+	for rows.Next() {
+		var pair NodeGatewayPair
+		if scanErr := rows.Scan(&pair.GatewayID, &pair.NodeID); scanErr != nil {
+			return nil, fmt.Errorf("failed to scan resolved node gateway: %w", scanErr)
+		}
+		resolved = append(resolved, pair)
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		return nil, fmt.Errorf("error iterating resolved node gateways: %w", rowsErr)
+	}
+	if closeErr := rows.Close(); closeErr != nil {
+		return nil, fmt.Errorf("failed to close resolved node gateway rows: %w", closeErr)
+	}
+
+	sort.Slice(resolved, func(i, j int) bool {
+		if resolved[i].GatewayID != resolved[j].GatewayID {
+			return resolved[i].GatewayID < resolved[j].GatewayID
+		}
+		return resolved[i].NodeID < resolved[j].NodeID
+	})
+
+	return resolved, nil
 }
 
 // PurgeNode atomically deletes a node's runtime, event, quarantine, join request, and device identity records

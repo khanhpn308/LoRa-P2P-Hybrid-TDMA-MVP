@@ -10,6 +10,7 @@ import (
 
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/api"
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/auth"
+	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/storage"
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/testmode"
 )
 
@@ -132,6 +133,9 @@ func TestBuildServeMuxWithTestMode_AuthMiddlewareAndRBAC(t *testing.T) {
 	tracker := testmode.NewSessionTracker()
 	pub := &stubTestModePublisher{}
 	testModeHandler := api.NewTestModeHandler(tracker, pub, jwtAuth)
+	testModeHandler.SetNodeResolver(newStubTestModeNodeResolver(
+		storage.NodeGatewayPair{GatewayID: "gw01", NodeID: 1},
+	))
 
 	mux := api.BuildServeMuxWithTestMode(nil, 5*time.Minute, nil, nil, nil, nil, nil, nil, nil, nil, testModeHandler, jwtService, jwtAuth)
 

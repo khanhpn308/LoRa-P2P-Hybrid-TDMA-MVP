@@ -17,6 +17,7 @@ import (
 
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/api"
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/mqtt"
+	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/storage"
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/testmode"
 )
 
@@ -44,6 +45,59 @@ func (p *stubTestModePublisher) Published() []string {
 	return out
 }
 
+type stubTestModeNodeResolver struct {
+	mu              sync.Mutex
+	registered      map[storage.NodeGatewayPair]struct{}
+	err             error
+	calls           int
+	lastTargets     []storage.NodeGatewayPair
+	lastHadDeadline bool
+}
+
+func newStubTestModeNodeResolver(pairs ...storage.NodeGatewayPair) *stubTestModeNodeResolver {
+	reg := make(map[storage.NodeGatewayPair]struct{}, len(pairs))
+	for _, p := range pairs {
+		reg[p] = struct{}{}
+	}
+	return &stubTestModeNodeResolver{registered: reg}
+}
+
+func (r *stubTestModeNodeResolver) ResolveNodeGateways(ctx context.Context, targets []storage.NodeGatewayPair) ([]storage.NodeGatewayPair, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls++
+	_, r.lastHadDeadline = ctx.Deadline()
+	r.lastTargets = append([]storage.NodeGatewayPair(nil), targets...)
+	if r.err != nil {
+		return nil, r.err
+	}
+	matched := make([]storage.NodeGatewayPair, 0, len(targets))
+	for _, t := range targets {
+		if _, ok := r.registered[t]; ok {
+			matched = append(matched, t)
+		}
+	}
+	return matched, nil
+}
+
+func (r *stubTestModeNodeResolver) Calls() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls
+}
+
+func (r *stubTestModeNodeResolver) LastHadDeadline() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.lastHadDeadline
+}
+
+func (r *stubTestModeNodeResolver) LastTargets() []storage.NodeGatewayPair {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]storage.NodeGatewayPair(nil), r.lastTargets...)
+}
+
 func newTestModeTestAuth() api.Authenticator {
 	return api.NewStaticAuthenticator(map[string]api.Role{
 		"admin-token":    api.RoleAdmin,
@@ -52,11 +106,22 @@ func newTestModeTestAuth() api.Authenticator {
 	})
 }
 
-func newTestModeMux(tracker *testmode.SessionTracker, pub api.TestModePublisher) *http.ServeMux {
+func newTestModeMuxWithResolver(tracker *testmode.SessionTracker, pub api.TestModePublisher, resolver api.TestModeNodeResolver) *http.ServeMux {
 	mux := http.NewServeMux()
 	h := api.NewTestModeHandler(tracker, pub, newTestModeTestAuth())
+	h.SetNodeResolver(resolver)
 	h.RegisterRoutes(mux)
 	return mux
+}
+
+func newTestModeMux(tracker *testmode.SessionTracker, pub api.TestModePublisher) *http.ServeMux {
+	resolver := newStubTestModeNodeResolver(
+		storage.NodeGatewayPair{GatewayID: "gw01", NodeID: 1},
+		storage.NodeGatewayPair{GatewayID: "gw01", NodeID: 2},
+		storage.NodeGatewayPair{GatewayID: "gw02", NodeID: 2},
+		storage.NodeGatewayPair{GatewayID: "gw02", NodeID: 3},
+	)
+	return newTestModeMuxWithResolver(tracker, pub, resolver)
 }
 
 func assertOpenAPIErrorResponse(t *testing.T, rec *httptest.ResponseRecorder, wantStatus int, wantCode string, wantRequestID string) {
@@ -142,7 +207,8 @@ func TestTestModeHandler_RBAC_UnauthorizedAndForbidden(t *testing.T) {
 
 func TestTestModeHandler_Start_BadRequestCases(t *testing.T) {
 	pub := &stubTestModePublisher{}
-	mux := newTestModeMux(testmode.NewSessionTracker(), pub)
+	resolver := newStubTestModeNodeResolver(storage.NodeGatewayPair{GatewayID: "gw01", NodeID: 1})
+	mux := newTestModeMuxWithResolver(testmode.NewSessionTracker(), pub, resolver)
 
 	cases := []struct {
 		name     string
@@ -172,6 +238,9 @@ func TestTestModeHandler_Start_BadRequestCases(t *testing.T) {
 	}
 	if len(pub.Published()) != 0 {
 		t.Errorf("publisher must not be called on 400 validation errors, got %v", pub.Published())
+	}
+	if resolver.Calls() != 0 {
+		t.Errorf("node resolver must not be called on 400 syntax/bounds errors, got %d calls", resolver.Calls())
 	}
 }
 
@@ -283,6 +352,7 @@ func TestTestModeHandler_Start_PublishTimeoutReleasesGuard(t *testing.T) {
 
 	mux := http.NewServeMux()
 	h := api.NewTestModeHandler(tracker, pub, newTestModeTestAuth())
+	h.SetNodeResolver(newStubTestModeNodeResolver(storage.NodeGatewayPair{GatewayID: "gw01", NodeID: 1}))
 	h.SetPublishTimeout(20 * time.Millisecond)
 	h.RegisterRoutes(mux)
 
@@ -494,6 +564,198 @@ func TestTestModeHandler_Start_LogCorrelationAndPartialPublishAuditTrail(t *test
 		}
 		if !strings.Contains(logged, "already_published_gateways=[gw01]") {
 			t.Errorf("expected partial failure log to contain already_published_gateways=[gw01], got: %s", logged)
+		}
+	})
+}
+
+func TestTestModeHandler_Start_AuthoritativeDBGatewayResolution(t *testing.T) {
+	t.Run("multiple nodes on 1 gateway publishes once only to that gateway with bounded deadline", func(t *testing.T) {
+		tracker := testmode.NewSessionTracker()
+		pub := &stubTestModePublisher{}
+		resolver := newStubTestModeNodeResolver(
+			storage.NodeGatewayPair{GatewayID: "gw-a", NodeID: 1},
+			storage.NodeGatewayPair{GatewayID: "gw-a", NodeID: 2},
+			storage.NodeGatewayPair{GatewayID: "gw-a", NodeID: 3},
+			storage.NodeGatewayPair{GatewayID: "gw-b", NodeID: 1},
+		)
+		mux := newTestModeMuxWithResolver(tracker, pub, resolver)
+
+		body := `{"nodes":[
+			{"gateway_id":"gw-a","node_id":1},
+			{"gateway_id":"gw-a","node_id":2},
+			{"gateway_id":"gw-a","node_id":3}
+		]}`
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/test-mode/start", bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer admin-token")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		published := pub.Published()
+		if len(published) != 1 || published[0] != "gw-a" {
+			t.Fatalf("expected single publish to [gw-a], got %v", published)
+		}
+		if resolver.Calls() != 1 {
+			t.Errorf("expected 1 DB resolver call, got %d", resolver.Calls())
+		}
+		if !resolver.LastHadDeadline() {
+			t.Errorf("expected bounded deadline on context passed to ResolveNodeGateways")
+		}
+	})
+
+	t.Run("multi-gateway selection publishes ascending only to selected gateways and deduplicates", func(t *testing.T) {
+		tracker := testmode.NewSessionTracker()
+		pub := &stubTestModePublisher{}
+		resolver := newStubTestModeNodeResolver(
+			storage.NodeGatewayPair{GatewayID: "gw-a", NodeID: 1},
+			storage.NodeGatewayPair{GatewayID: "gw-b", NodeID: 2},
+			storage.NodeGatewayPair{GatewayID: "gw-b", NodeID: 3},
+			storage.NodeGatewayPair{GatewayID: "gw-c", NodeID: 4}, // registered in DB, not selected
+		)
+		mux := newTestModeMuxWithResolver(tracker, pub, resolver)
+
+		body := `{"nodes":[
+			{"gateway_id":"gw-b","node_id":2},
+			{"gateway_id":"gw-a","node_id":1},
+			{"gateway_id":"gw-b","node_id":2},
+			{"gateway_id":"gw-b","node_id":3}
+		]}`
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/test-mode/start", bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer admin-token")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		published := pub.Published()
+		if len(published) != 2 || published[0] != "gw-a" || published[1] != "gw-b" {
+			t.Fatalf("expected ascending unique gateways [gw-a gw-b] (never gw-c), got %v", published)
+		}
+		if gotTargets := resolver.LastTargets(); len(gotTargets) != 3 {
+			t.Errorf("expected 3 deduplicated pairs passed to resolver, got %d (%+v)", len(gotTargets), gotTargets)
+		}
+		var snap testmode.StatusSnapshot
+		if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
+			t.Fatalf("decode snapshot: %v", err)
+		}
+		if len(snap.Nodes) != 3 {
+			t.Errorf("expected 3 deduplicated nodes in snapshot, got %d", len(snap.Nodes))
+		}
+	})
+
+	t.Run("unknown node or mismatched gateway returns 400 UNKNOWN_NODE_TARGET with 0 publishes", func(t *testing.T) {
+		cases := []struct {
+			name string
+			body string
+		}{
+			{
+				name: "unknown node_id",
+				body: `{"nodes":[{"gateway_id":"gw-a","node_id":99}]}`,
+			},
+			{
+				name: "node belongs to different gateway",
+				body: `{"nodes":[{"gateway_id":"gw-a","node_id":2}]}`,
+			},
+			{
+				name: "one valid node and one unknown node",
+				body: `{"nodes":[{"gateway_id":"gw-a","node_id":1},{"gateway_id":"gw-b","node_id":99}]}`,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				tracker := testmode.NewSessionTracker()
+				pub := &stubTestModePublisher{}
+				resolver := newStubTestModeNodeResolver(
+					storage.NodeGatewayPair{GatewayID: "gw-a", NodeID: 1},
+					storage.NodeGatewayPair{GatewayID: "gw-b", NodeID: 2},
+				)
+				mux := newTestModeMuxWithResolver(tracker, pub, resolver)
+
+				req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/test-mode/start", bytes.NewBufferString(tc.body))
+				req.Header.Set("Authorization", "Bearer admin-token")
+				req.Header.Set("X-Request-Id", "req-unknown-400")
+				rec := httptest.NewRecorder()
+				mux.ServeHTTP(rec, req)
+
+				assertOpenAPIErrorResponse(t, rec, http.StatusBadRequest, "UNKNOWN_NODE_TARGET", "req-unknown-400")
+				if len(pub.Published()) != 0 {
+					t.Errorf("expected 0 publishes on UNKNOWN_NODE_TARGET, got %v", pub.Published())
+				}
+				if snap := tracker.Snapshot(); snap.Status != testmode.StatusIdle {
+					t.Errorf("expected session to remain IDLE, got %q", snap.Status)
+				}
+			})
+		}
+	})
+
+	t.Run("DB lookup error returns 503 NODE_REGISTRY_UNAVAILABLE without leaking raw DB error", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		origOut := log.Writer()
+		log.SetOutput(&logBuf)
+		t.Cleanup(func() { log.SetOutput(origOut) })
+
+		tracker := testmode.NewSessionTracker()
+		pub := &stubTestModePublisher{}
+		resolver := &stubTestModeNodeResolver{
+			err: errors.New("pq: password authentication failed for user secret_db_user"),
+		}
+		mux := newTestModeMuxWithResolver(tracker, pub, resolver)
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/test-mode/start",
+			bytes.NewBufferString(`{"nodes":[{"gateway_id":"gw-a","node_id":1}]}`))
+		req.Header.Set("Authorization", "Bearer admin-token")
+		req.Header.Set("X-Request-Id", "req-db-err-503")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+
+		assertOpenAPIErrorResponse(t, rec, http.StatusServiceUnavailable, "NODE_REGISTRY_UNAVAILABLE", "req-db-err-503")
+		bodyStr := rec.Body.String()
+		if strings.Contains(bodyStr, "pq:") || strings.Contains(bodyStr, "secret_db_user") {
+			t.Errorf("HTTP response leaked raw DB error details: %s", bodyStr)
+		}
+		if len(pub.Published()) != 0 {
+			t.Errorf("expected 0 publishes on DB lookup error, got %v", pub.Published())
+		}
+		if snap := tracker.Snapshot(); snap.Status != testmode.StatusIdle {
+			t.Errorf("expected session to remain IDLE, got %q", snap.Status)
+		}
+		logged := logBuf.String()
+		if !strings.Contains(logged, "request_id=req-db-err-503") || !strings.Contains(logged, "DB lookup failed") {
+			t.Errorf("expected server log with request_id and DB lookup failure, got: %s", logged)
+		}
+	})
+
+	t.Run("nil nodeResolver fails closed with 503 NODE_REGISTRY_UNAVAILABLE", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		origOut := log.Writer()
+		log.SetOutput(&logBuf)
+		t.Cleanup(func() { log.SetOutput(origOut) })
+
+		tracker := testmode.NewSessionTracker()
+		pub := &stubTestModePublisher{}
+		mux := newTestModeMuxWithResolver(tracker, pub, nil)
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/test-mode/start",
+			bytes.NewBufferString(`{"nodes":[{"gateway_id":"gw-a","node_id":1}]}`))
+		req.Header.Set("Authorization", "Bearer admin-token")
+		req.Header.Set("X-Request-Id", "req-nil-resolver-503")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+
+		assertOpenAPIErrorResponse(t, rec, http.StatusServiceUnavailable, "NODE_REGISTRY_UNAVAILABLE", "req-nil-resolver-503")
+		if len(pub.Published()) != 0 {
+			t.Errorf("expected 0 publishes when nodeResolver is nil, got %v", pub.Published())
+		}
+		if snap := tracker.Snapshot(); snap.Status != testmode.StatusIdle {
+			t.Errorf("expected session to remain IDLE, got %q", snap.Status)
+		}
+		logged := logBuf.String()
+		if !strings.Contains(logged, "request_id=req-nil-resolver-503") || !strings.Contains(logged, "nil/unconfigured") {
+			t.Errorf("expected server log with request_id and nil/unconfigured cause, got: %s", logged)
 		}
 	})
 }

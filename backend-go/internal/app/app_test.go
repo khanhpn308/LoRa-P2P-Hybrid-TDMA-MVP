@@ -1,15 +1,18 @@
 package app_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"log"
 	"math/big"
 	"net"
 	"net/http"
@@ -846,14 +849,106 @@ func TestApp_New_WiresAdminTestModeRoutesWithAuth(t *testing.T) {
 		t.Fatalf("expected 200 for ADMIN status, got %d (%s)", recStatus.Code, recStatus.Body.String())
 	}
 
-	// ADMIN start in in-memory mode (nil MQTT publisher, guarded against typed-nil) -> 503
+	// ADMIN start in in-memory mode (DATABASE_URL == "" -> nil nodeResolver fails closed) -> 503 NODE_REGISTRY_UNAVAILABLE
 	reqStart := httptest.NewRequest(http.MethodPost, "/api/v1/admin/test-mode/start",
 		strings.NewReader(`{"nodes":[{"gateway_id":"gw01","node_id":1}]}`))
 	reqStart.Header.Set("Authorization", "Bearer "+adminTok)
+	reqStart.Header.Set("X-Request-Id", "req-inmem-503")
 	recStart := httptest.NewRecorder()
 	handler.ServeHTTP(recStart, reqStart)
 	if recStart.Code != http.StatusServiceUnavailable {
-		t.Fatalf("expected 503 when MQTT subscriber is nil in in-memory mode, got %d (%s)", recStart.Code, recStart.Body.String())
+		t.Fatalf("expected 503 when node resolver is nil in in-memory mode, got %d (%s)", recStart.Code, recStart.Body.String())
+	}
+	var errResp map[string]string
+	if err := json.Unmarshal(recStart.Body.Bytes(), &errResp); err != nil {
+		t.Fatalf("decode 503 error body: %v", err)
+	}
+	if errResp["code"] != "NODE_REGISTRY_UNAVAILABLE" {
+		t.Errorf("expected code=NODE_REGISTRY_UNAVAILABLE in in-memory mode, got %q (%s)", errResp["code"], recStart.Body.String())
+	}
+	if errResp["request_id"] != "req-inmem-503" {
+		t.Errorf("expected request_id=req-inmem-503, got %q", errResp["request_id"])
+	}
+}
+
+func TestApp_New_PersistentMode_WiresTestModeNodeResolver(t *testing.T) {
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	jwtSecret := "app-test-mode-persist-jwt-secret-min-32-bytes!"
+	dbPort := closedLocalPort(t)
+	cfg := config.LoadFromEnv(func(key string) string {
+		switch key {
+		case "PORT":
+			return "0"
+		case "JWT_SECRET_KEY":
+			return jwtSecret
+		case "DATABASE_URL":
+			return fmt.Sprintf("postgres://secretuser:supersecretpass@127.0.0.1:%s/testdb?sslmode=disable&connect_timeout=1", dbPort)
+		case "MQTT_HOST":
+			return "127.0.0.1"
+		default:
+			return ""
+		}
+	})
+
+	application, err := app.New(cfg)
+	if err != nil {
+		t.Fatalf("failed to initialize app in persistent mode: %v", err)
+	}
+	defer func() {
+		if application.DB() != nil {
+			_ = application.DB().Close()
+		}
+	}()
+
+	jwtSvc, err := auth.NewJWTService([]byte(jwtSecret))
+	if err != nil {
+		t.Fatalf("create jwt service: %v", err)
+	}
+	adminTok, err := jwtSvc.GenerateToken(&auth.User{ID: "u1", Username: "admin", Role: auth.RoleAdmin}, time.Hour)
+	if err != nil {
+		t.Fatalf("generate admin token: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/test-mode/start",
+		strings.NewReader(`{"nodes":[{"gateway_id":"gw-a","node_id":1}]}`))
+	req.Header.Set("Authorization", "Bearer "+adminTok)
+	req.Header.Set("X-Request-Id", "req-persist-resolver-534")
+	rec := httptest.NewRecorder()
+	application.Server().Handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when PostgreSQL is unreachable, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	bodyStr := rec.Body.String()
+	for _, forbidden := range []string{"supersecretpass", "secretuser", "postgres://", "connection refused"} {
+		if strings.Contains(bodyStr, forbidden) {
+			t.Errorf("HTTP response leaked sensitive/internal detail %q: %s", forbidden, bodyStr)
+		}
+	}
+	var errResp map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+		t.Fatalf("decode error body: %v", err)
+	}
+	if errResp["code"] != "NODE_REGISTRY_UNAVAILABLE" {
+		t.Errorf("expected code=NODE_REGISTRY_UNAVAILABLE, got %q", errResp["code"])
+	}
+	if errResp["request_id"] != "req-persist-resolver-534" {
+		t.Errorf("expected request_id=req-persist-resolver-534, got %q", errResp["request_id"])
+	}
+
+	logged := logBuf.String()
+	if !strings.Contains(logged, "node registry DB lookup failed") {
+		t.Errorf("expected DB lookup failure log proving PostgresStatusStorage was wired, got: %s", logged)
+	}
+	if strings.Contains(logged, "node resolver nil/unconfigured") {
+		t.Errorf("unexpected nil-resolver log in persistent mode: %s", logged)
+	}
+	if !strings.Contains(logged, "request_id=req-persist-resolver-534") {
+		t.Errorf("expected request_id in DB lookup failure log, got: %s", logged)
 	}
 }
 
