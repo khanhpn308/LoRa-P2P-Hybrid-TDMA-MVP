@@ -29,7 +29,7 @@ const (
 	StatusIdle = "IDLE"
 	// StatusRunning indicates a test session is currently collecting packets.
 	StatusRunning = "RUNNING"
-	// StatusCompleted indicates the test session window has elapsed and completion rates are finalized.
+	// StatusCompleted indicates the test session window has elapsed or was stopped early and completion rates are finalized.
 	StatusCompleted = "COMPLETED"
 )
 
@@ -42,6 +42,8 @@ var (
 	ErrTooManyNodes = errors.New("selected node count exceeds maximum limit")
 	// ErrSessionAlreadyRunning is returned when starting while a session is starting or active.
 	ErrSessionAlreadyRunning = errors.New("a test-mode session is already running")
+	// ErrNoActiveSession is returned when stopping while no test-mode session is running.
+	ErrNoActiveSession = errors.New("no active test-mode session is running")
 
 	gatewayIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
 )
@@ -106,6 +108,7 @@ type activeSession struct {
 	startedAt       time.Time
 	endsAt          time.Time
 	durationSeconds int
+	stopped         bool
 	nodes           []*nodeAccumulator
 	index           map[nodeKey]*nodeAccumulator
 	seenEvents      map[string]struct{}
@@ -150,7 +153,7 @@ func (t *SessionTracker) StartWithPublish(
 
 	t.mu.Lock()
 	now := t.nowUTC()
-	if t.starting || (t.session != nil && now.Before(t.session.endsAt)) {
+	if t.starting || (t.session != nil && !t.session.stopped && now.Before(t.session.endsAt)) {
 		t.mu.Unlock()
 		return StatusSnapshot{}, ErrSessionAlreadyRunning
 	}
@@ -218,8 +221,25 @@ func (t *SessionTracker) StartWithPublish(
 	return t.snapshotLocked(startedAt), nil
 }
 
-// RecordPacket counts an incoming uplink packet if its timestamp falls within the strict
-// [started_at, ends_at) window and its (gatewayID, nodeID) belongs to the active session.
+// Stop immediately terminates an active RUNNING session, freezes packet counters and RF averages,
+// records endsAt as the stop timestamp while preserving durationSeconds and ExpectedPacketsPerNode,
+// and returns the finalized COMPLETED snapshot. Returns ErrNoActiveSession if no session is RUNNING.
+func (t *SessionTracker) Stop() (StatusSnapshot, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	now := t.nowUTC()
+	if t.starting || t.session == nil || t.session.stopped || !now.Before(t.session.endsAt) {
+		return StatusSnapshot{}, ErrNoActiveSession
+	}
+
+	t.session.stopped = true
+	t.session.endsAt = now
+	return t.snapshotLocked(now), nil
+}
+
+// RecordPacket counts an incoming uplink packet if the session is active (not stopped), its timestamp
+// falls within the strict [started_at, ends_at) window, and its (gatewayID, nodeID) belongs to the session.
 func (t *SessionTracker) RecordPacket(
 	gatewayID string,
 	nodeID int,
@@ -246,7 +266,7 @@ func (t *SessionTracker) RecordPacketWithKey(
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if t.session == nil {
+	if t.session == nil || t.session.stopped {
 		return false
 	}
 	if ts.Before(t.session.startedAt) || !ts.Before(t.session.endsAt) {
@@ -296,7 +316,7 @@ func (t *SessionTracker) snapshotLocked(now time.Time) StatusSnapshot {
 	}
 
 	s := t.session
-	running := now.Before(s.endsAt)
+	running := !s.stopped && now.Before(s.endsAt)
 
 	status := StatusCompleted
 	remainingSeconds := 0

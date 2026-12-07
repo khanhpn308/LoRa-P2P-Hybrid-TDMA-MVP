@@ -533,6 +533,28 @@ paths:
           "$ref": "#/components/responses/BadGateway"
         "503":
           "$ref": "#/components/responses/Unavailable"
+  "/api/v1/admin/test-mode/stop":
+    post:
+      operationId: "admin_test_mode_stop"
+      summary: "Stop an active ADMIN RF test-mode session early"
+      description: "Immediately stops the active in-memory test-mode session without publishing any RF or MQTT downlink, freezes packet counters and RF averages, transitions status to COMPLETED with remaining_seconds=0 and ends_at set to the stop timestamp, and finalizes completion_rate = received_packets / 100.0. Returns 409 Conflict if no session is currently RUNNING. Restricted to ADMIN."
+      tags:
+        - "test-mode"
+      x-roles:
+        - "ADMIN"
+      responses:
+        "200":
+          description: "Test-mode session stopped and finalized"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/TestModeStatusResponse"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "409":
+          "$ref": "#/components/responses/Conflict"
   "/api/v1/admin/test-mode/status":
     get:
       operationId: "admin_test_mode_status"

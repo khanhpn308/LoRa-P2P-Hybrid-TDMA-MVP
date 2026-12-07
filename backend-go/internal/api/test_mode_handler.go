@@ -90,6 +90,7 @@ func (h *TestModeHandler) SetNodeResolver(resolver TestModeNodeResolver) {
 // RegisterRoutes registers ADMIN test-mode endpoints on the provided ServeMux.
 func (h *TestModeHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/admin/test-mode/start", h.handleStart)
+	mux.HandleFunc("POST /api/v1/admin/test-mode/stop", h.handleStop)
 	mux.HandleFunc("GET /api/v1/admin/test-mode/status", h.handleStatus)
 }
 
@@ -317,6 +318,36 @@ func (h *TestModeHandler) handleStart(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("[TestModeHandler] Started test-mode session: request_id=%s actor=%s session_id=%s nodes=%d gateways=%d duration_s=%d",
 		requestID, actor, sessionID, len(snapshot.Nodes), len(publishedGateways), snapshot.DurationSeconds)
+
+	writeJSON(w, http.StatusOK, snapshot)
+}
+
+func (h *TestModeHandler) handleStop(w http.ResponseWriter, r *http.Request) {
+	actor, status, msg := h.checkAdminRBAC(r)
+	if status != http.StatusOK {
+		writeTestModeAuthError(w, r, status, msg)
+		return
+	}
+
+	requestID := resolveTestModeRequestID(r)
+
+	snapshot, err := h.tracker.Stop()
+	if err != nil {
+		if errors.Is(err, testmode.ErrNoActiveSession) {
+			writeTestModeErrorWithRequestID(w, http.StatusConflict, "NO_ACTIVE_SESSION", "no active test-mode session is running", requestID)
+			return
+		}
+		log.Printf("[TestModeHandler] Stop failed unexpectedly: request_id=%s actor=%s err=%v", requestID, actor, err)
+		writeTestModeErrorWithRequestID(w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to stop test-mode session", requestID)
+		return
+	}
+
+	sessionID := ""
+	if snapshot.SessionID != nil {
+		sessionID = *snapshot.SessionID
+	}
+	log.Printf("[TestModeHandler] Stopped test-mode session early: request_id=%s actor=%s session_id=%s nodes=%d",
+		requestID, actor, sessionID, len(snapshot.Nodes))
 
 	writeJSON(w, http.StatusOK, snapshot)
 }

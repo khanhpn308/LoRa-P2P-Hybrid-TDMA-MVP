@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { ApiClientError } from "../src/lib/api/client.ts";
 import {
   startTestMode,
+  stopTestMode,
   getTestModeStatus,
   computeTestDurationSeconds,
   filterTestNodes,
@@ -133,6 +134,80 @@ describe("ADMIN RF Test Mode API & Helpers (#491)", () => {
       assert.ok(capturedUrl.endsWith("/api/v1/admin/test-mode/status"));
       assert.strictEqual(capturedMethod, "GET");
       assert.strictEqual(res.status, "IDLE");
+    });
+
+    test("stopTestMode sends POST /api/v1/admin/test-mode/stop with Bearer token, no body, and AbortSignal passthrough", async () => {
+      let capturedUrl = "";
+      let capturedMethod = "";
+      let capturedBody: BodyInit | null | undefined = "sentinel";
+      let capturedAuth: string | null = null;
+      let capturedSignal: AbortSignal | null | undefined = null;
+
+      const controller = new AbortController();
+      const mockStopped: TestModeStatusResponse = {
+        session_id: "sess-1234",
+        status: "COMPLETED",
+        duration_seconds: 500,
+        remaining_seconds: 0,
+        expected_packets_per_node: 100,
+        started_at: "2026-12-07T14:00:00Z",
+        ends_at: "2026-12-07T14:01:00Z",
+        nodes: [
+          {
+            gateway_id: "gw01",
+            node_id: 1,
+            received_packets: 42,
+            expected_packets: 100,
+            avg_rssi_dbm: -78.5,
+            avg_snr_db: 9.25,
+            completion_rate: 0.42,
+          },
+        ],
+      };
+
+      globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+        capturedUrl = String(input);
+        capturedMethod = init?.method ?? "";
+        capturedBody = init?.body;
+        capturedAuth = new Headers(init?.headers).get("Authorization");
+        capturedSignal = init?.signal;
+        return new Response(JSON.stringify(mockStopped), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      };
+
+      const res = await stopTestMode({ signal: controller.signal });
+
+      assert.ok(capturedUrl.endsWith("/api/v1/admin/test-mode/stop"));
+      assert.strictEqual(capturedMethod, "POST");
+      assert.strictEqual(capturedAuth, "Bearer mock-admin-jwt");
+      assert.strictEqual(capturedBody, undefined);
+      assert.strictEqual(capturedSignal, controller.signal);
+      assert.strictEqual(res.status, "COMPLETED");
+      assert.strictEqual(res.remaining_seconds, 0);
+      assert.strictEqual(res.nodes[0].completion_rate, 0.42);
+    });
+
+    test("stopTestMode propagates 401, 403, and 409 via ApiClientError", async () => {
+      for (const status of [401, 403, 409]) {
+        globalThis.fetch = async () =>
+          new Response(
+            JSON.stringify({ code: `ERR_${status}`, message: `Error ${status}` }),
+            { status, headers: { "Content-Type": "application/json" } }
+          );
+
+        await assert.rejects(
+          async () => {
+            await stopTestMode();
+          },
+          (err: unknown) => {
+            assert.ok(err instanceof ApiClientError);
+            assert.strictEqual(err.status, status);
+            return true;
+          }
+        );
+      }
     });
 
     test("propagates 401, 403, 409, and 503 via ApiClientError", async () => {
@@ -277,6 +352,22 @@ describe("ADMIN RF Test Mode API & Helpers (#491)", () => {
       const runningCsv = buildTestResultsCsv(rows, "RUNNING");
       const runLines = runningCsv.trimEnd().split("\r\n");
       assert.ok(runLines[1].endsWith(",—"));
+
+      const earlyStoppedRows: TestModeNodeStats[] = [
+        {
+          gateway_id: "gw01",
+          node_id: 1,
+          received_packets: 42,
+          expected_packets: 100,
+          avg_rssi_dbm: -80.4,
+          avg_snr_db: 8.75,
+          completion_rate: 0.42,
+        },
+      ];
+      const earlyStoppedCsv = buildTestResultsCsv(earlyStoppedRows, "COMPLETED");
+      const earlyLines = earlyStoppedCsv.trimEnd().split("\r\n");
+      assert.strictEqual(earlyLines.length, 2);
+      assert.strictEqual(earlyLines[1], "1,gw01,42,100,-80.4,8.75,42.0% (42/100)");
     });
   });
 
@@ -360,6 +451,31 @@ describe("ADMIN RF Test Mode API & Helpers (#491)", () => {
       assert.ok(
         src.includes("giây ×"),
         "Test page must describe the 5 giây × 100 gói duration formula"
+      );
+    });
+
+    test("src/app/test/page.tsx supports early stop with loading guard, stale-sync invalidation, and 409 resync", () => {
+      const pagePath = resolve(__dirname, "../src/app/test/page.tsx");
+      const src = readFileSync(pagePath, "utf-8");
+
+      assert.ok(src.includes("stopTestMode"), "Test page must import and call stopTestMode");
+      assert.ok(src.includes("isStopping"), "Test page must track isStopping loading state");
+      assert.ok(src.includes("Dừng test"), "Test page must render 'Dừng test' button");
+      assert.ok(src.includes("Đang dừng..."), "Test page must render 'Đang dừng...' loading label");
+      assert.match(
+        src,
+        /\{isRunning\s*&&\s*\([\s\S]*?onClick=\{handleStopTest\}[\s\S]*?disabled=\{isStopping\}[\s\S]*?Dừng test/,
+        "Stop button must only render while isRunning and be disabled while isStopping"
+      );
+      assert.match(
+        src,
+        /const handleStopTest = async \(\) => \{[\s\S]*?const snap = await stopTestMode\(\);[\s\S]*?syncSeqRef\.current \+= 1;[\s\S]*?syncInFlightRef\.current = false;[\s\S]*?applySessionSnapshot\(snap\);/,
+        "handleStopTest must invalidate in-flight polls via syncSeqRef/syncInFlightRef before applying stopped snapshot"
+      );
+      assert.match(
+        src,
+        /err instanceof ApiClientError && err\.status === 409[\s\S]*?await syncStatus\(undefined,\s*\{\s*force:\s*true\s*\}\);/,
+        "handleStopTest must force-sync status on 409 conflict"
       );
     });
   });

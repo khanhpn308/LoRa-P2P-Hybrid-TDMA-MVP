@@ -8,6 +8,7 @@ import {
   ChevronDown,
   Search,
   Play,
+  Square,
   Download,
   Clock,
   CheckCircle2,
@@ -26,6 +27,7 @@ import type {
 import { getNodes } from "@/lib/api/nodes.ts";
 import {
   startTestMode,
+  stopTestMode,
   getTestModeStatus,
   computeTestDurationSeconds,
   filterTestNodes,
@@ -75,6 +77,7 @@ export default function AdminTestModePage() {
   const [session, setSession] = useState<TestModeStatusResponse | null>(null);
   const [countdownSeconds, setCountdownSeconds] = useState<number>(0);
   const [isStarting, setIsStarting] = useState<boolean>(false);
+  const [isStopping, setIsStopping] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const dropdownRef = useRef<HTMLDivElement | null>(null);
@@ -299,7 +302,7 @@ export default function AdminTestModePage() {
   };
 
   const handleStartTest = async () => {
-    if (selectedTargets.length === 0 || isRunning || isStarting) {
+    if (selectedTargets.length === 0 || isRunning || isStarting || isStopping) {
       return;
     }
     setErrorMessage(null);
@@ -320,6 +323,32 @@ export default function AdminTestModePage() {
       }
     } finally {
       setIsStarting(false);
+    }
+  };
+
+  const handleStopTest = async () => {
+    if (!isRunning || isStopping) {
+      return;
+    }
+    setErrorMessage(null);
+    setIsStopping(true);
+
+    try {
+      const snap = await stopTestMode();
+      finalSyncTriggeredRef.current = true;
+      syncSeqRef.current += 1;
+      syncInFlightRef.current = false;
+      applySessionSnapshot(snap);
+    } catch (err: unknown) {
+      if (err instanceof ApiClientError && err.status === 409) {
+        await syncStatus(undefined, { force: true });
+      } else if (err instanceof ApiClientError) {
+        setErrorMessage(err.message);
+      } else {
+        setErrorMessage("Không thể dừng phiên test. Vui lòng thử lại.");
+      }
+    } finally {
+      setIsStopping(false);
     }
   };
 
@@ -576,7 +605,7 @@ export default function AdminTestModePage() {
               <button
                 type="button"
                 onClick={handleStartTest}
-                disabled={selectedTargets.length === 0 || isRunning || isStarting}
+                disabled={selectedTargets.length === 0 || isRunning || isStarting || isStopping}
                 className="h-11 px-5 bg-interactive hover:bg-interactive-hover active:bg-blue-700 text-white font-medium text-sm rounded-lg inline-flex items-center gap-2 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <Play className="w-4 h-4 shrink-0" />
@@ -588,6 +617,18 @@ export default function AdminTestModePage() {
                     : "Bắt đầu test"}
                 </span>
               </button>
+
+              {isRunning && (
+                <button
+                  type="button"
+                  onClick={handleStopTest}
+                  disabled={isStopping}
+                  className="h-11 px-5 bg-state-critical hover:bg-red-700 text-white font-medium text-sm rounded-lg inline-flex items-center gap-2 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <Square className="w-4 h-4 shrink-0 fill-current" />
+                  <span>{isStopping ? "Đang dừng..." : "Dừng test"}</span>
+                </button>
+              )}
             </div>
           </div>
 
