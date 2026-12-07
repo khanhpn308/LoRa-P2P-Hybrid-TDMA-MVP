@@ -165,8 +165,8 @@ func TestSessionTracker_ValidationAndDeduplication(t *testing.T) {
 		if snap.Status != testmode.StatusRunning {
 			t.Errorf("expected RUNNING, got %q", snap.Status)
 		}
-		if len(publishedGWs) != 2 || publishedGWs[0] != "gw-b" || publishedGWs[1] != "gw-a" {
-			t.Errorf("expected unique gateways [gw-b gw-a], got %v", publishedGWs)
+		if len(publishedGWs) != 2 || publishedGWs[0] != "gw-a" || publishedGWs[1] != "gw-b" {
+			t.Errorf("expected unique gateways sorted ascending [gw-a gw-b], got %v", publishedGWs)
 		}
 		if len(snap.Nodes) != 3 {
 			t.Fatalf("expected 3 deduplicated nodes, got %d", len(snap.Nodes))
@@ -183,6 +183,40 @@ func TestSessionTracker_ValidationAndDeduplication(t *testing.T) {
 			if n.AvgRSSIDbm != nil || n.AvgSNRDb != nil {
 				t.Errorf("expected nil RF averages initially, got rssi=%v snr=%v", n.AvgRSSIDbm, n.AvgSNRDb)
 			}
+		}
+	})
+
+	t.Run("ValidateAndDeduplicateTargets deduplicates single-gateway nodes and sorts multi-gateway IDs ascending", func(t *testing.T) {
+		dedupedSingle, gwsSingle, err := testmode.ValidateAndDeduplicateTargets([]testmode.NodeTarget{
+			{GatewayID: "gw-a", NodeID: 3},
+			{GatewayID: "gw-a", NodeID: 1},
+			{GatewayID: "gw-a", NodeID: 3}, // duplicate
+			{GatewayID: "gw-a", NodeID: 2},
+		})
+		if err != nil {
+			t.Fatalf("ValidateAndDeduplicateTargets single-gw failed: %v", err)
+		}
+		if len(dedupedSingle) != 3 {
+			t.Fatalf("expected 3 deduplicated targets, got %d (%+v)", len(dedupedSingle), dedupedSingle)
+		}
+		if len(gwsSingle) != 1 || gwsSingle[0] != "gw-a" {
+			t.Fatalf("expected 1 unique gateway [gw-a], got %v", gwsSingle)
+		}
+
+		dedupedMulti, gwsMulti, err := testmode.ValidateAndDeduplicateTargets([]testmode.NodeTarget{
+			{GatewayID: "gw-c", NodeID: 5},
+			{GatewayID: "gw-a", NodeID: 1},
+			{GatewayID: "gw-b", NodeID: 2},
+			{GatewayID: "gw-c", NodeID: 5}, // duplicate
+		})
+		if err != nil {
+			t.Fatalf("ValidateAndDeduplicateTargets multi-gw failed: %v", err)
+		}
+		if len(dedupedMulti) != 3 {
+			t.Fatalf("expected 3 deduplicated targets, got %d (%+v)", len(dedupedMulti), dedupedMulti)
+		}
+		if len(gwsMulti) != 3 || gwsMulti[0] != "gw-a" || gwsMulti[1] != "gw-b" || gwsMulti[2] != "gw-c" {
+			t.Fatalf("expected ascending gateways [gw-a gw-b gw-c], got %v", gwsMulti)
 		}
 	})
 }

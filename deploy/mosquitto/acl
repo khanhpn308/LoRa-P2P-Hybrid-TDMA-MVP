@@ -19,6 +19,8 @@ topic read iot/v1/gw/gw-a/downlink/node-revoke
 # Session Key Install & ACK
 topic read iot/v1/gw/gw-a/downlink/session-key-install
 topic write iot/v1/gw/gw-a/uplink/session-key-ack
+# Lab Test Mode
+topic read iot/v1/gw/gw-a/downlink/test-mode
 
 user gw-b
 topic write iot/v1/gw/gw-b/uplink/telemetry
@@ -39,6 +41,11 @@ topic read iot/v1/gw/gw-b/downlink/node-revoke
 # Session Key Install & ACK
 topic read iot/v1/gw/gw-b/downlink/session-key-install
 topic write iot/v1/gw/gw-b/uplink/session-key-ack
+# Lab Test Mode
+topic read iot/v1/gw/gw-b/downlink/test-mode
+# Every other Gateway provisioned with an mTLS certificate must have the
+# corresponding `topic read iot/v1/gw/<gw-id>/downlink/test-mode` line in its
+# `user <gw-id>` block (never wildcard read or write).
 
 user backend
 topic read iot/v1/gw/+/uplink/telemetry
@@ -59,3 +66,5 @@ topic write iot/v1/gw/+/downlink/node-revoke
 # Session Key Install & ACK
 topic write iot/v1/gw/+/downlink/session-key-install
 topic read iot/v1/gw/+/uplink/session-key-ack
+# Lab Test Mode
+topic write iot/v1/gw/+/downlink/test-mode

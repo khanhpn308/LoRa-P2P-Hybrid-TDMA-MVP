@@ -15,6 +15,7 @@ import (
 
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/auth"
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/mqtt"
+	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/storage"
 	"github.com/khanhpn308/LoRa-P2P-Hybrid-TDMA-MVP/backend-go/internal/testmode"
 )
 
@@ -35,6 +36,12 @@ type TestModePublisher interface {
 	PublishTestMode(ctx context.Context, gatewayID string) error
 }
 
+// TestModeNodeResolver verifies requested nodes against authoritative DB state
+// and returns the confirmed (gateway_id, node_id) pairs.
+type TestModeNodeResolver interface {
+	ResolveNodeGateways(ctx context.Context, targets []storage.NodeGatewayPair) ([]storage.NodeGatewayPair, error)
+}
+
 // TestModeStartRequestDTO matches TestModeStartRequest in contracts/api/openapi.yaml.
 type TestModeStartRequestDTO struct {
 	Nodes []testmode.NodeTarget `json:"nodes"`
@@ -44,6 +51,7 @@ type TestModeStartRequestDTO struct {
 type TestModeHandler struct {
 	tracker        *testmode.SessionTracker
 	publisher      TestModePublisher
+	nodeResolver   TestModeNodeResolver
 	authenticator  Authenticator
 	publishTimeout time.Duration
 }
@@ -64,12 +72,19 @@ func NewTestModeHandler(tracker *testmode.SessionTracker, publisher TestModePubl
 	return h
 }
 
-// SetPublishTimeout configures the bounded MQTT publish timeout used by handleStart.
+// SetPublishTimeout configures the bounded operation timeout used by handleStart
+// for authoritative DB node resolution and MQTT downlink publishing.
 // Non-positive durations are ignored so a positive timeout is always enforced.
 func (h *TestModeHandler) SetPublishTimeout(d time.Duration) {
 	if d > 0 {
 		h.publishTimeout = d
 	}
+}
+
+// SetNodeResolver configures the authoritative DB resolver used by handleStart to verify
+// selected (gateway_id, node_id) pairs before publishing MQTT test-mode downlinks.
+func (h *TestModeHandler) SetNodeResolver(resolver TestModeNodeResolver) {
+	h.nodeResolver = resolver
 }
 
 // RegisterRoutes registers ADMIN test-mode endpoints on the provided ServeMux.
@@ -198,15 +213,73 @@ func (h *TestModeHandler) handleStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	dedupedTargets, _, err := testmode.ValidateAndDeduplicateTargets(dto.Nodes)
+	if err != nil {
+		switch {
+		case errors.Is(err, testmode.ErrEmptyNodeSelection):
+			writeTestModeErrorWithRequestID(w, http.StatusBadRequest, "EMPTY_NODE_SELECTION", "at least one node must be selected", requestID)
+		case errors.Is(err, testmode.ErrInvalidNodeTarget):
+			writeTestModeErrorWithRequestID(w, http.StatusBadRequest, "INVALID_NODE_TARGET", "invalid gateway_id or node_id in nodes list", requestID)
+		case errors.Is(err, testmode.ErrTooManyNodes):
+			writeTestModeErrorWithRequestID(w, http.StatusBadRequest, "TOO_MANY_NODES", "selected node count exceeds maximum limit of 254", requestID)
+		default:
+			writeTestModeErrorWithRequestID(w, http.StatusBadRequest, "INVALID_NODE_TARGET", "invalid gateway_id or node_id in nodes list", requestID)
+		}
+		return
+	}
+
+	if h.nodeResolver == nil {
+		log.Printf("[TestModeHandler] Start rejected (node resolver nil/unconfigured): request_id=%s actor=%s", requestID, actor)
+		writeTestModeErrorWithRequestID(w, http.StatusServiceUnavailable, "NODE_REGISTRY_UNAVAILABLE", "node registry is unavailable", requestID)
+		return
+	}
+
 	timeout := h.publishTimeout
 	if timeout <= 0 {
 		timeout = defaultTestModePublishTimeout
 	}
-	publishCtx, cancel := context.WithTimeout(r.Context(), timeout)
+	opCtx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 
+	lookupPairs := make([]storage.NodeGatewayPair, len(dedupedTargets))
+	for i, target := range dedupedTargets {
+		lookupPairs[i] = storage.NodeGatewayPair{
+			GatewayID: target.GatewayID,
+			NodeID:    target.NodeID,
+		}
+	}
+
+	resolvedPairs, err := h.nodeResolver.ResolveNodeGateways(opCtx, lookupPairs)
+	if err != nil {
+		log.Printf("[TestModeHandler] Start rejected (node registry DB lookup failed): request_id=%s actor=%s err=%v", requestID, actor, err)
+		writeTestModeErrorWithRequestID(w, http.StatusServiceUnavailable, "NODE_REGISTRY_UNAVAILABLE", "failed to verify selected nodes against node registry", requestID)
+		return
+	}
+
+	resolvedSet := make(map[storage.NodeGatewayPair]storage.NodeGatewayPair, len(resolvedPairs))
+	for _, pair := range resolvedPairs {
+		resolvedSet[pair] = pair
+	}
+
+	verifiedTargets := make([]testmode.NodeTarget, 0, len(dedupedTargets))
+	for _, target := range dedupedTargets {
+		key := storage.NodeGatewayPair{
+			GatewayID: target.GatewayID,
+			NodeID:    target.NodeID,
+		}
+		authoritative, exists := resolvedSet[key]
+		if !exists {
+			writeTestModeErrorWithRequestID(w, http.StatusBadRequest, "UNKNOWN_NODE_TARGET", "one or more selected nodes are not registered under the specified gateway", requestID)
+			return
+		}
+		verifiedTargets = append(verifiedTargets, testmode.NodeTarget{
+			GatewayID: authoritative.GatewayID,
+			NodeID:    authoritative.NodeID,
+		})
+	}
+
 	var publishedGateways []string
-	snapshot, err := h.tracker.StartWithPublish(publishCtx, dto.Nodes, func(ctx context.Context, gatewayIDs []string) error {
+	snapshot, err := h.tracker.StartWithPublish(opCtx, verifiedTargets, func(ctx context.Context, gatewayIDs []string) error {
 		if h.publisher == nil {
 			return mqtt.ErrMQTTNotConnected
 		}

@@ -270,6 +270,8 @@ class LocalInfrastructureTest(unittest.TestCase):
             # Session Key Install & ACK (#174 / #228)
             self.exchange("backend", gateway, f"iot/v1/gw/{gateway}/uplink/session-key-ack")
             self.exchange(gateway, "backend", f"iot/v1/gw/{gateway}/downlink/session-key-install")
+            # Lab Test Mode (#534)
+            self.exchange(gateway, "backend", f"iot/v1/gw/{gateway}/downlink/test-mode")
         print("PASS: both Gateways and Backend exchange every allowlisted topic at MQTT5 QoS1", flush=True)
         self.publish("gw-a", "iot/v1/gw/gw-b/uplink/telemetry", False,
                      "-i", "gw-b", "-u", "backend")
@@ -282,11 +284,17 @@ class LocalInfrastructureTest(unittest.TestCase):
         self.publish("gw-a", "iot/v1/gw/gw-b/uplink/session-key-ack", False)
         self.publish("gw-a", "iot/v1/gw/gw-a/downlink/session-key-install", False)
         self.publish("backend", "iot/v1/gw/gw-a/uplink/session-key-ack", False)
+        # Lab Test Mode negative check: Gateway write denied (#534)
+        self.publish("gw-a", "iot/v1/gw/gw-a/downlink/test-mode", False)
         print("PASS: cross-Gateway writes, ClientID/username spoof, reversed roles, unknown CN and unlisted topic denied with PUBACK 135", flush=True)
         self.exchange("gw-a", "backend", "iot/v1/gw/gw-b/downlink/command", False)
         self.exchange("gw-b", "backend", "iot/v1/gw/gw-a/downlink/command", False)
         self.exchange("gw-a", "gw-b", "iot/v1/gw/gw-b/uplink/telemetry", False, "iot/v1/gw/#")
         self.exchange("backend", "backend", "iot/v1/gw/gw-a/downlink/command", False)
+        # Lab Test Mode negative checks: cross-Gateway and Backend reads denied (#534)
+        self.exchange("gw-a", "backend", "iot/v1/gw/gw-b/downlink/test-mode", False)
+        self.exchange("gw-b", "backend", "iot/v1/gw/gw-a/downlink/test-mode", False)
+        self.exchange("backend", "backend", "iot/v1/gw/gw-a/downlink/test-mode", False)
         print("PASS: cross-Gateway reads, wildcard leakage and Backend downlink reads deliver no messages", flush=True)
 
 

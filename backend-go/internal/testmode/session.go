@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"sort"
 	"sync"
 	"time"
 )
@@ -142,7 +143,7 @@ func (t *SessionTracker) StartWithPublish(
 	targets []NodeTarget,
 	publishFn func(ctx context.Context, gatewayIDs []string) error,
 ) (StatusSnapshot, error) {
-	deduped, uniqueGateways, err := validateAndDeduplicateTargets(targets)
+	deduped, uniqueGateways, err := ValidateAndDeduplicateTargets(targets)
 	if err != nil {
 		return StatusSnapshot{}, err
 	}
@@ -350,7 +351,10 @@ func (t *SessionTracker) snapshotLocked(now time.Time) StatusSnapshot {
 	}
 }
 
-func validateAndDeduplicateTargets(targets []NodeTarget) ([]NodeTarget, []string, error) {
+// ValidateAndDeduplicateTargets validates target syntax and bounds, deduplicates
+// (gateway_id, node_id) pairs preserving first-seen target order, and returns unique
+// gateway IDs sorted in deterministic ascending order.
+func ValidateAndDeduplicateTargets(targets []NodeTarget) ([]NodeTarget, []string, error) {
 	if len(targets) == 0 {
 		return nil, nil, ErrEmptyNodeSelection
 	}
@@ -388,6 +392,7 @@ func validateAndDeduplicateTargets(targets []NodeTarget) ([]NodeTarget, []string
 		}
 	}
 
+	sort.Strings(uniqueGateways)
 	return deduped, uniqueGateways, nil
 }
 

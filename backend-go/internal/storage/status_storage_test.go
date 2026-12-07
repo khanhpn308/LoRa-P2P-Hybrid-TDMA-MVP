@@ -320,21 +320,22 @@ type recordedSQLOp struct {
 }
 
 type purgeScenario struct {
-	mu                   sync.Mutex
-	macResolutionRows    [][]driver.Value // cols: gateway_id, assigned_node_id
-	nodeHealthGateways   []string
-	joinRequestGateways  []string
-	eventsGateways       []string
-	macsForAssignedNode  []string
-	otherGatewayRefCount int
-	failQuerySubstring   string
-	failExecSubstring    string
-	commitErr            error
-	execs                []recordedSQLOp
-	queries              []recordedSQLOp
-	beginCount           int
-	commitCount          int
-	rollbackCount        int
+	mu                    sync.Mutex
+	macResolutionRows     [][]driver.Value // cols: gateway_id, assigned_node_id
+	nodeHealthGateways    []string
+	nodeHealthResolveRows [][]driver.Value // cols: gateway_id, node_id
+	joinRequestGateways   []string
+	eventsGateways        []string
+	macsForAssignedNode   []string
+	otherGatewayRefCount  int
+	failQuerySubstring    string
+	failExecSubstring     string
+	commitErr             error
+	execs                 []recordedSQLOp
+	queries               []recordedSQLOp
+	beginCount            int
+	commitCount           int
+	rollbackCount         int
 }
 
 func (s *purgeScenario) recordExec(query string, args []driver.Value) error {
@@ -364,6 +365,11 @@ func (s *purgeScenario) recordQuery(query string, args []driver.Value) (driver.R
 		return &mockStatusRows{
 			cols: []string{"gateway_id", "assigned_node_id"},
 			data: s.macResolutionRows,
+		}, nil
+	case strings.Contains(q, "select gateway_id, node_id from node_health"):
+		return &mockStatusRows{
+			cols: []string{"gateway_id", "node_id"},
+			data: s.nodeHealthResolveRows,
 		}, nil
 	case strings.Contains(q, "select gateway_id from node_health"):
 		data := make([][]driver.Value, 0, len(s.nodeHealthGateways))
@@ -733,5 +739,207 @@ func TestPostgresStatusStorage_PurgeNode_IdempotentOnMissingNode(t *testing.T) {
 				t.Fatalf("expected commit on idempotent retry, got commitCount=%d", scenario.commitCount)
 			}
 		})
+	}
+}
+
+func TestPostgresStatusStorage_ResolveNodeGateways_NilGuards(t *testing.T) {
+	ctx := context.Background()
+	targets := []storage.NodeGatewayPair{{GatewayID: "gw-a", NodeID: 1}}
+
+	var nilStore *storage.PostgresStatusStorage
+	if _, err := nilStore.ResolveNodeGateways(ctx, targets); err == nil {
+		t.Fatalf("expected error on nil PostgresStatusStorage")
+	}
+
+	storeWithNilDB := storage.NewPostgresStatusStorage(nil)
+	if _, err := storeWithNilDB.ResolveNodeGateways(ctx, targets); err == nil {
+		t.Fatalf("expected error on nil db handle")
+	}
+}
+
+func TestPostgresStatusStorage_ResolveNodeGateways_EmptyTargetsSkipsDB(t *testing.T) {
+	ctx := context.Background()
+	scenario := &purgeScenario{}
+	db := openPurgeScenarioDB(t, scenario)
+	store := storage.NewPostgresStatusStorage(db)
+
+	got, err := store.ResolveNodeGateways(ctx, nil)
+	if err != nil {
+		t.Fatalf("unexpected error on empty targets: %v", err)
+	}
+	if got == nil || len(got) != 0 {
+		t.Fatalf("expected non-nil empty slice, got %#v", got)
+	}
+	if len(scenario.queries) != 0 {
+		t.Fatalf("expected 0 SQL queries for empty targets, got %d", len(scenario.queries))
+	}
+}
+
+func TestPostgresStatusStorage_ResolveNodeGateways_ValidationBeforeDB(t *testing.T) {
+	ctx := context.Background()
+
+	tooMany := make([]storage.NodeGatewayPair, 0, 255)
+	for i := 1; i <= 254; i++ {
+		tooMany = append(tooMany, storage.NodeGatewayPair{GatewayID: "gw-a", NodeID: i})
+	}
+	tooMany = append(tooMany, storage.NodeGatewayPair{GatewayID: "gw-b", NodeID: 1})
+
+	cases := []struct {
+		name    string
+		targets []storage.NodeGatewayPair
+	}{
+		{
+			name:    "empty gateway_id",
+			targets: []storage.NodeGatewayPair{{GatewayID: "", NodeID: 1}},
+		},
+		{
+			name:    "invalid gateway_id with slash",
+			targets: []storage.NodeGatewayPair{{GatewayID: "gw/bad", NodeID: 1}},
+		},
+		{
+			name:    "invalid gateway_id with wildcard",
+			targets: []storage.NodeGatewayPair{{GatewayID: "gw+", NodeID: 1}},
+		},
+		{
+			name:    "node_id zero",
+			targets: []storage.NodeGatewayPair{{GatewayID: "gw-a", NodeID: 0}},
+		},
+		{
+			name:    "node_id negative",
+			targets: []storage.NodeGatewayPair{{GatewayID: "gw-a", NodeID: -2}},
+		},
+		{
+			name:    "node_id 255",
+			targets: []storage.NodeGatewayPair{{GatewayID: "gw-a", NodeID: 255}},
+		},
+		{
+			name:    "more than 254 unique targets",
+			targets: tooMany,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			scenario := &purgeScenario{}
+			db := openPurgeScenarioDB(t, scenario)
+			store := storage.NewPostgresStatusStorage(db)
+
+			if _, err := store.ResolveNodeGateways(ctx, tc.targets); err == nil {
+				t.Fatalf("expected validation error for %s, got nil", tc.name)
+			}
+			if len(scenario.queries) != 0 {
+				t.Fatalf("expected 0 SQL queries on invalid input %s, got %d", tc.name, len(scenario.queries))
+			}
+		})
+	}
+}
+
+func TestPostgresStatusStorage_ResolveNodeGateways_SingleBatchParameterizedQuery(t *testing.T) {
+	ctx := context.Background()
+	scenario := &purgeScenario{
+		// Return intentionally unsorted rows to verify deterministic client-side sort too.
+		nodeHealthResolveRows: [][]driver.Value{
+			{"gw-b", int64(3)},
+			{"gw-a", int64(1)},
+			{"gw-b", int64(2)},
+		},
+	}
+	db := openPurgeScenarioDB(t, scenario)
+	store := storage.NewPostgresStatusStorage(db)
+
+	targets := []storage.NodeGatewayPair{
+		{GatewayID: "gw-b", NodeID: 2},
+		{GatewayID: "gw-a", NodeID: 1},
+		{GatewayID: "gw-b", NodeID: 2}, // duplicate must be deduplicated
+		{GatewayID: "gw-b", NodeID: 3},
+	}
+
+	got, err := store.ResolveNodeGateways(ctx, targets)
+	if err != nil {
+		t.Fatalf("ResolveNodeGateways returned error: %v", err)
+	}
+
+	if len(scenario.queries) != 1 {
+		t.Fatalf("expected exactly 1 batch SQL query, got %d", len(scenario.queries))
+	}
+	op := scenario.queries[0]
+	wantClause := "WHERE (gateway_id, node_id) IN (($1, $2), ($3, $4), ($5, $6))"
+	if !strings.Contains(op.query, wantClause) {
+		t.Errorf("expected parameterized clause %q in SQL, got %q", wantClause, op.query)
+	}
+	if strings.Contains(op.query, "gw-a") || strings.Contains(op.query, "gw-b") {
+		t.Errorf("SQL query must not interpolate gateway_id literals: %q", op.query)
+	}
+	wantArgs := []driver.Value{"gw-b", int64(2), "gw-a", int64(1), "gw-b", int64(3)}
+	if len(op.args) != len(wantArgs) {
+		t.Fatalf("expected %d SQL args, got %d (%v)", len(wantArgs), len(op.args), op.args)
+	}
+	for i := range wantArgs {
+		if op.args[i] != wantArgs[i] {
+			t.Errorf("arg[%d] = %#v, want %#v", i, op.args[i], wantArgs[i])
+		}
+	}
+
+	want := []storage.NodeGatewayPair{
+		{GatewayID: "gw-a", NodeID: 1},
+		{GatewayID: "gw-b", NodeID: 2},
+		{GatewayID: "gw-b", NodeID: 3},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("expected %d pairs, got %d (%+v)", len(want), len(got), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("got[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+func TestPostgresStatusStorage_ResolveNodeGateways_PartialMatch(t *testing.T) {
+	ctx := context.Background()
+	scenario := &purgeScenario{
+		nodeHealthResolveRows: [][]driver.Value{
+			{"gw-b", int64(2)},
+			{"gw-a", int64(1)},
+		},
+	}
+	db := openPurgeScenarioDB(t, scenario)
+	store := storage.NewPostgresStatusStorage(db)
+
+	got, err := store.ResolveNodeGateways(ctx, []storage.NodeGatewayPair{
+		{GatewayID: "gw-b", NodeID: 2},
+		{GatewayID: "gw-c", NodeID: 9}, // missing from node_health
+		{GatewayID: "gw-a", NodeID: 1},
+	})
+	if err != nil {
+		t.Fatalf("ResolveNodeGateways returned error: %v", err)
+	}
+
+	want := []storage.NodeGatewayPair{
+		{GatewayID: "gw-a", NodeID: 1},
+		{GatewayID: "gw-b", NodeID: 2},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("expected %d existing pairs, got %d (%+v)", len(want), len(got), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("got[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+func TestPostgresStatusStorage_ResolveNodeGateways_QueryErrorPropagates(t *testing.T) {
+	ctx := context.Background()
+	scenario := &purgeScenario{
+		failQuerySubstring: "from node_health",
+	}
+	db := openPurgeScenarioDB(t, scenario)
+	store := storage.NewPostgresStatusStorage(db)
+
+	if _, err := store.ResolveNodeGateways(ctx, []storage.NodeGatewayPair{
+		{GatewayID: "gw-a", NodeID: 1},
+	}); err == nil {
+		t.Fatalf("expected DB query error to propagate")
 	}
 }

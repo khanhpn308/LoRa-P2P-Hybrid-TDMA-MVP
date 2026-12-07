@@ -57,6 +57,7 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 
 	var db *sql.DB
 	var statusStore storage.StatusStorage
+	var pgStatusStore *storage.PostgresStatusStorage
 	var channelRepo storage.ChannelRepository
 	var userRepo auth.UserRepository
 	var provisionRepo storage.ProvisionRepository
@@ -73,7 +74,8 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 		}
 		db = openedDB
 
-		statusStore = storage.NewPostgresStatusStorage(db)
+		pgStatusStore = storage.NewPostgresStatusStorage(db)
+		statusStore = pgStatusStore
 		channelRepo = storage.NewPostgresChannelRepository(db)
 		userRepo = auth.NewPostgresUserRepository(db)
 		eventStorage = storage.NewPostgresEventStorage(db)
@@ -177,6 +179,9 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 		testModePub = statusSub
 	}
 	testModeHandler := api.NewTestModeHandler(testModeTracker, testModePub, jwtAuth)
+	if pgStatusStore != nil {
+		testModeHandler.SetNodeResolver(pgStatusStore)
+	}
 
 	mux := api.BuildServeMuxWithTestMode(
 		statusStore,
