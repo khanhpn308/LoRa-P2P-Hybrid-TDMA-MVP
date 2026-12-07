@@ -52,13 +52,31 @@ class ApiContractTest(unittest.TestCase):
             "devices_provision",
             "gateways_status",
             "health_liveness",
+            "maps_calibrate",
+            "maps_create",
+            "maps_delete",
+            "maps_get",
+            "maps_get_image",
+            "maps_list",
+            "maps_replace_image",
+            "maps_reset_calibration",
+            "maps_update",
             "nodes_command",
             "nodes_command_get",
             "nodes_list",
             "nodes_telemetry",
+            "spatial_gateway_placement_delete",
+            "spatial_gateway_placement_upsert",
+            "spatial_node_placement_delete",
+            "spatial_node_placement_upsert",
+            "spatial_placements_list",
+            "zones_create",
+            "zones_delete",
+            "zones_list",
+            "zones_update",
         }
         self.assertEqual(set(operations.keys()), expected_operation_ids)
-        self.assertEqual(len(operations), 18)
+        self.assertEqual(len(operations), 36)
 
         # Removed TDMA schedule endpoints must remain absent per ADR-0004
         removed_schedule_endpoints = (
@@ -99,6 +117,114 @@ class ApiContractTest(unittest.TestCase):
         self.assertIn("WWW-Authenticate", self.openapi["components"]["responses"]["Unauthorized"]["headers"])
         telemetry_get = self.openapi["paths"]["/api/v1/nodes/{node_id}/telemetry"]["get"]
         self.assertTrue(telemetry_get.get("deprecated"), "Legacy telemetry must be marked deprecated")
+
+    def test_spatial_rbac_conflicts_and_additive_node_fields(self):
+        operations = {}
+        for item in self.openapi["paths"].values():
+            for method, op in item.items():
+                if method.lower() in {"get", "post", "put", "patch", "delete"}:
+                    operations[op["operationId"]] = op
+
+        read_ops = (
+            "maps_list",
+            "maps_get",
+            "maps_get_image",
+            "zones_list",
+            "spatial_placements_list",
+        )
+        write_ops = (
+            "maps_create",
+            "maps_update",
+            "maps_calibrate",
+            "maps_reset_calibration",
+            "zones_create",
+            "zones_update",
+            "zones_delete",
+            "spatial_node_placement_upsert",
+            "spatial_node_placement_delete",
+        )
+        admin_ops = (
+            "maps_replace_image",
+            "maps_delete",
+            "spatial_gateway_placement_upsert",
+            "spatial_gateway_placement_delete",
+        )
+        for op_id in read_ops:
+            self.assertEqual(operations[op_id]["x-roles"], ["ADMIN", "OPERATOR", "VIEWER"], op_id)
+        for op_id in write_ops:
+            self.assertEqual(operations[op_id]["x-roles"], ["ADMIN", "OPERATOR"], op_id)
+        for op_id in admin_ops:
+            self.assertEqual(operations[op_id]["x-roles"], ["ADMIN"], op_id)
+
+        conflict_ops = (
+            "maps_update",
+            "maps_replace_image",
+            "maps_delete",
+            "maps_calibrate",
+            "maps_reset_calibration",
+            "zones_create",
+            "zones_update",
+            "zones_delete",
+            "spatial_node_placement_upsert",
+            "spatial_node_placement_delete",
+            "spatial_gateway_placement_upsert",
+            "spatial_gateway_placement_delete",
+        )
+        for op_id in conflict_ops:
+            self.assertEqual(
+                operations[op_id]["responses"]["409"]["$ref"],
+                "#/components/responses/Conflict",
+                op_id,
+            )
+
+        conflict_resp = self.openapi["components"]["responses"]["Conflict"]
+        self.assertEqual(
+            conflict_resp["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/Error",
+        )
+        for status_code, resp_name in (("413", "PayloadTooLarge"), ("415", "UnsupportedMediaType")):
+            for op_id in ("maps_create", "maps_replace_image"):
+                self.assertEqual(
+                    operations[op_id]["responses"][status_code]["$ref"],
+                    f"#/components/responses/{resp_name}",
+                    (op_id, status_code),
+                )
+            self.assertEqual(
+                self.openapi["components"]["responses"][resp_name]["content"]["application/json"]["schema"]["$ref"],
+                "#/components/schemas/Error",
+            )
+
+        expected_conflict_codes = [
+            "MAP_IN_USE_CONFIRM_REQUIRED",
+            "ASPECT_RATIO_MISMATCH_CONFIRM_REQUIRED",
+            "ZONE_OVERLAP",
+            "REVISION_CONFLICT",
+            "GATEWAY_HAS_BOUND_NODES_CONFIRM_REQUIRED",
+            "GATEWAY_NOT_ASSIGNED_TO_MAP",
+            "NODE_MAP_MISMATCH_WITH_GATEWAY",
+            "NODE_DEVICE_IDENTITY_MISSING",
+        ]
+        self.assertEqual(
+            self.openapi["components"]["schemas"]["SpatialConflictCode"]["enum"],
+            expected_conflict_codes,
+        )
+
+        # Additive NodeSummary.device_mac, nodes_list ?gateway_id=, and Join Approval DTOs
+        node_summary_props = self.openapi["components"]["schemas"]["NodeSummary"]["properties"]
+        self.assertEqual(node_summary_props["device_mac"]["type"], "string")
+        self.assertEqual(node_summary_props["device_mac"]["pattern"], "^[0-9a-f]{12}$")
+        self.assertTrue(node_summary_props["device_mac"]["nullable"])
+
+        nodes_list_params = self.openapi["paths"]["/api/v1/nodes"]["get"]["parameters"]
+        gw_param = next((p for p in nodes_list_params if p.get("name") == "gateway_id"), None)
+        self.assertIsNotNone(gw_param)
+        self.assertEqual(gw_param["in"], "query")
+        self.assertFalse(gw_param["required"])
+
+        approve_req = self.openapi["components"]["schemas"]["ApproveRequestDTO"]["properties"]
+        self.assertTrue(approve_req["map_id"]["nullable"])
+        approve_resp = self.openapi["components"]["schemas"]["DeviceJoinRequestApprovalResponse"]["properties"]
+        self.assertTrue(approve_resp["map_assignment_warning"]["nullable"])
 
     def test_post_idempotency_and_async_contract(self):
         paths = self.openapi["paths"]

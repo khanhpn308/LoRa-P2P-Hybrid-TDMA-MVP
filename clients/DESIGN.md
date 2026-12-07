@@ -202,20 +202,35 @@ This is a real responsive desktop web app, **not a device mockup**. The applicat
 - Allow filter controls to wrap at narrower widths; tables may have scoped internal horizontal scrolling only when genuinely necessary. **Never** horizontally scroll or clip the whole desktop application.
 - Preserve 24 px main padding where possible; respond to a narrow window without changing typography or hiding essential data.
 
-## 6. Global shell and navigation — immutable
+## 6. Global shell and navigation — controlled baseline
 
 **Brand lockup:** `IIoT LoRa Network` with subtitle `Trạm giám sát`. Preserve positioning and styling from the approved references. Do not rename it to `LORA MONITORING` or invent another logo.
 
-Exactly four top-level sidebar entries:
+Exactly five top-level sidebar entries (accessible to `ADMIN`, `OPERATOR`, and `VIEWER`, unless a management sub-item restricts role access):
 
 1. **Tổng quan** — direct navigation.
 2. **Theo dõi** — direct navigation to the single event-monitoring table; **NO submenu**.
-3. **Quản lý** — expandable; exactly `Gateway`, `Node`, `Người dùng`.
-4. **Cài đặt** — settings page.
+3. **Bản đồ mạng** (`/network-map`) — direct navigation to the 7-layer Spatial Network Monitoring & RF Analysis workspace; **NO submenu**; placed immediately below **Theo dõi** and above **Quản lý**.
+4. **Quản lý** — expandable; exactly `Gateway`, `Node`, `Người dùng`.
+5. **Cài đặt** — settings page.
 
 **Important:** `Tất cả lỗi`, `Nhiệt độ` and `Tốc độ` are **not sidebar items**. Temperature and speed are options in the `Loại lỗi` filter on Theo dõi. Only the current route, relevant expanded group and accessible focus/hover states may differ between pages.
 
-Keep the header brand, status area, user area and sidebar icons/indentation exactly as on the approved Theo dõi reference screens. Do not add unrelated header toolbars, metrics, global configuration controls or redesign the chrome.
+Keep the header brand, status area, user area and sidebar icons/indentation (`40 px` item height, `8 px` radius, Zero-Shadow `1 px` chrome) exactly as on the approved Theo dõi reference screens. Do not add unrelated header toolbars, metrics, global configuration controls or redesign the chrome.
+
+### Bản đồ mạng (`/network-map`) Split-Pane Hybrid UI & Width Budget
+
+The `/network-map` workspace uses the **Industrial Monitoring Split-Pane Hybrid** layout built strictly on `.card-zero-shadow` surfaces (`0 px` decorative shadow, `1 px` solid border `#E2E8F0` Light / `#334155` Dark, `8 px` radius, `#FFFFFF` Light / `#172335` Dark surface over `#F5F7FA` Light / `#0B1220` Dark canvas) and the approved semantic tokens in §2:
+
+- **Desktop Split-Pane Width Budget (with `256 px` expanded sidebar and `2 × 24 px` internal shell padding, `0 px` horizontal overflow):**
+  - At `1280 px` viewport (`976 px` usable): **`600 px` Map Canvas + `16 px` gap + `360 px` Network Node List = `976 px`**.
+  - At `1440 px` viewport (`1136 px` usable): **`720 px` Map Canvas + `16 px` gap + `400 px` Network Node List = `1136 px`**.
+- **Workspace Composition:**
+  1. **Contextual Engineering Toolbar:** Map selector (`ACTIVE` / `ARCHIVED`), Zone filter & Focus-to-Zone action, Gateway filter, Layer Manager popover (`L01..L07`), Tool Mode selector (`Xem/Điều hướng`, `Đặt vị trí`, `Vẽ/Sửa Zone`, `Hiệu chuẩn A–B`, `Thước đo`), Map Management trigger, and Presentation/Demo trigger (`40 px` controls, `1 px` border).
+  2. **Collapsible Unplaced Devices Tray:** Displays map-assigned `UNPLACED` (`x_norm = null, y_norm = null`) Gateways and Nodes for drag-to-canvas placement without overlapping the canvas.
+  3. **Split-Pane Core:** Left/Center 7-Layer Map Canvas (`min-w-0 flex-1`, aspect-preserving letterbox stage) paired with Right `Network Node List` (`360 px` @ `1280 px` / `400 px` @ `1440 px`, 2-line `.tabular-nums` rows, search, status/RF filters).
+  4. **Collapsible RF Analytics Card:** Below the split pane; hosts pure-SVG `RSSI vs. Distance` and `SNR vs. Distance` scatter plots, `Zone RF Statistics` table, and provenance-complete CSV/JSON export.
+  5. **Presentation & Isolated Demo Overlay:** `fixed inset-0 z-50` fullscreen overlay hiding admin/edit chrome, locking device drag-and-drop, and displaying a non-dismissible high-contrast warning banner when browser-only Demo Simulation Mode is active (`0` backend write requests).
 
 ## 7. Approved page behaviors and boundaries
 
@@ -242,6 +257,14 @@ Read-only Node identification and parameter choice; 3 KPIs: `Số sự kiện`, 
 ### Cài đặt (future page)
 
 VI/EN language and Light/Dark/System theme settings are first-order choices. Additional settings require explicit product specification.
+
+### Bản đồ mạng (`/network-map`)
+
+7-layer co-registered spatial stage (`Layer 01` Base Map via authenticated `Blob` `objectURL`, `Layer 02` Grid & CAD Calibration / Scale Bar / Ruler, `Layer 03` Planar Zone Polygons, `Layer 04` Same-Map Network Links, `Layer 05` Node & Gateway Markers, `Layer 06` Signal & Alert, `Layer 07` RF Quality Overlay) sharing a single affine viewport transform (`translate3d(panX, panY, 0) scale(scale)`), paired with the right-hand 2-line Network Node List, Map/Zone/Calibration workflows, Live/Demo Presentation overlay, and pure-SVG RF Analytics.
+
+- **Canvas-Only Animation & `prefers-reduced-motion` Boundary (`DEC-R0-01`, `REQ-NFR-03`):** All application chrome, cards, modals, tables, and sidebars strictly remain Zero-Shadow (`1 px` border, `0 px` decorative shadow, no animations). SVG/CSS ripple and packet-pulse animations (`Layer 06`, bounded to `MAX = 24` active animations) are permitted **strictly inside the Map Canvas** and **must** provide a static high-contrast highlight fallback under `@media (prefers-reduced-motion: reduce)` and `matchMedia('(prefers-reduced-motion: reduce)')`.
+- **Gesture & Direct Navigation Boundary (`DEC-R0-09`):** Pointer movement `< 5.0 CSS px` on a Node marker (and clicking any Node row in the Node List, Unplaced Tray, or RF scatter plot) navigates directly to `/nodes/N-xxx?gateway_id=GW-xx`; movement `≥ 5.0 CSS px` in an authorized edit mode drags and persists normalized `[0, 1]` coordinates with optimistic `expected_revision` CAS.
+- **Contract-Honest Event & Measurement Semantics:** `ALERT_TRIGGERED` triggers transient `Layer 06` visual feedback and debounced REST RF refresh only (never promotes node status to `ONLINE` or implies RF ACK); UI alert acknowledgment emits zero RF waves; 2D distance displays `—` whenever Node and Gateway are unplaced, on different maps, or the map calibration is not `VALID`.
 
 ## 8. Screen creation and change policy
 

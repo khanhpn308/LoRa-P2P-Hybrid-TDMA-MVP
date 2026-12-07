@@ -3,7 +3,7 @@ openapi: "3.0.3"
 info:
   title: "LoRa Hybrid TDMA MVP — Backend/Client REST Contract"
   version: "1.0.0-draft"
-  description: "DRAFT v1 contract; 18 operations, including four VN920_V1 channel allocation endpoints (Issue #128, #154) and three additions from Issue #15. Periodic telemetry is deprecated (Event-Only V2). Bearer/JWT + browser WSS auth are D13 BLOCKED_SECURITY pending ADR. No client direct MQTT/DB; no physical actuation guarantee from HTTP 202."
+  description: "OpenAPI 3.0.3 contract (36 operations: 18 core + 18 Spatial Network Monitoring operations). Periodic telemetry is deprecated (Event-Only V2). Bearer/JWT + browser WSS auth are D13 BLOCKED_SECURITY pending ADR. No client direct MQTT/DB; no physical actuation guarantee from HTTP 202."
 servers:
   -
     url: "http://localhost:8080"
@@ -29,6 +29,8 @@ tags:
     name: "provisioning"
   -
     name: "test-mode"
+  -
+    name: "spatial"
 paths:
   "/healthz":
     get:
@@ -113,6 +115,14 @@ paths:
           "$ref": "#/components/parameters/Cursor"
         -
           "$ref": "#/components/parameters/Limit"
+        -
+          name: "gateway_id"
+          in: "query"
+          required: false
+          description: "Optional filter by parent gateway_id"
+          schema:
+            type: "string"
+            pattern: "^[A-Za-z0-9_-]{1,32}$"
         -
           name: "status"
           in: "query"
@@ -575,6 +585,695 @@ paths:
           "$ref": "#/components/responses/Unauthorized"
         "403":
           "$ref": "#/components/responses/Forbidden"
+  "/api/v1/maps":
+    get:
+      operationId: "maps_list"
+      summary: "List spatial floorplan maps"
+      tags:
+        - "spatial"
+      x-roles:
+        - "ADMIN"
+        - "OPERATOR"
+        - "VIEWER"
+      parameters:
+        -
+          name: "status"
+          in: "query"
+          required: false
+          description: "Filter maps by lifecycle status"
+          schema:
+            "$ref": "#/components/schemas/SpatialMapStatus"
+      responses:
+        "200":
+          description: "List of spatial maps"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/SpatialMapListResponse"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "422":
+          "$ref": "#/components/responses/Unprocessable"
+    post:
+      operationId: "maps_create"
+      summary: "Create a spatial floorplan map with PNG/JPEG/WebP image upload (<= 15 MiB)"
+      tags:
+        - "spatial"
+      x-roles:
+        - "ADMIN"
+        - "OPERATOR"
+      requestBody:
+        required: true
+        content:
+          "multipart/form-data":
+            schema:
+              type: "object"
+              required:
+                - "name"
+                - "file"
+              properties:
+                name:
+                  type: "string"
+                  minLength: 1
+                  maxLength: 128
+                description:
+                  type: "string"
+                  maxLength: 512
+                file:
+                  type: "string"
+                  format: "binary"
+      responses:
+        "201":
+          description: "Spatial map created"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/SpatialMap"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "413":
+          "$ref": "#/components/responses/PayloadTooLarge"
+        "415":
+          "$ref": "#/components/responses/UnsupportedMediaType"
+        "422":
+          "$ref": "#/components/responses/Unprocessable"
+  "/api/v1/maps/{map_id}":
+    get:
+      operationId: "maps_get"
+      summary: "Get a spatial map workspace (map, zones, gateway_placements, node_placements)"
+      tags:
+        - "spatial"
+      x-roles:
+        - "ADMIN"
+        - "OPERATOR"
+        - "VIEWER"
+      parameters:
+        -
+          "$ref": "#/components/parameters/MapId"
+      responses:
+        "200":
+          description: "Spatial map workspace"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/SpatialMapWorkspace"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "422":
+          "$ref": "#/components/responses/Unprocessable"
+    patch:
+      operationId: "maps_update"
+      summary: "Update spatial map metadata, archive/unarchive status, or placement review flag"
+      tags:
+        - "spatial"
+      x-roles:
+        - "ADMIN"
+        - "OPERATOR"
+      parameters:
+        -
+          "$ref": "#/components/parameters/MapId"
+      requestBody:
+        required: true
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/SpatialMapUpdateRequest"
+      responses:
+        "200":
+          description: "Spatial map updated"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/SpatialMap"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "409":
+          "$ref": "#/components/responses/Conflict"
+        "422":
+          "$ref": "#/components/responses/Unprocessable"
+    delete:
+      operationId: "maps_delete"
+      summary: "Delete a spatial map (409 MAP_IN_USE_CONFIRM_REQUIRED unless force_unassign=true)"
+      tags:
+        - "spatial"
+      x-roles:
+        - "ADMIN"
+      parameters:
+        -
+          "$ref": "#/components/parameters/MapId"
+        -
+          name: "force_unassign"
+          in: "query"
+          required: false
+          schema:
+            type: "boolean"
+            default: false
+        -
+          name: "expected_revision"
+          in: "query"
+          required: false
+          schema:
+            type: "integer"
+            minimum: 1
+      responses:
+        "200":
+          description: "Spatial map deleted"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/SpatialMapDeleteResponse"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "409":
+          "$ref": "#/components/responses/Conflict"
+        "422":
+          "$ref": "#/components/responses/Unprocessable"
+  "/api/v1/maps/{map_id}/image":
+    post:
+      operationId: "maps_replace_image"
+      summary: "Replace spatial map floorplan image (<=0.5% AR -> STALE; >0.5% requires confirm_reset=true)"
+      tags:
+        - "spatial"
+      x-roles:
+        - "ADMIN"
+      parameters:
+        -
+          "$ref": "#/components/parameters/MapId"
+      requestBody:
+        required: true
+        content:
+          "multipart/form-data":
+            schema:
+              type: "object"
+              required:
+                - "file"
+                - "expected_revision"
+              properties:
+                file:
+                  type: "string"
+                  format: "binary"
+                expected_revision:
+                  type: "integer"
+                  minimum: 1
+                confirm_reset:
+                  type: "boolean"
+                  default: false
+      responses:
+        "200":
+          description: "Spatial map image replaced"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/SpatialMap"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "409":
+          "$ref": "#/components/responses/Conflict"
+        "413":
+          "$ref": "#/components/responses/PayloadTooLarge"
+        "415":
+          "$ref": "#/components/responses/UnsupportedMediaType"
+        "422":
+          "$ref": "#/components/responses/Unprocessable"
+    get:
+      operationId: "maps_get_image"
+      summary: "Download authenticated map image binary with strict CSP and nosniff headers"
+      tags:
+        - "spatial"
+      x-roles:
+        - "ADMIN"
+        - "OPERATOR"
+        - "VIEWER"
+      parameters:
+        -
+          "$ref": "#/components/parameters/MapId"
+        -
+          name: "If-None-Match"
+          in: "header"
+          required: false
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "Map binary image"
+          headers:
+            Content-Security-Policy:
+              schema:
+                type: "string"
+            X-Content-Type-Options:
+              schema:
+                type: "string"
+            ETag:
+              schema:
+                type: "string"
+            Cache-Control:
+              schema:
+                type: "string"
+          content:
+            "image/png":
+              schema:
+                type: "string"
+                format: "binary"
+            "image/jpeg":
+              schema:
+                type: "string"
+                format: "binary"
+            "image/webp":
+              schema:
+                type: "string"
+                format: "binary"
+        "304":
+          description: "Not Modified"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "422":
+          "$ref": "#/components/responses/Unprocessable"
+  "/api/v1/maps/{map_id}/calibration":
+    put:
+      operationId: "maps_calibrate"
+      summary: "Set 2-point CAD calibration (scale_m_per_px) for a spatial map"
+      tags:
+        - "spatial"
+      x-roles:
+        - "ADMIN"
+        - "OPERATOR"
+      parameters:
+        -
+          "$ref": "#/components/parameters/MapId"
+      requestBody:
+        required: true
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/SpatialCalibrationRequest"
+      responses:
+        "200":
+          description: "Map calibration updated to VALID"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/SpatialMap"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "409":
+          "$ref": "#/components/responses/Conflict"
+        "422":
+          "$ref": "#/components/responses/Unprocessable"
+    delete:
+      operationId: "maps_reset_calibration"
+      summary: "Reset map calibration back to UNCONFIGURED"
+      tags:
+        - "spatial"
+      x-roles:
+        - "ADMIN"
+        - "OPERATOR"
+      parameters:
+        -
+          "$ref": "#/components/parameters/MapId"
+        -
+          name: "expected_revision"
+          in: "query"
+          required: false
+          schema:
+            type: "integer"
+            minimum: 1
+      responses:
+        "200":
+          description: "Map calibration reset"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/SpatialMap"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "409":
+          "$ref": "#/components/responses/Conflict"
+        "422":
+          "$ref": "#/components/responses/Unprocessable"
+  "/api/v1/maps/{map_id}/zones":
+    get:
+      operationId: "zones_list"
+      summary: "List planar zones on a spatial map ordered by id ASC"
+      tags:
+        - "spatial"
+      x-roles:
+        - "ADMIN"
+        - "OPERATOR"
+        - "VIEWER"
+      parameters:
+        -
+          "$ref": "#/components/parameters/MapId"
+      responses:
+        "200":
+          description: "List of spatial zones"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/SpatialZoneListResponse"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "422":
+          "$ref": "#/components/responses/Unprocessable"
+    post:
+      operationId: "zones_create"
+      summary: "Create a non-overlapping planar zone and recompute node zone_id assignments"
+      tags:
+        - "spatial"
+      x-roles:
+        - "ADMIN"
+        - "OPERATOR"
+      parameters:
+        -
+          "$ref": "#/components/parameters/MapId"
+      requestBody:
+        required: true
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/SpatialZoneCreateRequest"
+      responses:
+        "201":
+          description: "Spatial zone created"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/SpatialZoneMutationResponse"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "409":
+          "$ref": "#/components/responses/Conflict"
+        "422":
+          "$ref": "#/components/responses/Unprocessable"
+  "/api/v1/maps/{map_id}/zones/{zone_id}":
+    put:
+      operationId: "zones_update"
+      summary: "Update a planar zone and recompute node zone_id assignments"
+      tags:
+        - "spatial"
+      x-roles:
+        - "ADMIN"
+        - "OPERATOR"
+      parameters:
+        -
+          "$ref": "#/components/parameters/MapId"
+        -
+          "$ref": "#/components/parameters/ZoneId"
+      requestBody:
+        required: true
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/SpatialZoneUpdateRequest"
+      responses:
+        "200":
+          description: "Spatial zone updated"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/SpatialZoneMutationResponse"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "409":
+          "$ref": "#/components/responses/Conflict"
+        "422":
+          "$ref": "#/components/responses/Unprocessable"
+    delete:
+      operationId: "zones_delete"
+      summary: "Delete a planar zone and clear affected node zone_id references"
+      tags:
+        - "spatial"
+      x-roles:
+        - "ADMIN"
+        - "OPERATOR"
+      parameters:
+        -
+          "$ref": "#/components/parameters/MapId"
+        -
+          "$ref": "#/components/parameters/ZoneId"
+        -
+          name: "expected_revision"
+          in: "query"
+          required: false
+          schema:
+            type: "integer"
+            minimum: 1
+      responses:
+        "200":
+          description: "Spatial zone deleted"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/SpatialZoneDeleteResponse"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "409":
+          "$ref": "#/components/responses/Conflict"
+        "422":
+          "$ref": "#/components/responses/Unprocessable"
+  "/api/v1/spatial/placements":
+    get:
+      operationId: "spatial_placements_list"
+      summary: "List gateway and node spatial placements (optionally filtered by map_id)"
+      tags:
+        - "spatial"
+      x-roles:
+        - "ADMIN"
+        - "OPERATOR"
+        - "VIEWER"
+      parameters:
+        -
+          name: "map_id"
+          in: "query"
+          required: false
+          schema:
+            type: "string"
+            pattern: "^[1-9][0-9]{0,18}$"
+      responses:
+        "200":
+          description: "Gateway and node placements"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/SpatialPlacementsResponse"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "422":
+          "$ref": "#/components/responses/Unprocessable"
+  "/api/v1/spatial/nodes/{gw_id}/{node_id}/placement":
+    put:
+      operationId: "spatial_node_placement_upsert"
+      summary: "Assign or move a node placement on its parent gateway's map (Co-Map enforced)"
+      tags:
+        - "spatial"
+      x-roles:
+        - "ADMIN"
+        - "OPERATOR"
+      parameters:
+        -
+          "$ref": "#/components/parameters/GatewayId"
+        -
+          "$ref": "#/components/parameters/NodeId"
+      requestBody:
+        required: true
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/NodePlacementUpsertRequest"
+      responses:
+        "200":
+          description: "Node placement upserted"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/NodePlacement"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "409":
+          "$ref": "#/components/responses/Conflict"
+        "422":
+          "$ref": "#/components/responses/Unprocessable"
+    delete:
+      operationId: "spatial_node_placement_delete"
+      summary: "Unassign a node from its spatial map"
+      tags:
+        - "spatial"
+      x-roles:
+        - "ADMIN"
+        - "OPERATOR"
+      parameters:
+        -
+          "$ref": "#/components/parameters/GatewayId"
+        -
+          "$ref": "#/components/parameters/NodeId"
+        -
+          name: "expected_revision"
+          in: "query"
+          required: false
+          schema:
+            type: "integer"
+            minimum: 1
+      responses:
+        "200":
+          description: "Node placement unassigned"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/PlacementDeleteResponse"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "409":
+          "$ref": "#/components/responses/Conflict"
+        "422":
+          "$ref": "#/components/responses/Unprocessable"
+  "/api/v1/spatial/gateways/{gw_id}/placement":
+    put:
+      operationId: "spatial_gateway_placement_upsert"
+      summary: "Bind, place, or relocate a gateway on a spatial map (ADMIN only)"
+      tags:
+        - "spatial"
+      x-roles:
+        - "ADMIN"
+      parameters:
+        -
+          "$ref": "#/components/parameters/GatewayId"
+      requestBody:
+        required: true
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/GatewayPlacementUpsertRequest"
+      responses:
+        "200":
+          description: "Gateway placement upserted"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/GatewayPlacement"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "409":
+          "$ref": "#/components/responses/Conflict"
+        "422":
+          "$ref": "#/components/responses/Unprocessable"
+    delete:
+      operationId: "spatial_gateway_placement_delete"
+      summary: "Unassign a gateway from its spatial map (ADMIN only; 409 GATEWAY_HAS_BOUND_NODES_CONFIRM_REQUIRED unless force_unassign_nodes=true)"
+      tags:
+        - "spatial"
+      x-roles:
+        - "ADMIN"
+      parameters:
+        -
+          "$ref": "#/components/parameters/GatewayId"
+        -
+          name: "expected_revision"
+          in: "query"
+          required: false
+          schema:
+            type: "integer"
+            minimum: 1
+        -
+          name: "force_unassign_nodes"
+          in: "query"
+          required: false
+          schema:
+            type: "boolean"
+            default: false
+      responses:
+        "200":
+          description: "Gateway placement unassigned"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/PlacementDeleteResponse"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "409":
+          "$ref": "#/components/responses/Conflict"
+        "422":
+          "$ref": "#/components/responses/Unprocessable"
 components:
   securitySchemes:
     bearerAuth:
@@ -645,6 +1344,20 @@ components:
         type: "integer"
         minimum: 1
         maximum: 200
+    MapId:
+      name: "map_id"
+      in: "path"
+      required: true
+      schema:
+        type: "string"
+        pattern: "^[1-9][0-9]{0,18}$"
+    ZoneId:
+      name: "zone_id"
+      in: "path"
+      required: true
+      schema:
+        type: "string"
+        pattern: "^[1-9][0-9]{0,18}$"
   schemas:
     Error:
       type: "object"
@@ -804,6 +1517,10 @@ components:
         gateway_id:
           type: "string"
           pattern: "^[A-Za-z0-9_-]{1,32}$"
+        device_mac:
+          type: "string"
+          pattern: "^[0-9a-f]{12}$"
+          nullable: true
         name:
           type: "string"
           minLength: 1
@@ -1550,6 +2267,659 @@ components:
           type: "array"
           items:
             "$ref": "#/components/schemas/TestModeNodeStats"
+    ApproveRequestDTO:
+      type: "object"
+      additionalProperties: false
+      properties:
+        node_id:
+          type: "integer"
+          minimum: 1
+          maximum: 254
+        map_id:
+          type: "string"
+          pattern: "^[1-9][0-9]{0,18}$"
+          nullable: true
+          description: "Optional ACTIVE map identifier for post-commit Co-Map UNPLACED assignment"
+    DeviceJoinRequestApprovalResponse:
+      type: "object"
+      additionalProperties: false
+      required:
+        - "id"
+        - "device_mac"
+        - "gateway_id"
+        - "rssi"
+        - "snr"
+        - "status"
+        - "created_at"
+        - "updated_at"
+      properties:
+        id:
+          type: "integer"
+        device_mac:
+          type: "string"
+          pattern: "^[0-9a-f]{12}$"
+        gateway_id:
+          type: "string"
+          pattern: "^[A-Za-z0-9_-]{1,32}$"
+        rssi:
+          type: "number"
+        snr:
+          type: "number"
+        status:
+          type: "string"
+          enum:
+            - "PENDING"
+            - "APPROVED"
+            - "REJECTED"
+        assigned_node_id:
+          type: "integer"
+          minimum: 1
+          maximum: 254
+          nullable: true
+        map_id:
+          type: "string"
+          pattern: "^[1-9][0-9]{0,18}$"
+          nullable: true
+        map_assignment_warning:
+          type: "string"
+          nullable: true
+        created_at:
+          type: "string"
+          format: "date-time"
+        updated_at:
+          type: "string"
+          format: "date-time"
+    SpatialConflictCode:
+      type: "string"
+      description: "Canonical 8 Co-Map 409 conflict codes returned inside #/components/schemas/Error.code"
+      enum:
+        - "MAP_IN_USE_CONFIRM_REQUIRED"
+        - "ASPECT_RATIO_MISMATCH_CONFIRM_REQUIRED"
+        - "ZONE_OVERLAP"
+        - "REVISION_CONFLICT"
+        - "GATEWAY_HAS_BOUND_NODES_CONFIRM_REQUIRED"
+        - "GATEWAY_NOT_ASSIGNED_TO_MAP"
+        - "NODE_MAP_MISMATCH_WITH_GATEWAY"
+        - "NODE_DEVICE_IDENTITY_MISSING"
+    SpatialMapStatus:
+      type: "string"
+      enum:
+        - "ACTIVE"
+        - "ARCHIVED"
+    SpatialCalibrationStatus:
+      type: "string"
+      enum:
+        - "UNCONFIGURED"
+        - "VALID"
+        - "STALE"
+    SpatialZoneKind:
+      type: "string"
+      enum:
+        - "RECTANGLE"
+        - "POLYGON"
+    PlacementState:
+      type: "string"
+      enum:
+        - "PLACED"
+        - "UNPLACED"
+    NormalizedPoint:
+      type: "object"
+      additionalProperties: false
+      required:
+        - "x_norm"
+        - "y_norm"
+      properties:
+        x_norm:
+          type: "number"
+          minimum: 0.0
+          maximum: 1.0
+        y_norm:
+          type: "number"
+          minimum: 0.0
+          maximum: 1.0
+    SpatialCalibration:
+      type: "object"
+      additionalProperties: false
+      required:
+        - "point_a"
+        - "point_b"
+        - "pixel_distance_px"
+        - "real_distance_m"
+        - "scale_m_per_px"
+      properties:
+        point_a:
+          "$ref": "#/components/schemas/NormalizedPoint"
+        point_b:
+          "$ref": "#/components/schemas/NormalizedPoint"
+        pixel_distance_px:
+          type: "number"
+          minimum: 10.0
+        real_distance_m:
+          type: "number"
+          minimum: 0
+          exclusiveMinimum: true
+          maximum: 100000.0
+        scale_m_per_px:
+          type: "number"
+          minimum: 0
+          exclusiveMinimum: true
+    SpatialMap:
+      type: "object"
+      additionalProperties: false
+      required:
+        - "map_id"
+        - "name"
+        - "description"
+        - "status"
+        - "image_mime_type"
+        - "image_width_px"
+        - "image_height_px"
+        - "aspect_ratio"
+        - "image_size_bytes"
+        - "image_sha256"
+        - "image_url"
+        - "calibration_status"
+        - "calibration"
+        - "placement_review_required"
+        - "zone_count"
+        - "gateway_count"
+        - "placed_node_count"
+        - "unplaced_node_count"
+        - "revision"
+        - "created_at"
+        - "updated_at"
+        - "archived_at"
+      properties:
+        map_id:
+          type: "string"
+          pattern: "^[1-9][0-9]{0,18}$"
+        name:
+          type: "string"
+          minLength: 1
+          maxLength: 128
+        description:
+          type: "string"
+          maxLength: 512
+        status:
+          "$ref": "#/components/schemas/SpatialMapStatus"
+        image_mime_type:
+          type: "string"
+          enum:
+            - "image/png"
+            - "image/jpeg"
+            - "image/webp"
+        image_width_px:
+          type: "integer"
+          minimum: 1
+          maximum: 8192
+        image_height_px:
+          type: "integer"
+          minimum: 1
+          maximum: 8192
+        aspect_ratio:
+          type: "number"
+          minimum: 0
+          exclusiveMinimum: true
+        image_size_bytes:
+          type: "integer"
+          minimum: 1
+          maximum: 15728640
+        image_sha256:
+          type: "string"
+          pattern: "^[0-9a-f]{64}$"
+        image_url:
+          type: "string"
+          minLength: 1
+          maxLength: 512
+        calibration_status:
+          "$ref": "#/components/schemas/SpatialCalibrationStatus"
+        calibration:
+          "$ref": "#/components/schemas/SpatialCalibration"
+          nullable: true
+        placement_review_required:
+          type: "boolean"
+        zone_count:
+          type: "integer"
+          minimum: 0
+        gateway_count:
+          type: "integer"
+          minimum: 0
+        placed_node_count:
+          type: "integer"
+          minimum: 0
+        unplaced_node_count:
+          type: "integer"
+          minimum: 0
+        revision:
+          type: "integer"
+          minimum: 1
+        created_at:
+          type: "string"
+          format: "date-time"
+        updated_at:
+          type: "string"
+          format: "date-time"
+        archived_at:
+          type: "string"
+          format: "date-time"
+          nullable: true
+    SpatialMapListResponse:
+      type: "object"
+      additionalProperties: false
+      required:
+        - "items"
+      properties:
+        items:
+          type: "array"
+          items:
+            "$ref": "#/components/schemas/SpatialMap"
+    SpatialMapUpdateRequest:
+      type: "object"
+      additionalProperties: false
+      required:
+        - "expected_revision"
+      properties:
+        expected_revision:
+          type: "integer"
+          minimum: 1
+        name:
+          type: "string"
+          minLength: 1
+          maxLength: 128
+        description:
+          type: "string"
+          maxLength: 512
+        status:
+          "$ref": "#/components/schemas/SpatialMapStatus"
+        acknowledge_placement_review:
+          type: "boolean"
+    SpatialMapDeleteResponse:
+      type: "object"
+      additionalProperties: false
+      required:
+        - "map_id"
+        - "status"
+        - "unassigned_gateways"
+        - "unassigned_nodes"
+        - "deleted_zones"
+      properties:
+        map_id:
+          type: "string"
+          pattern: "^[1-9][0-9]{0,18}$"
+        status:
+          type: "string"
+          enum:
+            - "DELETED"
+        unassigned_gateways:
+          type: "integer"
+          minimum: 0
+        unassigned_nodes:
+          type: "integer"
+          minimum: 0
+        deleted_zones:
+          type: "integer"
+          minimum: 0
+    SpatialCalibrationRequest:
+      type: "object"
+      additionalProperties: false
+      required:
+        - "point_a"
+        - "point_b"
+        - "real_distance_m"
+        - "expected_revision"
+      properties:
+        point_a:
+          "$ref": "#/components/schemas/NormalizedPoint"
+        point_b:
+          "$ref": "#/components/schemas/NormalizedPoint"
+        real_distance_m:
+          type: "number"
+          minimum: 0
+          exclusiveMinimum: true
+          maximum: 100000.0
+        expected_revision:
+          type: "integer"
+          minimum: 1
+    SpatialZone:
+      type: "object"
+      additionalProperties: false
+      required:
+        - "zone_id"
+        - "map_id"
+        - "name"
+        - "description"
+        - "kind"
+        - "color"
+        - "vertices"
+        - "revision"
+        - "created_at"
+        - "updated_at"
+      properties:
+        zone_id:
+          type: "string"
+          pattern: "^[1-9][0-9]{0,18}$"
+        map_id:
+          type: "string"
+          pattern: "^[1-9][0-9]{0,18}$"
+        name:
+          type: "string"
+          minLength: 1
+          maxLength: 128
+        description:
+          type: "string"
+          maxLength: 512
+        kind:
+          "$ref": "#/components/schemas/SpatialZoneKind"
+        color:
+          type: "string"
+          pattern: "^#[0-9A-Fa-f]{6}$"
+        vertices:
+          type: "array"
+          minItems: 3
+          maxItems: 256
+          items:
+            "$ref": "#/components/schemas/NormalizedPoint"
+        revision:
+          type: "integer"
+          minimum: 1
+        created_at:
+          type: "string"
+          format: "date-time"
+        updated_at:
+          type: "string"
+          format: "date-time"
+    SpatialZoneListResponse:
+      type: "object"
+      additionalProperties: false
+      required:
+        - "items"
+      properties:
+        items:
+          type: "array"
+          items:
+            "$ref": "#/components/schemas/SpatialZone"
+    SpatialZoneCreateRequest:
+      type: "object"
+      additionalProperties: false
+      required:
+        - "name"
+        - "kind"
+        - "color"
+        - "vertices"
+      properties:
+        name:
+          type: "string"
+          minLength: 1
+          maxLength: 128
+        description:
+          type: "string"
+          maxLength: 512
+        kind:
+          "$ref": "#/components/schemas/SpatialZoneKind"
+        color:
+          type: "string"
+          pattern: "^#[0-9A-Fa-f]{6}$"
+        vertices:
+          type: "array"
+          minItems: 3
+          maxItems: 256
+          items:
+            "$ref": "#/components/schemas/NormalizedPoint"
+    SpatialZoneUpdateRequest:
+      type: "object"
+      additionalProperties: false
+      required:
+        - "name"
+        - "kind"
+        - "color"
+        - "vertices"
+        - "expected_revision"
+      properties:
+        name:
+          type: "string"
+          minLength: 1
+          maxLength: 128
+        description:
+          type: "string"
+          maxLength: 512
+        kind:
+          "$ref": "#/components/schemas/SpatialZoneKind"
+        color:
+          type: "string"
+          pattern: "^#[0-9A-Fa-f]{6}$"
+        vertices:
+          type: "array"
+          minItems: 3
+          maxItems: 256
+          items:
+            "$ref": "#/components/schemas/NormalizedPoint"
+        expected_revision:
+          type: "integer"
+          minimum: 1
+    SpatialZoneMutationResponse:
+      type: "object"
+      additionalProperties: false
+      required:
+        - "zone"
+        - "node_placements"
+      properties:
+        zone:
+          "$ref": "#/components/schemas/SpatialZone"
+        node_placements:
+          type: "array"
+          items:
+            "$ref": "#/components/schemas/NodePlacement"
+    SpatialZoneDeleteResponse:
+      type: "object"
+      additionalProperties: false
+      required:
+        - "zone_id"
+        - "status"
+        - "node_placements"
+      properties:
+        zone_id:
+          type: "string"
+          pattern: "^[1-9][0-9]{0,18}$"
+        status:
+          type: "string"
+          enum:
+            - "DELETED"
+        node_placements:
+          type: "array"
+          items:
+            "$ref": "#/components/schemas/NodePlacement"
+    GatewayPlacement:
+      type: "object"
+      additionalProperties: false
+      required:
+        - "gateway_id"
+        - "map_id"
+        - "placement_state"
+        - "x_norm"
+        - "y_norm"
+        - "revision"
+        - "updated_at"
+      properties:
+        gateway_id:
+          type: "string"
+          pattern: "^[A-Za-z0-9_-]{1,32}$"
+        map_id:
+          type: "string"
+          pattern: "^[1-9][0-9]{0,18}$"
+        placement_state:
+          "$ref": "#/components/schemas/PlacementState"
+        x_norm:
+          type: "number"
+          minimum: 0.0
+          maximum: 1.0
+          nullable: true
+        y_norm:
+          type: "number"
+          minimum: 0.0
+          maximum: 1.0
+          nullable: true
+        revision:
+          type: "integer"
+          minimum: 1
+        updated_at:
+          type: "string"
+          format: "date-time"
+    NodePlacement:
+      type: "object"
+      additionalProperties: false
+      required:
+        - "gateway_id"
+        - "node_id"
+        - "device_mac"
+        - "map_id"
+        - "placement_state"
+        - "x_norm"
+        - "y_norm"
+        - "zone_id"
+        - "zone_name"
+        - "revision"
+        - "updated_at"
+      properties:
+        gateway_id:
+          type: "string"
+          pattern: "^[A-Za-z0-9_-]{1,32}$"
+        node_id:
+          type: "integer"
+          minimum: 1
+          maximum: 254
+        device_mac:
+          type: "string"
+          pattern: "^[0-9a-f]{12}$"
+        map_id:
+          type: "string"
+          pattern: "^[1-9][0-9]{0,18}$"
+        placement_state:
+          "$ref": "#/components/schemas/PlacementState"
+        x_norm:
+          type: "number"
+          minimum: 0.0
+          maximum: 1.0
+          nullable: true
+        y_norm:
+          type: "number"
+          minimum: 0.0
+          maximum: 1.0
+          nullable: true
+        zone_id:
+          type: "string"
+          pattern: "^[1-9][0-9]{0,18}$"
+          nullable: true
+        zone_name:
+          type: "string"
+          nullable: true
+        revision:
+          type: "integer"
+          minimum: 1
+        updated_at:
+          type: "string"
+          format: "date-time"
+    SpatialMapWorkspace:
+      type: "object"
+      additionalProperties: false
+      required:
+        - "map"
+        - "zones"
+        - "gateway_placements"
+        - "node_placements"
+      properties:
+        map:
+          "$ref": "#/components/schemas/SpatialMap"
+        zones:
+          type: "array"
+          items:
+            "$ref": "#/components/schemas/SpatialZone"
+        gateway_placements:
+          type: "array"
+          items:
+            "$ref": "#/components/schemas/GatewayPlacement"
+        node_placements:
+          type: "array"
+          items:
+            "$ref": "#/components/schemas/NodePlacement"
+    SpatialPlacementsResponse:
+      type: "object"
+      additionalProperties: false
+      required:
+        - "gateway_placements"
+        - "node_placements"
+      properties:
+        gateway_placements:
+          type: "array"
+          items:
+            "$ref": "#/components/schemas/GatewayPlacement"
+        node_placements:
+          type: "array"
+          items:
+            "$ref": "#/components/schemas/NodePlacement"
+    NodePlacementUpsertRequest:
+      type: "object"
+      additionalProperties: false
+      required:
+        - "map_id"
+        - "x_norm"
+        - "y_norm"
+      properties:
+        map_id:
+          type: "string"
+          pattern: "^[1-9][0-9]{0,18}$"
+        x_norm:
+          type: "number"
+          minimum: 0.0
+          maximum: 1.0
+          nullable: true
+        y_norm:
+          type: "number"
+          minimum: 0.0
+          maximum: 1.0
+          nullable: true
+        expected_revision:
+          type: "integer"
+          minimum: 1
+    GatewayPlacementUpsertRequest:
+      type: "object"
+      additionalProperties: false
+      required:
+        - "map_id"
+        - "x_norm"
+        - "y_norm"
+      properties:
+        map_id:
+          type: "string"
+          pattern: "^[1-9][0-9]{0,18}$"
+        x_norm:
+          type: "number"
+          minimum: 0.0
+          maximum: 1.0
+          nullable: true
+        y_norm:
+          type: "number"
+          minimum: 0.0
+          maximum: 1.0
+          nullable: true
+        expected_revision:
+          type: "integer"
+          minimum: 1
+        confirm_relocate_nodes:
+          type: "boolean"
+          default: false
+    PlacementDeleteResponse:
+      type: "object"
+      additionalProperties: false
+      required:
+        - "status"
+      properties:
+        status:
+          type: "string"
+          enum:
+            - "UNASSIGNED"
+        unassigned_nodes:
+          type: "integer"
+          minimum: 0
   responses:
     BadRequest:
       description: "Invalid request payload or parameters"
@@ -1588,7 +2958,19 @@ components:
           schema:
             "$ref": "#/components/schemas/Error"
     Conflict:
-      description: "State conflict or stale version"
+      description: "State conflict, stale revision, or Co-Map relational conflict (see SpatialConflictCode)"
+      content:
+        "application/json":
+          schema:
+            "$ref": "#/components/schemas/Error"
+    PayloadTooLarge:
+      description: "Uploaded floorplan exceeds maximum allowed 15 MiB size"
+      content:
+        "application/json":
+          schema:
+            "$ref": "#/components/schemas/Error"
+    UnsupportedMediaType:
+      description: "Unsupported or forbidden media format (e.g., SVG/XML)"
       content:
         "application/json":
           schema:

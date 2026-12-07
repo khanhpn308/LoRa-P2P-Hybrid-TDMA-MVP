@@ -98,6 +98,7 @@ export type NodeStatus =
 export interface NodeSummary {
   node_id: number; // 1..254
   gateway_id: string;
+  device_mac?: string | null; // 12 lowercase hex chars
   name?: string;
   last_seen_at: string | null;
   last_rssi_dbm: number | null;
@@ -228,6 +229,29 @@ export interface DeviceProvisionResponse {
   status: string;
   created_at: string;
 }
+
+export type DeviceJoinRequestStatus = "PENDING" | "APPROVED" | "REJECTED";
+
+export interface DeviceJoinRequestDTO {
+  id: number;
+  device_mac: string;
+  gateway_id: string;
+  rssi: number;
+  snr: number;
+  status: DeviceJoinRequestStatus;
+  assigned_node_id?: number | null;
+  map_id?: string | null;
+  map_assignment_warning?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ApproveRequestDTO {
+  node_id?: number;
+  map_id?: string | null;
+}
+
+export type ApproveJoinRequestResponse = DeviceJoinRequestDTO;
 
 export interface AcknowledgeAlertRequest {
   acknowledged_by?: string;
