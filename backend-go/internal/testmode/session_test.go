@@ -856,3 +856,186 @@ func TestSessionTracker_Stop_ConcurrentRecordSnapshotAndStop(t *testing.T) {
 		t.Errorf("final received_packets (%d) != accepted count (%d)", finalSnap.Nodes[0].ReceivedPackets, recordedCount.Load())
 	}
 }
+
+func TestEventRefDedupKey(t *testing.T) {
+	t.Run("valid keys are deterministic and distinct across gateway, node, eventRef, and fallback eventID", func(t *testing.T) {
+		k1 := testmode.EventRefDedupKey("gw-1", 10, 1001)
+		if k1 != "ref/gw-1/10/1001" {
+			t.Fatalf("EventRefDedupKey(gw-1, 10, 1001) = %q, want %q", k1, "ref/gw-1/10/1001")
+		}
+		kMax := testmode.EventRefDedupKey("gw01", 254, math.MaxUint32)
+		wantMax := fmt.Sprintf("ref/gw01/254/%d", uint32(math.MaxUint32))
+		if kMax != wantMax {
+			t.Fatalf("EventRefDedupKey(gw01, 254, MaxUint32) = %q, want %q", kMax, wantMax)
+		}
+
+		// Distinct across gateway, node, and eventRef
+		kOtherGW := testmode.EventRefDedupKey("gw-2", 10, 1001)
+		kOtherNode := testmode.EventRefDedupKey("gw-1", 11, 1001)
+		kOtherRef := testmode.EventRefDedupKey("gw-1", 10, 1002)
+		if k1 == kOtherGW || k1 == kOtherNode || k1 == kOtherRef {
+			t.Fatalf("keys must be distinct: k1=%q otherGW=%q otherNode=%q otherRef=%q", k1, kOtherGW, kOtherNode, kOtherRef)
+		}
+
+		// Cannot collide with fallback gw:epoch:seq keys even for adversarial gateway IDs
+		kEventRefGW := testmode.EventRefDedupKey("event_ref", 1, 1)
+		fallbackEventRefGW := "event_ref:1:1"
+		if kEventRefGW == "" || kEventRefGW == fallbackEventRefGW {
+			t.Fatalf("key %q must not be empty or collide with fallback %q", kEventRefGW, fallbackEventRefGW)
+		}
+		kRefGW := testmode.EventRefDedupKey("ref", 1, 1)
+		fallbackRefGW := "ref:1:1"
+		if kRefGW == "" || kRefGW == fallbackRefGW {
+			t.Fatalf("key %q must not be empty or collide with fallback %q", kRefGW, fallbackRefGW)
+		}
+	})
+
+	t.Run("invalid inputs return empty key", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			gatewayID string
+			nodeID    int
+			eventRef  uint32
+		}{
+			{name: "zero event_ref", gatewayID: "gw-1", nodeID: 10, eventRef: 0},
+			{name: "empty gateway_id", gatewayID: "", nodeID: 10, eventRef: 1},
+			{name: "slash in gateway_id", gatewayID: "gw/1", nodeID: 10, eventRef: 1},
+			{name: "wildcard in gateway_id", gatewayID: "gw+", nodeID: 10, eventRef: 1},
+			{name: "gateway_id too long", gatewayID: "abcdefghijklmnopqrstuvwxyz0123456", nodeID: 10, eventRef: 1},
+			{name: "node_id zero", gatewayID: "gw-1", nodeID: 0, eventRef: 1},
+			{name: "node_id negative", gatewayID: "gw-1", nodeID: -1, eventRef: 1},
+			{name: "node_id 255", gatewayID: "gw-1", nodeID: 255, eventRef: 1},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := testmode.EventRefDedupKey(tc.gatewayID, tc.nodeID, tc.eventRef); got != "" {
+					t.Errorf("EventRefDedupKey(%q, %d, %d) = %q, want empty string", tc.gatewayID, tc.nodeID, tc.eventRef, got)
+				}
+			})
+		}
+	})
+}
+
+func TestSessionTracker_RecordPacketWithEventRef(t *testing.T) {
+	t0 := time.Date(2026, 12, 7, 16, 0, 0, 0, time.UTC)
+	clk := newFakeClock(t0)
+	tracker := testmode.NewSessionTracker(testmode.WithClock(clk.Now))
+
+	if _, err := tracker.StartWithPublish(context.Background(), []testmode.NodeTarget{
+		{GatewayID: "gw-1", NodeID: 10},
+		{GatewayID: "gw-1", NodeID: 20},
+		{GatewayID: "gw-2", NodeID: 10},
+	}, func(context.Context, []string) error { return nil }); err != nil {
+		t.Fatalf("StartWithPublish failed: %v", err)
+	}
+
+	// 1. Same (gw, node, eventRef) with different fallbackEventKey (ARQ retransmission with new event_seq) -> counted once, RF unskewed
+	if !tracker.RecordPacketWithEventRef("gw-1", 10, 1001, "gw-1:ep1:1", floatPtr(-80.0), floatPtr(9.0), t0.Add(1*time.Second)) {
+		t.Fatal("first delivery of eventRef=1001 for (gw-1, 10) must be accepted")
+	}
+	if tracker.RecordPacketWithEventRef("gw-1", 10, 1001, "gw-1:ep1:2", floatPtr(-20.0), floatPtr(25.0), t0.Add(2*time.Second)) {
+		t.Fatal("duplicate eventRef=1001 with different fallbackEventKey must be rejected")
+	}
+	if tracker.RecordPacketWithEventRef("gw-1", 10, 1001, "", floatPtr(-10.0), floatPtr(30.0), t0.Add(3*time.Second)) {
+		t.Fatal("duplicate eventRef=1001 with empty fallbackEventKey must be rejected")
+	}
+
+	// 2. Distinct eventRef for same node -> counted; MaxUint32 boundary -> counted once then deduped
+	if !tracker.RecordPacketWithEventRef("gw-1", 10, 1002, "gw-1:ep1:3", floatPtr(-90.0), floatPtr(7.0), t0.Add(4*time.Second)) {
+		t.Fatal("distinct eventRef=1002 for (gw-1, 10) must be accepted")
+	}
+	if !tracker.RecordPacketWithEventRef("gw-1", 10, math.MaxUint32, "gw-1:ep1:4", floatPtr(-70.0), floatPtr(8.0), t0.Add(5*time.Second)) {
+		t.Fatal("eventRef=MaxUint32 for (gw-1, 10) must be accepted")
+	}
+	if tracker.RecordPacketWithEventRef("gw-1", 10, math.MaxUint32, "gw-1:ep1:5", floatPtr(-30.0), floatPtr(20.0), t0.Add(6*time.Second)) {
+		t.Fatal("duplicate eventRef=MaxUint32 for (gw-1, 10) must be rejected")
+	}
+
+	// 3. Same eventRef=1001 across different node_id on same gateway AND same node_id on different gateway -> independent
+	if !tracker.RecordPacketWithEventRef("gw-1", 20, 1001, "gw-1:ep1:6", floatPtr(-85.0), floatPtr(6.5), t0.Add(7*time.Second)) {
+		t.Fatal("same eventRef=1001 on different node (gw-1, 20) must be accepted")
+	}
+	if !tracker.RecordPacketWithEventRef("gw-2", 10, 1001, "gw-2:ep1:1", floatPtr(-75.0), floatPtr(10.5), t0.Add(8*time.Second)) {
+		t.Fatal("same eventRef=1001 on different gateway (gw-2, 10) must be accepted")
+	}
+
+	// 4. eventRef == 0 with non-empty fallbackEventKey -> deduplicates by fallbackEventKey
+	if !tracker.RecordPacketWithEventRef("gw-1", 20, 0, "gw-1:ep1:fallback-1", floatPtr(-95.0), floatPtr(5.5), t0.Add(9*time.Second)) {
+		t.Fatal("eventRef=0 with fresh fallbackEventKey must be accepted")
+	}
+	if tracker.RecordPacketWithEventRef("gw-1", 20, 0, "gw-1:ep1:fallback-1", floatPtr(-10.0), floatPtr(30.0), t0.Add(10*time.Second)) {
+		t.Fatal("eventRef=0 with duplicate fallbackEventKey must be rejected")
+	}
+
+	// 5. eventRef == 0 with empty fallbackEventKey -> counted without dedup
+	if !tracker.RecordPacketWithEventRef("gw-2", 10, 0, "", floatPtr(-85.0), floatPtr(9.5), t0.Add(11*time.Second)) {
+		t.Fatal("first unkeyed packet with eventRef=0 must be accepted")
+	}
+	if !tracker.RecordPacketWithEventRef("gw-2", 10, 0, "", floatPtr(-65.0), floatPtr(11.5), t0.Add(12*time.Second)) {
+		t.Fatal("second unkeyed packet with eventRef=0 must also be accepted")
+	}
+
+	// 6. Invalid gateway_id with non-zero eventRef fails closed
+	if tracker.RecordPacketWithEventRef("gw/1", 10, 1001, "", floatPtr(-70.0), floatPtr(8.0), t0.Add(13*time.Second)) {
+		t.Fatal("invalid gateway_id with eventRef > 0 must be rejected")
+	}
+
+	snap1 := tracker.Snapshot()
+	// Node (gw-1, 10): 3 packets, avg RSSI = (-80 + -90 + -70) / 3 = -80.0, avg SNR = (9 + 7 + 8) / 3 = 8.0
+	n10 := snap1.Nodes[0]
+	if n10.ReceivedPackets != 3 {
+		t.Errorf("(gw-1, 10): received_packets = %d, want 3", n10.ReceivedPackets)
+	}
+	if n10.AvgRSSIDbm == nil || *n10.AvgRSSIDbm != -80.0 {
+		t.Errorf("(gw-1, 10): avg_rssi_dbm = %v, want -80.0", n10.AvgRSSIDbm)
+	}
+	if n10.AvgSNRDb == nil || *n10.AvgSNRDb != 8.0 {
+		t.Errorf("(gw-1, 10): avg_snr_db = %v, want 8.0", n10.AvgSNRDb)
+	}
+
+	// Node (gw-1, 20): 2 packets, avg RSSI = (-85 + -95) / 2 = -90.0, avg SNR = (6.5 + 5.5) / 2 = 6.0
+	n20 := snap1.Nodes[1]
+	if n20.ReceivedPackets != 2 {
+		t.Errorf("(gw-1, 20): received_packets = %d, want 2", n20.ReceivedPackets)
+	}
+	if n20.AvgRSSIDbm == nil || *n20.AvgRSSIDbm != -90.0 {
+		t.Errorf("(gw-1, 20): avg_rssi_dbm = %v, want -90.0", n20.AvgRSSIDbm)
+	}
+	if n20.AvgSNRDb == nil || *n20.AvgSNRDb != 6.0 {
+		t.Errorf("(gw-1, 20): avg_snr_db = %v, want 6.0", n20.AvgSNRDb)
+	}
+
+	// Node (gw-2, 10): 3 packets, avg RSSI = (-75 + -85 + -65) / 3 = -75.0, avg SNR = (10.5 + 9.5 + 11.5) / 3 = 10.5
+	gw2n10 := snap1.Nodes[2]
+	if gw2n10.ReceivedPackets != 3 {
+		t.Errorf("(gw-2, 10): received_packets = %d, want 3", gw2n10.ReceivedPackets)
+	}
+	if gw2n10.AvgRSSIDbm == nil || *gw2n10.AvgRSSIDbm != -75.0 {
+		t.Errorf("(gw-2, 10): avg_rssi_dbm = %v, want -75.0", gw2n10.AvgRSSIDbm)
+	}
+	if gw2n10.AvgSNRDb == nil || *gw2n10.AvgSNRDb != 10.5 {
+		t.Errorf("(gw-2, 10): avg_snr_db = %v, want 10.5", gw2n10.AvgSNRDb)
+	}
+
+	// 7. Session restart resets dedup cache so same eventRef=1001 is accepted again
+	clk.Advance(time.Duration(testmode.SessionDurationSeconds) * time.Second)
+	t1 := clk.Now()
+	if _, err := tracker.StartWithPublish(context.Background(), []testmode.NodeTarget{
+		{GatewayID: "gw-1", NodeID: 10},
+	}, func(context.Context, []string) error { return nil }); err != nil {
+		t.Fatalf("second StartWithPublish failed: %v", err)
+	}
+	if !tracker.RecordPacketWithEventRef("gw-1", 10, 1001, "gw-1:ep2:1", floatPtr(-72.0), floatPtr(11.0), t1.Add(time.Second)) {
+		t.Fatal("same eventRef=1001 must be accepted in a newly started session")
+	}
+	snap2 := tracker.Snapshot()
+	if snap2.Nodes[0].ReceivedPackets != 1 {
+		t.Errorf("new session received_packets = %d, want 1", snap2.Nodes[0].ReceivedPackets)
+	}
+	if snap2.Nodes[0].AvgRSSIDbm == nil || *snap2.Nodes[0].AvgRSSIDbm != -72.0 {
+		t.Errorf("new session avg_rssi_dbm = %v, want -72.0", snap2.Nodes[0].AvgRSSIDbm)
+	}
+	if snap2.Nodes[0].AvgSNRDb == nil || *snap2.Nodes[0].AvgSNRDb != 11.0 {
+		t.Errorf("new session avg_snr_db = %v, want 11.0", snap2.Nodes[0].AvgSNRDb)
+	}
+}
