@@ -29,6 +29,8 @@
 #include "lora_mac_crypto.h"
 #include "sx1276_driver.h"
 
+extern void gateway_radio_bridge_test_set_downlink_counter(uint32_t value);
+
 /* =========================================================================
  * Mock state for deterministic verification
  * ========================================================================= */
@@ -45,6 +47,9 @@ typedef struct {
     uint32_t  join_ready_calls;
 
     esp_err_t key_lookup_ret;
+    uint8_t   active_session_sel;
+    bool      revoked_node;
+    gateway_revoked_node_info_t revoked_info;
     esp_err_t decrypt_ret;
     esp_err_t deser_ret;
 
@@ -334,13 +339,13 @@ void gateway_session_mgr_clear_revocation(uint8_t node_id)
 bool gateway_session_mgr_is_node_revoked(uint8_t node_id)
 {
     (void)node_id;
-    return false;
+    return s_mock.revoked_node;
 }
 
 gateway_revoked_node_info_t *gateway_session_mgr_get_revoked_info(uint8_t node_id)
 {
     (void)node_id;
-    return NULL;
+    return s_mock.revoked_node ? &s_mock.revoked_info : NULL;
 }
 
 esp_err_t hal_session_key_lookup(uint8_t node_id,
@@ -353,7 +358,7 @@ esp_err_t hal_session_key_lookup(uint8_t node_id,
         return s_mock.key_lookup_ret;
     }
     if (out_session_sel != NULL) {
-        *out_session_sel = 0U;
+        *out_session_sel = s_mock.active_session_sel;
     }
     if (out_k_session_up != NULL) {
         memset(out_k_session_up, (int)(0x10U + (node_id & 0x0FU)), 16U);
@@ -464,11 +469,18 @@ esp_err_t lora_mac_v2_down_revoke_serialize(const lora_mac_v2_down_revoke_t *rev
                                             size_t buf_size,
                                             size_t *out_written)
 {
-    (void)revoke;
-    (void)out_buf;
-    (void)buf_size;
+    if (revoke == NULL || out_buf == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (buf_size < 4U) {
+        return ESP_ERR_NO_MEM;
+    }
+    out_buf[0] = (uint8_t)((revoke->revoke_reason >> 24) & 0xFFU);
+    out_buf[1] = (uint8_t)((revoke->revoke_reason >> 16) & 0xFFU);
+    out_buf[2] = (uint8_t)((revoke->revoke_reason >> 8) & 0xFFU);
+    out_buf[3] = (uint8_t)(revoke->revoke_reason & 0xFFU);
     if (out_written != NULL) {
-        *out_written = 0U;
+        *out_written = 4U;
     }
     return ESP_OK;
 }
@@ -533,10 +545,11 @@ esp_err_t lora_mac_crypto_encrypt_down_revoke(const uint8_t *k_session_dl,
     (void)nonce;
     (void)aad;
     (void)aad_len;
-    (void)plaintext;
-    (void)pt_len;
-    (void)out_ciphertext;
-    (void)out_tag;
+    if (plaintext == NULL || out_ciphertext == NULL || out_tag == NULL || pt_len != 4U) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    memcpy(out_ciphertext, plaintext, pt_len);
+    memset(out_tag, 0xDD, LORA_MAC_V2_CCM_TAG_LEN);
     return ESP_OK;
 }
 
@@ -655,6 +668,20 @@ static sx1276_rx_frame_t build_up_event_frame(uint8_t node_id,
     frame.snr_db_quarter = 36;
     frame.channel_idx = 0U;
     frame.timestamp_us = 345678ULL;
+    return frame;
+}
+
+static sx1276_rx_frame_t build_heartbeat_ack_frame(uint8_t node_id)
+{
+    sx1276_rx_frame_t frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.length = 8U;
+    frame.payload[0] = LORA_MAC_V2_TYPE_UP_HEARTBEAT_ACK;
+    frame.payload[1] = node_id;
+    frame.rssi_dbm = -75;
+    frame.snr_db_quarter = 24;
+    frame.channel_idx = 0U;
+    frame.timestamp_us = 456789ULL;
     return frame;
 }
 
@@ -841,7 +868,7 @@ static void test_up_event_arq_retries_deduplicated_but_reack_sent(void)
     uint32_t ack_fc_2 = s_mock.last_ack_frame_counter;
     assert(ack_fc_2 > ack_fc_1);
 
-    /* Retry 2: same event_ref with incremented frame_counter */
+    /* Retry 2: same event_ref with incremented frame_counter advances stored fc to 101 */
     sx1276_rx_frame_t retry_same_ref = build_up_event_frame(7U, 0U, 101U, 500U, 1700000000U, 2U, 420);
     err = process_radio_frame(&retry_same_ref);
     assert(err == ESP_OK);
@@ -854,13 +881,45 @@ static void test_up_event_arq_retries_deduplicated_but_reack_sent(void)
     uint32_t ack_fc_3 = s_mock.last_ack_frame_counter;
     assert(ack_fc_3 > ack_fc_2);
 
-    /* Retry 3: same frame_counter with different event_ref */
-    sx1276_rx_frame_t retry_same_fc = build_up_event_frame(7U, 0U, 100U, 501U, 1700000001U, 2U, 421);
-    err = process_radio_frame(&retry_same_fc);
-    assert(err == ESP_OK);
+    /* Replay 1: stale (fc=100, ref=500) after fc advanced to 101 must be rejected with zero side effects */
+    sx1276_rx_frame_t replay_stale_fc = build_up_event_frame(7U, 0U, 100U, 500U, 1700000000U, 2U, 420);
+    err = process_radio_frame(&replay_stale_fc);
+    assert(err == ESP_ERR_INVALID_STATE);
     assert(s_mock.wal_push_calls == 1U);
     assert(s_mock.publish_event_calls == 1U);
     assert(s_mock.rf_metrics_calls == 1U);
+    assert(s_mock.liveness_event_calls == 3U);
+    assert(s_mock.tx_calls == 3U);
+
+    /* Replay 2: older (fc=99, ref=499) must be rejected with zero side effects */
+    sx1276_rx_frame_t replay_older = build_up_event_frame(7U, 0U, 99U, 499U, 1699999999U, 2U, 419);
+    err = process_radio_frame(&replay_older);
+    assert(err == ESP_ERR_INVALID_STATE);
+    assert(s_mock.wal_push_calls == 1U);
+    assert(s_mock.publish_event_calls == 1U);
+    assert(s_mock.rf_metrics_calls == 1U);
+    assert(s_mock.liveness_event_calls == 3U);
+    assert(s_mock.tx_calls == 3U);
+
+    /* Replay 3: reused fc=101 with DIFFERENT ref=501 must be rejected (never ACK unpersisted event_ref) */
+    sx1276_rx_frame_t replay_same_fc_diff_ref = build_up_event_frame(7U, 0U, 101U, 501U, 1700000001U, 2U, 421);
+    err = process_radio_frame(&replay_same_fc_diff_ref);
+    assert(err == ESP_ERR_INVALID_STATE);
+    assert(s_mock.wal_push_calls == 1U);
+    assert(s_mock.publish_event_calls == 1U);
+    assert(s_mock.rf_metrics_calls == 1U);
+    assert(s_mock.liveness_event_calls == 3U);
+    assert(s_mock.tx_calls == 3U);
+
+    /* Next fresh event (fc=102, ref=501) after rejections succeeds, proving dedup state remained intact */
+    sx1276_rx_frame_t fresh_next = build_up_event_frame(7U, 0U, 102U, 501U, 1700000002U, 2U, 421);
+    err = process_radio_frame(&fresh_next);
+    assert(err == ESP_OK);
+    assert(s_mock.wal_push_calls == 2U);
+    assert(s_mock.last_wal_event.frame_counter == 102U);
+    assert(s_mock.last_wal_event.event_ref == 501U);
+    assert(s_mock.publish_event_calls == 2U);
+    assert(s_mock.rf_metrics_calls == 2U);
     assert(s_mock.liveness_event_calls == 4U);
     assert(s_mock.tx_calls == 4U);
     assert(s_mock.last_ack_event_ref == 501U);
@@ -890,7 +949,8 @@ static void test_up_event_new_event_different_node_boundaries_and_session_sel(vo
     assert(s_mock.last_ack_event_ref == 501U);
     assert(s_mock.tx_calls == 2U);
 
-    /* Different session_sel on same node with same (fc, ref) is accepted */
+    /* Different session_sel on same node with same (fc, ref) is accepted when active_session_sel matches */
+    s_mock.active_session_sel = 1U;
     sx1276_rx_frame_t ev_sess = build_up_event_frame(7U, 1U, 101U, 501U, 1700000002U, 1U, 110);
     err = process_radio_frame(&ev_sess);
     assert(err == ESP_OK);
@@ -1060,6 +1120,113 @@ static void test_up_event_invalid_node_id_bounds_rejected(void)
     printf("PASSED\n");
 }
 
+static void test_up_event_session_sel_bounds_and_mismatch_rejected(void)
+{
+    printf("Running test_up_event_session_sel_bounds_and_mismatch_rejected ... ");
+    const uint8_t bad_sessions[2] = {2U, 255U};
+
+    for (size_t i = 0; i < 2U; i++) {
+        reset_mock_state();
+        sx1276_rx_frame_t ev = build_up_event_frame(7U, bad_sessions[i], 10U, 100U, 1700000031U, 1U, 50);
+        esp_err_t err = process_radio_frame(&ev);
+        assert(err == ESP_ERR_INVALID_ARG);
+        assert(s_mock.wal_push_calls == 0U);
+        assert(s_mock.publish_event_calls == 0U);
+        assert(s_mock.rf_metrics_calls == 0U);
+        assert(s_mock.liveness_event_calls == 0U);
+        assert(s_mock.tx_calls == 0U);
+    }
+
+    /* Valid hdr.session_sel=1 mismatched against active_session_sel=0 must fail closed */
+    reset_mock_state();
+    s_mock.active_session_sel = 0U;
+    sx1276_rx_frame_t ev_mismatch_1 = build_up_event_frame(7U, 1U, 10U, 100U, 1700000032U, 1U, 50);
+    esp_err_t err = process_radio_frame(&ev_mismatch_1);
+    assert(err == ESP_ERR_INVALID_STATE);
+    assert(s_mock.wal_push_calls == 0U);
+    assert(s_mock.publish_event_calls == 0U);
+    assert(s_mock.rf_metrics_calls == 0U);
+    assert(s_mock.liveness_event_calls == 0U);
+    assert(s_mock.tx_calls == 0U);
+
+    /* Valid hdr.session_sel=0 mismatched against active_session_sel=1 must fail closed */
+    reset_mock_state();
+    s_mock.active_session_sel = 1U;
+    sx1276_rx_frame_t ev_mismatch_0 = build_up_event_frame(7U, 0U, 10U, 100U, 1700000033U, 1U, 50);
+    err = process_radio_frame(&ev_mismatch_0);
+    assert(err == ESP_ERR_INVALID_STATE);
+    assert(s_mock.wal_push_calls == 0U);
+    assert(s_mock.publish_event_calls == 0U);
+    assert(s_mock.rf_metrics_calls == 0U);
+    assert(s_mock.liveness_event_calls == 0U);
+    assert(s_mock.tx_calls == 0U);
+    printf("PASSED\n");
+}
+
+static void test_up_event_downlink_counter_exhaustion_and_tx_error(void)
+{
+    printf("Running test_up_event_downlink_counter_exhaustion_and_tx_error ... ");
+
+    /* TX error propagation on DOWN_EVENT_ACK */
+    reset_mock_state();
+    s_mock.tx_ret = ESP_ERR_TIMEOUT;
+    sx1276_rx_frame_t ev_tx_err = build_up_event_frame(9U, 0U, 20U, 200U, 1700000040U, 1U, 10);
+    esp_err_t err = process_radio_frame(&ev_tx_err);
+    assert(err == ESP_ERR_TIMEOUT);
+    assert(s_mock.tx_calls == 1U);
+
+    /* Downlink counter exhaustion (UINT32_MAX) fails closed on DOWN_EVENT_ACK with zero TX */
+    reset_mock_state();
+    gateway_radio_bridge_test_set_downlink_counter(UINT32_MAX);
+    sx1276_rx_frame_t ev_exhaust = build_up_event_frame(9U, 0U, 21U, 201U, 1700000041U, 1U, 11);
+    err = process_radio_frame(&ev_exhaust);
+    assert(err == ESP_ERR_INVALID_STATE);
+    assert(s_mock.tx_calls == 0U);
+
+    /* Downlink counter exhaustion (UINT32_MAX) fails closed on DOWN_REVOKE (UP_EVENT & UP_HEARTBEAT_ACK) */
+    s_mock.revoked_node = true;
+    s_mock.revoked_info.revoked = true;
+    s_mock.revoked_info.has_key = true;
+    memset(s_mock.revoked_info.k_session_dl, 0x33, sizeof(s_mock.revoked_info.k_session_dl));
+    memcpy(s_mock.revoked_info.nonce_prefix, DEFAULT_NONCE_PREFIX, sizeof(s_mock.revoked_info.nonce_prefix));
+
+    sx1276_rx_frame_t rev_ev = build_up_event_frame(9U, 0U, 22U, 202U, 1700000042U, 1U, 12);
+    err = process_radio_frame(&rev_ev);
+    assert(err == ESP_ERR_INVALID_STATE);
+    assert(s_mock.tx_calls == 0U);
+
+    sx1276_rx_frame_t rev_hb = build_heartbeat_ack_frame(9U);
+    err = process_radio_frame(&rev_hb);
+    assert(err == ESP_ERR_INVALID_STATE);
+    assert(s_mock.tx_calls == 0U);
+
+    /* Restore downlink counter and verify DOWN_REVOKE and normal DOWN_EVENT_ACK resume cleanly */
+    gateway_radio_bridge_test_set_downlink_counter(10U);
+    err = process_radio_frame(&rev_ev);
+    assert(err == ESP_OK);
+    assert(s_mock.tx_calls == 1U);
+    assert(s_mock.last_tx_len == LORA_MAC_V2_LEN_DOWN_REVOKE);
+    assert(s_mock.last_tx_buf[0] == LORA_MAC_V2_TYPE_DOWN_REVOKE);
+    assert(s_mock.last_tx_buf[6] == 11U);
+
+    err = process_radio_frame(&rev_hb);
+    assert(err == ESP_OK);
+    assert(s_mock.tx_calls == 2U);
+    assert(s_mock.last_tx_len == LORA_MAC_V2_LEN_DOWN_REVOKE);
+    assert(s_mock.last_tx_buf[0] == LORA_MAC_V2_TYPE_DOWN_REVOKE);
+    assert(s_mock.last_tx_buf[6] == 12U);
+
+    s_mock.revoked_node = false;
+    sx1276_rx_frame_t ev_resume = build_up_event_frame(9U, 0U, 23U, 203U, 1700000043U, 1U, 13);
+    err = process_radio_frame(&ev_resume);
+    assert(err == ESP_OK);
+    assert(s_mock.tx_calls == 3U);
+    assert(s_mock.last_tx_len == LORA_MAC_V2_LEN_DOWN_EVENT_ACK);
+    assert(s_mock.last_ack_event_ref == 203U);
+    assert(s_mock.last_ack_frame_counter == 13U);
+    printf("PASSED\n");
+}
+
 int main(void)
 {
     test_up_join_key_conf_valid_publishes_handshake_done();
@@ -1074,6 +1241,8 @@ int main(void)
     test_up_event_dedup_cleared_on_join_ready_and_init_reset();
     test_up_event_mic_and_deser_failure_do_not_mutate_dedup();
     test_up_event_invalid_node_id_bounds_rejected();
+    test_up_event_session_sel_bounds_and_mismatch_rejected();
+    test_up_event_downlink_counter_exhaustion_and_tx_error();
 
     printf("All Gateway Radio Bridge unit tests PASSED successfully!\n");
     return 0;

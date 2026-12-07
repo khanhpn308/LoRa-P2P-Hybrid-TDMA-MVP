@@ -21,6 +21,13 @@ static const char *TAG = "gateway_master";
 #define GATEWAY_UP_EVENT_DEDUP_MIN_NODE_ID (1U)
 #define GATEWAY_UP_EVENT_DEDUP_MAX_NODE_ID (254U)
 #define GATEWAY_UP_EVENT_DEDUP_SLOTS       (254U)
+#define GATEWAY_UP_EVENT_MAX_SESSION_SEL   (1U)
+
+typedef enum {
+    GATEWAY_UP_EVENT_DEDUP_FRESH = 0,
+    GATEWAY_UP_EVENT_DEDUP_ARQ_RETRY,
+    GATEWAY_UP_EVENT_DEDUP_REPLAY_REJECT,
+} gateway_up_event_dedup_status_t;
 
 typedef struct {
     bool     valid;
@@ -52,19 +59,28 @@ static void gateway_up_event_dedup_clear_node(uint8_t node_id)
     memset(&s_up_event_dedup[node_id - 1U], 0, sizeof(s_up_event_dedup[0]));
 }
 
-static bool gateway_up_event_is_duplicate(uint8_t node_id,
-                                          uint8_t session_sel,
-                                          uint32_t frame_counter,
-                                          uint32_t event_ref)
+static gateway_up_event_dedup_status_t gateway_up_event_dedup_classify(uint8_t node_id,
+                                                                       uint8_t session_sel,
+                                                                       uint32_t frame_counter,
+                                                                       uint32_t event_ref)
 {
     if (node_id < GATEWAY_UP_EVENT_DEDUP_MIN_NODE_ID || node_id > GATEWAY_UP_EVENT_DEDUP_MAX_NODE_ID) {
-        return false;
+        return GATEWAY_UP_EVENT_DEDUP_REPLAY_REJECT;
     }
     const gateway_up_event_dedup_t *slot = &s_up_event_dedup[node_id - 1U];
     if (!slot->valid || slot->session_sel != session_sel) {
-        return false;
+        return GATEWAY_UP_EVENT_DEDUP_FRESH;
     }
-    return (slot->last_frame_counter == frame_counter) || (slot->last_event_ref == event_ref);
+    if (frame_counter < slot->last_frame_counter) {
+        return GATEWAY_UP_EVENT_DEDUP_REPLAY_REJECT;
+    }
+    if (event_ref == slot->last_event_ref) {
+        return GATEWAY_UP_EVENT_DEDUP_ARQ_RETRY;
+    }
+    if (frame_counter > slot->last_frame_counter) {
+        return GATEWAY_UP_EVENT_DEDUP_FRESH;
+    }
+    return GATEWAY_UP_EVENT_DEDUP_REPLAY_REJECT;
 }
 
 static void gateway_up_event_dedup_record(uint8_t node_id,
@@ -140,7 +156,7 @@ static esp_err_t send_down_event_ack(uint8_t node_id,
                                                          ack_packet, LORA_MAC_V2_HEADER_LEN,
                                                          ack_pt, sizeof(ack_pt),
                                                          &ack_packet[LORA_MAC_V2_HEADER_LEN],
-                                                         &ack_packet[11]);
+                                                         &ack_packet[LORA_MAC_V2_HEADER_LEN + sizeof(ack_pt)]);
     if (enc_err != ESP_OK) {
         ESP_LOGE(TAG, "[EVENT ACK TX] Failed to encrypt DOWN_EVENT_ACK for Node #%u: %s",
                  node_id, esp_err_to_name(enc_err));
@@ -157,6 +173,96 @@ static esp_err_t send_down_event_ack(uint8_t node_id,
     }
     return tx_ack_err;
 }
+
+static esp_err_t send_down_revoke(uint8_t node_id,
+                                  uint8_t session_sel,
+                                  const gateway_revoked_node_info_t *rev_info,
+                                  const char *log_prefix)
+{
+    const char *prefix = (log_prefix != NULL) ? log_prefix : "[REVOKE TX]";
+    (void)prefix;
+    if (rev_info == NULL) {
+        ESP_LOGW(TAG, "%s Missing revoked key material for Node #%u; skipping DOWN_REVOKE",
+                 prefix, node_id);
+        return ESP_ERR_NOT_FOUND;
+    }
+    if (s_downlink_frame_counter == UINT32_MAX) {
+        ESP_LOGE(TAG, "%s Downlink frame counter exhausted; blocking DOWN_REVOKE for Node #%u",
+                 prefix, node_id);
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(20));
+
+    uint8_t revoke_packet[LORA_MAC_V2_LEN_DOWN_REVOKE];
+    lora_mac_v2_header_t rev_hdr = {
+        .ver_type = LORA_MAC_V2_TYPE_DOWN_REVOKE,
+        .node_id = node_id,
+        .session_sel = session_sel,
+        .frame_counter = ++s_downlink_frame_counter,
+    };
+    size_t rev_hdr_written = 0U;
+    esp_err_t enc_hdr_err = lora_mac_v2_header_encode(&rev_hdr, revoke_packet, sizeof(revoke_packet), &rev_hdr_written);
+    if (enc_hdr_err != ESP_OK || rev_hdr_written != LORA_MAC_V2_HEADER_LEN) {
+        ESP_LOGE(TAG, "%s Failed to encode DOWN_REVOKE header for Node #%u: %s",
+                 prefix, node_id, esp_err_to_name(enc_hdr_err));
+        return (enc_hdr_err != ESP_OK) ? enc_hdr_err : ESP_ERR_INVALID_SIZE;
+    }
+
+    lora_mac_v2_down_revoke_t rev_payload = {
+        .revoke_reason = 0x01U,
+    };
+    uint8_t rev_pt[4];
+    size_t pt_written = 0U;
+    esp_err_t ser_err = lora_mac_v2_down_revoke_serialize(&rev_payload, rev_pt, sizeof(rev_pt), &pt_written);
+    if (ser_err != ESP_OK || pt_written != sizeof(rev_pt)) {
+        ESP_LOGE(TAG, "%s Failed to serialize DOWN_REVOKE for Node #%u: %s",
+                 prefix, node_id, esp_err_to_name(ser_err));
+        return (ser_err != ESP_OK) ? ser_err : ESP_ERR_INVALID_SIZE;
+    }
+
+    uint8_t dl_nonce[LORA_MAC_V2_CCM_NONCE_LEN];
+    esp_err_t nonce_err = lora_mac_v2_build_nonce(rev_info->nonce_prefix,
+                                                  LORA_MAC_V2_DIR_DOWNLINK,
+                                                  rev_hdr.frame_counter,
+                                                  dl_nonce);
+    if (nonce_err != ESP_OK) {
+        ESP_LOGE(TAG, "%s Failed to build downlink nonce for Node #%u: %s",
+                 prefix, node_id, esp_err_to_name(nonce_err));
+        return nonce_err;
+    }
+
+    esp_err_t enc_err = lora_mac_crypto_encrypt_down_revoke(
+        rev_info->k_session_dl,
+        dl_nonce,
+        revoke_packet, LORA_MAC_V2_HEADER_LEN,
+        rev_pt, sizeof(rev_pt),
+        &revoke_packet[LORA_MAC_V2_HEADER_LEN],
+        &revoke_packet[LORA_MAC_V2_HEADER_LEN + sizeof(rev_pt)]);
+    if (enc_err != ESP_OK) {
+        ESP_LOGE(TAG, "%s Failed to encrypt DOWN_REVOKE for Node #%u: %s",
+                 prefix, node_id, esp_err_to_name(enc_err));
+        return enc_err;
+    }
+
+    ESP_LOGI(TAG, "%s Sending DOWN_REVOKE (%uB) to Node #%u...",
+             prefix, (unsigned int)sizeof(revoke_packet), node_id);
+    esp_err_t tx_err = sx1276_tx(revoke_packet, (uint8_t)sizeof(revoke_packet), pdMS_TO_TICKS(100));
+    if (tx_err == ESP_OK) {
+        ESP_LOGI(TAG, "%s DOWN_REVOKE transmitted successfully to Node #%u", prefix, node_id);
+    } else {
+        ESP_LOGE(TAG, "%s Failed to transmit DOWN_REVOKE: %s", prefix, esp_err_to_name(tx_err));
+    }
+    return tx_err;
+}
+
+#ifndef ESP_PLATFORM
+void gateway_radio_bridge_test_set_downlink_counter(uint32_t value);
+void gateway_radio_bridge_test_set_downlink_counter(uint32_t value)
+{
+    s_downlink_frame_counter = value;
+}
+#endif
 
 esp_err_t gateway_radio_bridge_init(const gateway_radio_bridge_config_t *cfg)
 {
@@ -343,65 +449,33 @@ esp_err_t process_radio_frame(const sx1276_rx_frame_t *frame)
                     ESP_LOGW(TAG, "[EVENT RX] Invalid UP_EVENT node_id=%u", hdr.node_id);
                     return ESP_ERR_INVALID_ARG;
                 }
+                if (hdr.session_sel > GATEWAY_UP_EVENT_MAX_SESSION_SEL) {
+                    ESP_LOGW(TAG, "[EVENT RX] Invalid UP_EVENT session_sel=%u for Node #%u",
+                             hdr.session_sel, hdr.node_id);
+                    return ESP_ERR_INVALID_ARG;
+                }
 
                 if (gateway_session_mgr_is_node_revoked(hdr.node_id)) {
                     gateway_revoked_node_info_t *rev_info = gateway_session_mgr_get_revoked_info(hdr.node_id);
                     ESP_LOGW(TAG, "[EVENT RX] Node #%u is REVOKED. Sending DOWN_REVOKE instead of ACK.", hdr.node_id);
-                    vTaskDelay(pdMS_TO_TICKS(20));
-
-                    uint8_t revoke_packet[19];
-                    lora_mac_v2_header_t rev_hdr = {
-                        .ver_type = LORA_MAC_V2_TYPE_DOWN_REVOKE,
-                        .node_id = hdr.node_id,
-                        .session_sel = hdr.session_sel,
-                        .frame_counter = ++s_downlink_frame_counter,
-                    };
-                    size_t rev_hdr_written = 0;
-                    (void)lora_mac_v2_header_encode(&rev_hdr, revoke_packet, 19U, &rev_hdr_written);
-
-                    lora_mac_v2_down_revoke_t rev_payload = {
-                        .revoke_reason = 0x01,
-                    };
-                    uint8_t rev_pt[4];
-                    size_t pt_written = 0;
-                    (void)lora_mac_v2_down_revoke_serialize(&rev_payload, rev_pt, 4U, &pt_written);
-
-                    if (rev_info != NULL) {
-                        uint8_t dl_nonce[13];
-                        (void)lora_mac_v2_build_nonce(rev_info->nonce_prefix,
-                                                      LORA_MAC_V2_DIR_DOWNLINK,
-                                                      rev_hdr.frame_counter,
-                                                      dl_nonce);
-
-                        esp_err_t enc_err = lora_mac_crypto_encrypt_down_revoke(
-                            rev_info->k_session_dl,
-                            dl_nonce,
-                            revoke_packet, 7U,
-                            rev_pt, 4U,
-                            &revoke_packet[7],
-                            &revoke_packet[11]);
-                        if (enc_err == ESP_OK) {
-                            ESP_LOGI(TAG, "[REVOKE TX] Sending DOWN_REVOKE (19B) to Node #%u...", hdr.node_id);
-                            esp_err_t tx_err = sx1276_tx(revoke_packet, 19U, pdMS_TO_TICKS(100));
-                            if (tx_err == ESP_OK) {
-                                ESP_LOGI(TAG, "[REVOKE TX] DOWN_REVOKE transmitted successfully to Node #%u", hdr.node_id);
-                            } else {
-                                ESP_LOGE(TAG, "[REVOKE TX] Failed to transmit DOWN_REVOKE: %s", esp_err_to_name(tx_err));
-                            }
-                        }
-                    }
-                    return ESP_OK;
+                    return send_down_revoke(hdr.node_id, hdr.session_sel, rev_info, "[REVOKE TX]");
                 }
 
+                uint8_t active_session_sel = 0U;
                 uint8_t k_session_up[16];
                 uint8_t k_session_dl[16];
                 uint8_t nonce_prefix[8];
                 memcpy(nonce_prefix, DEFAULT_NONCE_PREFIX, sizeof(nonce_prefix));
-                esp_err_t key_err = hal_session_key_lookup(hdr.node_id, NULL, k_session_up, k_session_dl, nonce_prefix);
+                esp_err_t key_err = hal_session_key_lookup(hdr.node_id,
+                                                           &active_session_sel,
+                                                           k_session_up,
+                                                           k_session_dl,
+                                                           nonce_prefix);
                 if (key_err != ESP_OK && s_join_engine_ptr != NULL) {
                     /* Fallback to in-memory pending joins */
                     size_t slot_idx = (size_t)(hdr.node_id - 1);
                     if (slot_idx < GATEWAY_V2_JOIN_MAX_PENDING_SESSIONS && s_join_engine_ptr->pending_joins[slot_idx].active) {
+                        active_session_sel = 0U;
                         memcpy(k_session_up, s_join_engine_ptr->pending_joins[slot_idx].session_keys.k_session_up, 16);
                         memcpy(k_session_dl, s_join_engine_ptr->pending_joins[slot_idx].session_keys.k_session_dl, 16);
                         key_err = ESP_OK;
@@ -410,6 +484,11 @@ esp_err_t process_radio_frame(const sx1276_rx_frame_t *frame)
                 if (key_err != ESP_OK) {
                     ESP_LOGW(TAG, "[EVENT RX] Unknown keys for Node #%u", hdr.node_id);
                     return key_err;
+                }
+                if (hdr.session_sel != active_session_sel) {
+                    ESP_LOGW(TAG, "[EVENT RX] Session selector mismatch for Node #%u (hdr=%u, active=%u)",
+                             hdr.node_id, hdr.session_sel, active_session_sel);
+                    return ESP_ERR_INVALID_STATE;
                 }
 
                 uint8_t nonce[LORA_MAC_V2_CCM_NONCE_LEN];
@@ -440,10 +519,22 @@ esp_err_t process_radio_frame(const sx1276_rx_frame_t *frame)
                     return deser_err;
                 }
 
-                /* Update node liveness tracking */
+                gateway_up_event_dedup_status_t dedup_status =
+                    gateway_up_event_dedup_classify(hdr.node_id, hdr.session_sel, hdr.frame_counter, up_ev.event_ref);
+                if (dedup_status == GATEWAY_UP_EVENT_DEDUP_REPLAY_REJECT) {
+                    ESP_LOGW(TAG,
+                             "[EVENT RX] Rejected replay/stale UP_EVENT from Node #%u (session=%u, fc=%" PRIu32 ", ref=%" PRIu32 ")",
+                             hdr.node_id, hdr.session_sel, hdr.frame_counter, up_ev.event_ref);
+                    return ESP_ERR_INVALID_STATE;
+                }
+
+                /* Update node liveness tracking only for authenticated, non-replayed frames */
                 gateway_liveness_record_event(hdr.node_id);
 
-                if (gateway_up_event_is_duplicate(hdr.node_id, hdr.session_sel, hdr.frame_counter, up_ev.event_ref)) {
+                if (dedup_status == GATEWAY_UP_EVENT_DEDUP_ARQ_RETRY) {
+                    if (hdr.frame_counter > s_up_event_dedup[hdr.node_id - 1U].last_frame_counter) {
+                        gateway_up_event_dedup_record(hdr.node_id, hdr.session_sel, hdr.frame_counter, up_ev.event_ref);
+                    }
                     ESP_LOGI(TAG,
                              "[EVENT RX] Duplicate UP_EVENT ARQ retry from Node #%u (session=%u, fc=%" PRIu32 ", ref=%" PRIu32 "); suppressing WAL/MQTT and re-sending DOWN_EVENT_ACK",
                              hdr.node_id, hdr.session_sel, hdr.frame_counter, up_ev.event_ref);
@@ -570,50 +661,7 @@ esp_err_t process_radio_frame(const sx1276_rx_frame_t *frame)
                 if (ack_node_id > 0 && gateway_session_mgr_is_node_revoked(ack_node_id)) {
                     gateway_revoked_node_info_t *rev_info = gateway_session_mgr_get_revoked_info(ack_node_id);
                     ESP_LOGW(TAG, "[HEARTBEAT ACK] Node #%u is REVOKED. Sending DOWN_REVOKE in RX window.", ack_node_id);
-                    vTaskDelay(pdMS_TO_TICKS(20));
-
-                    uint8_t revoke_packet[19];
-                    lora_mac_v2_header_t rev_hdr = {
-                        .ver_type = LORA_MAC_V2_TYPE_DOWN_REVOKE,
-                        .node_id = ack_node_id,
-                        .session_sel = 0,
-                        .frame_counter = ++s_downlink_frame_counter,
-                    };
-                    size_t rev_hdr_written = 0;
-                    (void)lora_mac_v2_header_encode(&rev_hdr, revoke_packet, 19U, &rev_hdr_written);
-
-                    lora_mac_v2_down_revoke_t rev_payload = {
-                        .revoke_reason = 0x01,
-                    };
-                    uint8_t rev_pt[4];
-                    size_t pt_written = 0;
-                    (void)lora_mac_v2_down_revoke_serialize(&rev_payload, rev_pt, 4U, &pt_written);
-
-                    if (rev_info != NULL) {
-                        uint8_t dl_nonce[13];
-                        (void)lora_mac_v2_build_nonce(rev_info->nonce_prefix,
-                                                      LORA_MAC_V2_DIR_DOWNLINK,
-                                                      rev_hdr.frame_counter,
-                                                      dl_nonce);
-
-                        esp_err_t enc_err = lora_mac_crypto_encrypt_down_revoke(
-                            rev_info->k_session_dl,
-                            dl_nonce,
-                            revoke_packet, 7U,
-                            rev_pt, 4U,
-                            &revoke_packet[7],
-                            &revoke_packet[11]);
-                        if (enc_err == ESP_OK) {
-                            ESP_LOGI(TAG, "[HEARTBEAT REVOKE TX] Sending DOWN_REVOKE (19B) to Node #%u...", ack_node_id);
-                            esp_err_t tx_err = sx1276_tx(revoke_packet, 19U, pdMS_TO_TICKS(100));
-                            if (tx_err == ESP_OK) {
-                                ESP_LOGI(TAG, "[HEARTBEAT REVOKE TX] DOWN_REVOKE transmitted successfully to Node #%u", ack_node_id);
-                            } else {
-                                ESP_LOGE(TAG, "[HEARTBEAT REVOKE TX] Failed to transmit DOWN_REVOKE: %s", esp_err_to_name(tx_err));
-                            }
-                        }
-                    }
-                    return ESP_OK;
+                    return send_down_revoke(ack_node_id, 0U, rev_info, "[HEARTBEAT REVOKE TX]");
                 }
             }
             return ESP_OK;
