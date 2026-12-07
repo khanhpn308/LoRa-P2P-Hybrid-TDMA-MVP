@@ -1018,3 +1018,30 @@ func TestListAlerts_PostgresIntegration(t *testing.T) {
 	default:
 	}
 }
+
+func TestRecordHealthUpdate_EnsuresCanonicalGatewayCTE(t *testing.T) {
+	scenario := &purgeScenario{}
+	db := openPurgeScenarioDB(t, scenario)
+	repo := storage.NewPostgresEventStorage(db)
+
+	h := &domain.NodeHealth{
+		GatewayID:         "gw-health-01",
+		NodeID:            3,
+		SessionSel:        1,
+		FrameCounter:      10,
+		MaintSeq:          2,
+		StatusFlags:       0,
+		PendingEventCount: 0,
+		HealthStatus:      domain.HealthStatusOnline,
+	}
+	if err := repo.RecordHealthUpdate(context.Background(), h); err != nil {
+		t.Fatalf("RecordHealthUpdate failed: %v", err)
+	}
+	if len(scenario.execs) != 1 {
+		t.Fatalf("expected 1 atomic exec, got %d", len(scenario.execs))
+	}
+	lq := strings.ToLower(scenario.execs[0].query)
+	if !strings.Contains(lq, "with ensure_gw as") || !strings.Contains(lq, "insert into gateways") || !strings.Contains(lq, "insert into node_health") {
+		t.Fatalf("expected ensure_gw CTE before node_health upsert, got SQL: %s", scenario.execs[0].query)
+	}
+}

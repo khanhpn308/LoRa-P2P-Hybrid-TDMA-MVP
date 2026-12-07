@@ -72,6 +72,11 @@ func (s *PostgresStatusStorage) UpsertGatewayStatus(ctx context.Context, status 
 	}
 
 	const query = `
+		WITH ensure_gw AS (
+			INSERT INTO gateways (gateway_id, name, location)
+			VALUES ($1, CONCAT('Trạm điều hành ', $1::text), 'Khu vực chung')
+			ON CONFLICT (gateway_id) DO NOTHING
+		)
 		INSERT INTO gateway_status (
 			gateway_id, gateway_epoch, mode, active_schedule_version,
 			channel_id, rf_duty_permille, node_count, free_heap_bytes,
@@ -294,8 +299,18 @@ func (s *PostgresStatusStorage) ListNodes(ctx context.Context, filter domain.Nod
 		SELECT
 			nh.node_id,
 			nh.gateway_id,
-			nh.health_status
+			nh.health_status,
+			mac_ref.device_mac
 		FROM node_health nh
+		LEFT JOIN LATERAL (
+			SELECT LOWER(djr.device_mac) AS device_mac
+			FROM device_join_requests djr
+			WHERE djr.gateway_id = nh.gateway_id
+			  AND djr.assigned_node_id = nh.node_id
+			  AND djr.status = 'APPROVED'
+			ORDER BY djr.updated_at DESC, djr.id DESC
+			LIMIT 1
+		) mac_ref ON TRUE
 		WHERE ($1 = '' OR nh.gateway_id = $1)
 		  AND ($2 = '' OR nh.health_status = $2)
 		  AND nh.node_id > $3
@@ -313,15 +328,24 @@ func (s *PostgresStatusStorage) ListNodes(ctx context.Context, filter domain.Nod
 	for rows.Next() {
 		var nID int
 		var gwID, status string
+		var rawMAC sql.NullString
 
-		if err := rows.Scan(&nID, &gwID, &status); err != nil {
+		if err := rows.Scan(&nID, &gwID, &status, &rawMAC); err != nil {
 			return nil, fmt.Errorf("failed to scan node row: %w", err)
+		}
+
+		var devMAC *string
+		if rawMAC.Valid && strings.TrimSpace(rawMAC.String) != "" {
+			if normMAC, _, normErr := domain.NormalizeDeviceMACHex(rawMAC.String); normErr == nil {
+				devMAC = &normMAC
+			}
 		}
 
 		slotID := nID
 		items = append(items, domain.NodeSummary{
 			NodeID:         nID,
 			GatewayID:      gwID,
+			DeviceMAC:      devMAC,
 			AssignedSlotID: &slotID,
 			LastSeenAt:     nil,
 			Status:         status,
@@ -670,6 +694,9 @@ func deleteNodeRecordsTx(ctx context.Context, tx *sql.Tx, targetNodeID int, gwID
 			if _, err := tx.ExecContext(ctx, `DELETE FROM events WHERE node_id = $1 AND gateway_id = $2`, targetNodeID, gid); err != nil {
 				return fmt.Errorf("failed to delete events by node_id and gateway_id: %w", err)
 			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM node_spatial_placements WHERE node_id = $1 AND gateway_id = $2`, targetNodeID, gid); err != nil {
+				return fmt.Errorf("failed to delete node_spatial_placements by node_id and gateway_id: %w", err)
+			}
 			if _, err := tx.ExecContext(ctx, `DELETE FROM node_health WHERE node_id = $1 AND gateway_id = $2`, targetNodeID, gid); err != nil {
 				return fmt.Errorf("failed to delete node_health by node_id and gateway_id: %w", err)
 			}
@@ -685,6 +712,9 @@ func deleteNodeRecordsTx(ctx context.Context, tx *sql.Tx, targetNodeID int, gwID
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM events WHERE node_id = $1`, targetNodeID); err != nil {
 		return fmt.Errorf("failed to delete events by node_id: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM node_spatial_placements WHERE node_id = $1`, targetNodeID); err != nil {
+		return fmt.Errorf("failed to delete node_spatial_placements by node_id: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM node_health WHERE node_id = $1`, targetNodeID); err != nil {
 		return fmt.Errorf("failed to delete node_health by node_id: %w", err)

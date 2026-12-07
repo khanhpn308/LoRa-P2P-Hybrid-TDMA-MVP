@@ -307,6 +307,7 @@ func TestPostgresJoinRequestStorage_ApproveRequest_PurgesOrphanEvents(t *testing
 	}
 
 	selReqIdx, lockIdx, findSlotIdx := -1, -1, -1
+	updateReqIdx, ensureGwIdx, waitingHealthIdx := -1, -1, -1
 	var foundUpdateReqExec, foundEventPurge, foundWaitingHealth bool
 	for i, c := range state.calls {
 		lq := strings.ToLower(c.query)
@@ -340,6 +341,10 @@ func TestPostgresJoinRequestStorage_ApproveRequest_PurgesOrphanEvents(t *testing
 				t.Fatalf("expected updateReq to omit dead RETURNING clause, got query: %s", c.query)
 			}
 			foundUpdateReqExec = true
+			updateReqIdx = i
+		}
+		if strings.Contains(lq, "insert into gateways") && strings.Contains(lq, "on conflict (gateway_id) do nothing") {
+			ensureGwIdx = i
 		}
 		if strings.Contains(lq, "delete from events where gateway_id = $1 and node_id = $2") {
 			foundEventPurge = true
@@ -358,10 +363,14 @@ func TestPostgresJoinRequestStorage_ApproveRequest_PurgesOrphanEvents(t *testing
 				t.Fatalf("expected first-time insert into node_health to use ON CONFLICT DO NOTHING RETURNING updated_at, got query: %s", c.query)
 			}
 			foundWaitingHealth = true
+			waitingHealthIdx = i
 		}
 	}
 	if selReqIdx < 0 || lockIdx < 0 || findSlotIdx < 0 {
 		t.Fatalf("expected selReq, pg_advisory_xact_lock, and findSlot calls; got indices selReq=%d lock=%d findSlot=%d", selReqIdx, lockIdx, findSlotIdx)
+	}
+	if ensureGwIdx < 0 || !(updateReqIdx < ensureGwIdx && ensureGwIdx < waitingHealthIdx) {
+		t.Fatalf("expected INSERT INTO gateways ON CONFLICT DO NOTHING between updateReq (%d) and node_health (%d), got ensureGw=%d", updateReqIdx, waitingHealthIdx, ensureGwIdx)
 	}
 	if !(selReqIdx < lockIdx && lockIdx < findSlotIdx) {
 		t.Fatalf("expected call order selReq (%d) < pg_advisory_xact_lock (%d) < findSlot (%d)", selReqIdx, lockIdx, findSlotIdx)
