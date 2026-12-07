@@ -152,7 +152,7 @@ func TestBuildServeMuxWithTestMode_AuthMiddlewareAndRBAC(t *testing.T) {
 		t.Fatalf("generate viewer token: %v", err)
 	}
 
-	// 1. No JWT -> 401 on status and start
+	// 1. No JWT -> 401 on status, start, and stop
 	for _, tc := range []struct {
 		method string
 		path   string
@@ -160,6 +160,7 @@ func TestBuildServeMuxWithTestMode_AuthMiddlewareAndRBAC(t *testing.T) {
 	}{
 		{http.MethodGet, "/api/v1/admin/test-mode/status", ""},
 		{http.MethodPost, "/api/v1/admin/test-mode/start", `{"nodes":[{"gateway_id":"gw01","node_id":1}]}`},
+		{http.MethodPost, "/api/v1/admin/test-mode/stop", ""},
 	} {
 		req := httptest.NewRequest(tc.method, tc.path, bytes.NewBufferString(tc.body))
 		rec := httptest.NewRecorder()
@@ -169,7 +170,7 @@ func TestBuildServeMuxWithTestMode_AuthMiddlewareAndRBAC(t *testing.T) {
 		}
 	}
 
-	// 2. OPERATOR & VIEWER -> 403 on status and start
+	// 2. OPERATOR & VIEWER -> 403 on status, start, and stop
 	for _, tok := range []string{operatorToken, viewerToken} {
 		reqStatus := httptest.NewRequest(http.MethodGet, "/api/v1/admin/test-mode/status", nil)
 		reqStatus.Header.Set("Authorization", "Bearer "+tok)
@@ -187,9 +188,24 @@ func TestBuildServeMuxWithTestMode_AuthMiddlewareAndRBAC(t *testing.T) {
 		if recStart.Code != http.StatusForbidden {
 			t.Errorf("POST start non-admin: expected 403, got %d", recStart.Code)
 		}
+
+		reqStop := httptest.NewRequest(http.MethodPost, "/api/v1/admin/test-mode/stop", nil)
+		reqStop.Header.Set("Authorization", "Bearer "+tok)
+		recStop := httptest.NewRecorder()
+		mux.ServeHTTP(recStop, reqStop)
+		if recStop.Code != http.StatusForbidden {
+			t.Errorf("POST stop non-admin: expected 403, got %d", recStop.Code)
+		}
 	}
 
-	// 3. ADMIN -> 200 on status (IDLE) and 200 on start (RUNNING)
+	// 3. ADMIN -> 409 on stop when IDLE, 200 on status (IDLE), 200 on start (RUNNING), 200 on stop (COMPLETED), 409 on 2nd stop
+	reqAdminStopIdle := httptest.NewRequest(http.MethodPost, "/api/v1/admin/test-mode/stop", nil)
+	reqAdminStopIdle.Header.Set("Authorization", "Bearer "+adminToken)
+	reqAdminStopIdle.Header.Set("X-Request-Id", "req-router-stop-idle")
+	recAdminStopIdle := httptest.NewRecorder()
+	mux.ServeHTTP(recAdminStopIdle, reqAdminStopIdle)
+	assertOpenAPIErrorResponse(t, recAdminStopIdle, http.StatusConflict, "NO_ACTIVE_SESSION", "req-router-stop-idle")
+
 	reqAdminStatus := httptest.NewRequest(http.MethodGet, "/api/v1/admin/test-mode/status", nil)
 	reqAdminStatus.Header.Set("Authorization", "Bearer "+adminToken)
 	recAdminStatus := httptest.NewRecorder()
@@ -206,4 +222,26 @@ func TestBuildServeMuxWithTestMode_AuthMiddlewareAndRBAC(t *testing.T) {
 	if recAdminStart.Code != http.StatusOK {
 		t.Fatalf("ADMIN POST start: expected 200, got %d (%s)", recAdminStart.Code, recAdminStart.Body.String())
 	}
+
+	reqAdminStop := httptest.NewRequest(http.MethodPost, "/api/v1/admin/test-mode/stop", nil)
+	reqAdminStop.Header.Set("Authorization", "Bearer "+adminToken)
+	recAdminStop := httptest.NewRecorder()
+	mux.ServeHTTP(recAdminStop, reqAdminStop)
+	if recAdminStop.Code != http.StatusOK {
+		t.Fatalf("ADMIN POST stop while RUNNING: expected 200, got %d (%s)", recAdminStop.Code, recAdminStop.Body.String())
+	}
+	var stopSnap testmode.StatusSnapshot
+	if err := json.Unmarshal(recAdminStop.Body.Bytes(), &stopSnap); err != nil {
+		t.Fatalf("decode stop snapshot: %v", err)
+	}
+	if stopSnap.Status != testmode.StatusCompleted || stopSnap.RemainingSeconds != 0 {
+		t.Errorf("expected COMPLETED with 0s remaining, got status=%q rem=%d", stopSnap.Status, stopSnap.RemainingSeconds)
+	}
+
+	reqAdminStopAgain := httptest.NewRequest(http.MethodPost, "/api/v1/admin/test-mode/stop", nil)
+	reqAdminStopAgain.Header.Set("Authorization", "Bearer "+adminToken)
+	reqAdminStopAgain.Header.Set("X-Request-Id", "req-router-stop-again")
+	recAdminStopAgain := httptest.NewRecorder()
+	mux.ServeHTTP(recAdminStopAgain, reqAdminStopAgain)
+	assertOpenAPIErrorResponse(t, recAdminStopAgain, http.StatusConflict, "NO_ACTIVE_SESSION", "req-router-stop-again")
 }
