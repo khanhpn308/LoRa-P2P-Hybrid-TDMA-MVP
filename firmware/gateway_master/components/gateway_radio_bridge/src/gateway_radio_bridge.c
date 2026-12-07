@@ -18,20 +18,23 @@
 
 static const char *TAG = "gateway_master";
 
-#define GATEWAY_UP_EVENT_DEDUP_MIN_NODE_ID (1U)
-#define GATEWAY_UP_EVENT_DEDUP_MAX_NODE_ID (254U)
-#define GATEWAY_UP_EVENT_DEDUP_SLOTS       (254U)
-#define GATEWAY_UP_EVENT_MAX_SESSION_SEL   (1U)
+#define GATEWAY_UP_EVENT_DEDUP_MIN_NODE_ID      (1U)
+#define GATEWAY_UP_EVENT_DEDUP_MAX_NODE_ID      (254U)
+#define GATEWAY_UP_EVENT_DEDUP_SLOTS            (254U)
+#define GATEWAY_UP_EVENT_MAX_SESSION_SEL        (1U)
+#define GATEWAY_UP_EVENT_DEDUP_MAX_REACK_RETRIES (16U)
 
 typedef enum {
     GATEWAY_UP_EVENT_DEDUP_FRESH = 0,
     GATEWAY_UP_EVENT_DEDUP_ARQ_RETRY,
+    GATEWAY_UP_EVENT_DEDUP_RETRY_LIMIT_EXCEEDED,
     GATEWAY_UP_EVENT_DEDUP_REPLAY_REJECT,
 } gateway_up_event_dedup_status_t;
 
 typedef struct {
     bool     valid;
     uint8_t  session_sel;
+    uint8_t  reack_count;
     uint32_t last_frame_counter;
     uint32_t last_event_ref;
 } gateway_up_event_dedup_t;
@@ -45,10 +48,14 @@ static gateway_wal_t *s_wal_ptr = NULL;
 static char s_gateway_id[32] = "gw-a";
 /* Single-owner RX-task dedup table for node_id 1..254 (MEM-001/MEM-002, zero heap). */
 static gateway_up_event_dedup_t s_up_event_dedup[GATEWAY_UP_EVENT_DEDUP_SLOTS];
+static uint32_t s_up_event_dedup_reack_total = 0U;
+static uint32_t s_up_event_dedup_drop_total = 0U;
 
 static void gateway_up_event_dedup_reset_all(void)
 {
     memset(s_up_event_dedup, 0, sizeof(s_up_event_dedup));
+    s_up_event_dedup_reack_total = 0U;
+    s_up_event_dedup_drop_total = 0U;
 }
 
 static void gateway_up_event_dedup_clear_node(uint8_t node_id)
@@ -75,6 +82,9 @@ static gateway_up_event_dedup_status_t gateway_up_event_dedup_classify(uint8_t n
         return GATEWAY_UP_EVENT_DEDUP_REPLAY_REJECT;
     }
     if (event_ref == slot->last_event_ref) {
+        if (slot->reack_count >= GATEWAY_UP_EVENT_DEDUP_MAX_REACK_RETRIES) {
+            return GATEWAY_UP_EVENT_DEDUP_RETRY_LIMIT_EXCEEDED;
+        }
         return GATEWAY_UP_EVENT_DEDUP_ARQ_RETRY;
     }
     if (frame_counter > slot->last_frame_counter) {
@@ -94,6 +104,7 @@ static void gateway_up_event_dedup_record(uint8_t node_id,
     gateway_up_event_dedup_t *slot = &s_up_event_dedup[node_id - 1U];
     slot->valid = true;
     slot->session_sel = session_sel;
+    slot->reack_count = 0U;
     slot->last_frame_counter = frame_counter;
     slot->last_event_ref = event_ref;
 }
@@ -181,7 +192,7 @@ static esp_err_t send_down_revoke(uint8_t node_id,
 {
     const char *prefix = (log_prefix != NULL) ? log_prefix : "[REVOKE TX]";
     (void)prefix;
-    if (rev_info == NULL) {
+    if (rev_info == NULL || !rev_info->has_key) {
         ESP_LOGW(TAG, "%s Missing revoked key material for Node #%u; skipping DOWN_REVOKE",
                  prefix, node_id);
         return ESP_ERR_NOT_FOUND;
@@ -522,22 +533,42 @@ esp_err_t process_radio_frame(const sx1276_rx_frame_t *frame)
                 gateway_up_event_dedup_status_t dedup_status =
                     gateway_up_event_dedup_classify(hdr.node_id, hdr.session_sel, hdr.frame_counter, up_ev.event_ref);
                 if (dedup_status == GATEWAY_UP_EVENT_DEDUP_REPLAY_REJECT) {
+                    if (s_up_event_dedup_drop_total < UINT32_MAX) {
+                        s_up_event_dedup_drop_total++;
+                    }
                     ESP_LOGW(TAG,
-                             "[EVENT RX] Rejected replay/stale UP_EVENT from Node #%u (session=%u, fc=%" PRIu32 ", ref=%" PRIu32 ")",
-                             hdr.node_id, hdr.session_sel, hdr.frame_counter, up_ev.event_ref);
+                             "[EVENT RX] Rejected replay/stale UP_EVENT from Node #%u (session=%u, fc=%" PRIu32 ", ref=%" PRIu32 ", drops=%" PRIu32 ")",
+                             hdr.node_id, hdr.session_sel, hdr.frame_counter, up_ev.event_ref, s_up_event_dedup_drop_total);
+                    return ESP_ERR_INVALID_STATE;
+                }
+                if (dedup_status == GATEWAY_UP_EVENT_DEDUP_RETRY_LIMIT_EXCEEDED) {
+                    if (s_up_event_dedup_drop_total < UINT32_MAX) {
+                        s_up_event_dedup_drop_total++;
+                    }
+                    ESP_LOGW(TAG,
+                             "[EVENT RX] Dropped UP_EVENT ARQ retry exceeding limit from Node #%u (session=%u, fc=%" PRIu32 ", ref=%" PRIu32 ", reacks=%u, drops=%" PRIu32 ")",
+                             hdr.node_id, hdr.session_sel, hdr.frame_counter, up_ev.event_ref,
+                             (unsigned int)s_up_event_dedup[hdr.node_id - 1U].reack_count,
+                             s_up_event_dedup_drop_total);
                     return ESP_ERR_INVALID_STATE;
                 }
 
-                /* Update node liveness tracking only for authenticated, non-replayed frames */
+                /* Update node liveness tracking only for authenticated, non-replayed, in-bound frames */
                 gateway_liveness_record_event(hdr.node_id);
 
                 if (dedup_status == GATEWAY_UP_EVENT_DEDUP_ARQ_RETRY) {
-                    if (hdr.frame_counter > s_up_event_dedup[hdr.node_id - 1U].last_frame_counter) {
-                        gateway_up_event_dedup_record(hdr.node_id, hdr.session_sel, hdr.frame_counter, up_ev.event_ref);
+                    gateway_up_event_dedup_t *slot = &s_up_event_dedup[hdr.node_id - 1U];
+                    slot->reack_count++;
+                    if (s_up_event_dedup_reack_total < UINT32_MAX) {
+                        s_up_event_dedup_reack_total++;
+                    }
+                    if (hdr.frame_counter > slot->last_frame_counter) {
+                        slot->last_frame_counter = hdr.frame_counter;
                     }
                     ESP_LOGI(TAG,
-                             "[EVENT RX] Duplicate UP_EVENT ARQ retry from Node #%u (session=%u, fc=%" PRIu32 ", ref=%" PRIu32 "); suppressing WAL/MQTT and re-sending DOWN_EVENT_ACK",
-                             hdr.node_id, hdr.session_sel, hdr.frame_counter, up_ev.event_ref);
+                             "[EVENT RX] Duplicate UP_EVENT ARQ retry from Node #%u (session=%u, fc=%" PRIu32 ", ref=%" PRIu32 ", reacks=%u, total_reacks=%" PRIu32 "); suppressing WAL/MQTT and re-sending DOWN_EVENT_ACK",
+                             hdr.node_id, hdr.session_sel, hdr.frame_counter, up_ev.event_ref,
+                             (unsigned int)slot->reack_count, s_up_event_dedup_reack_total);
                     return send_down_event_ack(hdr.node_id, hdr.session_sel, up_ev.event_ref, k_session_dl, nonce_prefix);
                 }
 
