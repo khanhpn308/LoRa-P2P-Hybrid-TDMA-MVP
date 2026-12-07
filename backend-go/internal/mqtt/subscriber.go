@@ -460,12 +460,16 @@ func (s *GatewayStatusSubscriber) handleAlertMessage(client paho.Client, msg pah
 
 	eventCode := uint8(1)
 	eventValue := int16(0)
+	var parsedEventRef uint32
 	if dataMap, ok := wire["data"].(map[string]interface{}); ok {
 		if c, ok := dataMap["event_code"].(float64); ok {
 			eventCode = uint8(c)
 		}
 		if val, ok := dataMap["event_value"].(float64); ok {
 			eventValue = int16(val)
+		}
+		if ref, ok := parsePositiveUint32(dataMap["event_ref"]); ok {
+			parsedEventRef = ref
 		}
 	} else {
 		if c, ok := wire["event_code"].(float64); ok {
@@ -474,6 +478,10 @@ func (s *GatewayStatusSubscriber) handleAlertMessage(client paho.Client, msg pah
 		if val, ok := wire["event_value"].(float64); ok {
 			eventValue = int16(val)
 		}
+	}
+	eventRef := uint32(now.Unix())
+	if parsedEventRef > 0 {
+		eventRef = parsedEventRef
 	}
 
 	severity := domain.SeverityP3Normal
@@ -511,7 +519,7 @@ func (s *GatewayStatusSubscriber) handleAlertMessage(client paho.Client, msg pah
 		Buffered:           false,
 		RadioAckSent:       true,
 		Data: domain.EventData{
-			EventRef:   uint32(now.Unix()),
+			EventRef:   eventRef,
 			EventCode:  eventCode,
 			EventValue: eventValue,
 		},
@@ -537,8 +545,10 @@ func (s *GatewayStatusSubscriber) handleAlertMessage(client paho.Client, msg pah
 	}
 	isBuffered, _ := wire["buffered"].(bool)
 	if s.testModeTracker != nil && !isBuffered {
-		if hasExplicitEventSeq {
-			s.testModeTracker.RecordPacketWithKey(gwID, nodeID, eventID, testRSSI, testSNR, now)
+		if parsedEventRef > 0 {
+			s.testModeTracker.RecordPacketWithEventRef(gwID, nodeID, parsedEventRef, "", testRSSI, testSNR, now)
+		} else if hasExplicitEventSeq {
+			s.testModeTracker.RecordPacketWithEventRef(gwID, nodeID, 0, eventID, testRSSI, testSNR, now)
 		} else if !msg.Duplicate() {
 			s.testModeTracker.RecordPacket(gwID, nodeID, testRSSI, testSNR, now)
 		}
@@ -560,7 +570,7 @@ func (s *GatewayStatusSubscriber) handleAlertMessage(client paho.Client, msg pah
 			GatewayID:   gwID,
 			NodeID:      uint8(nodeID),
 			AlertID:     alertIDStr,
-			EventRef:    uint32(now.Unix()),
+			EventRef:    eventRef,
 			EventCode:   eventCode,
 			EventValue:  eventValue,
 			Severity:    string(severity),
@@ -867,6 +877,20 @@ func (s *GatewayStatusSubscriber) PublishTestMode(ctx context.Context, gatewayID
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// parsePositiveUint32 strictly parses a JSON-decoded number (float64) as a positive
+// integer within [1, math.MaxUint32]. Non-numbers, NaN/Inf, zero, negatives,
+// fractional values, and values exceeding uint32 range are rejected.
+func parsePositiveUint32(raw interface{}) (uint32, bool) {
+	f, ok := raw.(float64)
+	if !ok || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, false
+	}
+	if f < 1 || f > float64(math.MaxUint32) || math.Trunc(f) != f {
+		return 0, false
+	}
+	return uint32(f), true
 }
 
 func extractAlertRFValues(rfMap map[string]interface{}) (*float64, *float64) {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"strings"
 	"sync"
@@ -366,6 +367,7 @@ func (c *mockMqttClient) Publish(topic string, qos byte, retained bool, payload 
 type mockHub struct {
 	mu                 sync.Mutex
 	envelopes          []*realtime.RealtimeEnvelope
+	alertPayloads      []realtime.AlertTriggeredPayload
 	nodeStatusPayloads []realtime.NodeStatusChangedPayload
 	nodeStatusErr      error
 }
@@ -382,7 +384,18 @@ func (m *mockHub) BroadcastGatewayStatus(ctx context.Context, payload realtime.G
 }
 
 func (m *mockHub) BroadcastAlert(ctx context.Context, payload realtime.AlertTriggeredPayload) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.alertPayloads = append(m.alertPayloads, payload)
 	return nil
+}
+
+func (m *mockHub) getAlertPayloads() []realtime.AlertTriggeredPayload {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]realtime.AlertTriggeredPayload, len(m.alertPayloads))
+	copy(out, m.alertPayloads)
+	return out
 }
 
 func (m *mockHub) BroadcastNodeStatus(ctx context.Context, payload realtime.NodeStatusChangedPayload) error {
@@ -1025,6 +1038,9 @@ func TestHandleAlertMessage_WithValidRF(t *testing.T) {
 	}
 	if recorded.NodeID != 7 {
 		t.Errorf("expected recorded node_id 7, got %d", recorded.NodeID)
+	}
+	if recorded.Data.EventRef != 1001 {
+		t.Errorf("expected recorded data.event_ref 1001, got %d", recorded.Data.EventRef)
 	}
 
 	view := tracker.GetNodeRFView("gw01", 7)
@@ -2241,4 +2257,316 @@ func TestHandleHeartbeatMessage_HandshakeDone_BroadcastsNodeStatus(t *testing.T)
 			})
 		}
 	})
+}
+
+func TestHandleAlertMessage_EventRefParsingAndFallback(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 7, 15, 30, 45, 0, time.UTC)
+	fallbackRef := uint32(fixedNow.Unix())
+	clock := func() time.Time { return fixedNow }
+
+	cases := []struct {
+		name         string
+		payload      string
+		wantEventRef uint32
+	}{
+		{
+			name:         "valid event_ref=1",
+			payload:      `{"node_id": 5, "event_seq": "1", "data": {"event_ref": 1, "event_code": 1, "event_value": 1}}`,
+			wantEventRef: 1,
+		},
+		{
+			name:         "valid event_ref=1001",
+			payload:      `{"node_id": 5, "event_seq": "2", "data": {"event_ref": 1001, "event_code": 1, "event_value": 1}}`,
+			wantEventRef: 1001,
+		},
+		{
+			name:         "valid event_ref=MaxUint32",
+			payload:      fmt.Sprintf(`{"node_id": 5, "event_seq": "3", "data": {"event_ref": %d, "event_code": 1, "event_value": 1}}`, uint32(math.MaxUint32)),
+			wantEventRef: math.MaxUint32,
+		},
+		{
+			name:         "missing data object falls back to unix timestamp",
+			payload:      `{"node_id": 5, "event_seq": "4", "event_code": 1, "event_value": 1}`,
+			wantEventRef: fallbackRef,
+		},
+		{
+			name:         "top-level event_ref without data object is ignored and falls back",
+			payload:      `{"node_id": 5, "event_seq": "5", "event_ref": 999, "event_code": 1, "event_value": 1}`,
+			wantEventRef: fallbackRef,
+		},
+		{
+			name:         "data present without event_ref falls back",
+			payload:      `{"node_id": 5, "event_seq": "6", "data": {"event_code": 1, "event_value": 1}}`,
+			wantEventRef: fallbackRef,
+		},
+		{
+			name:         "event_ref=0 falls back",
+			payload:      `{"node_id": 5, "event_seq": "7", "data": {"event_ref": 0, "event_code": 1, "event_value": 1}}`,
+			wantEventRef: fallbackRef,
+		},
+		{
+			name:         "negative event_ref falls back",
+			payload:      `{"node_id": 5, "event_seq": "8", "data": {"event_ref": -1, "event_code": 1, "event_value": 1}}`,
+			wantEventRef: fallbackRef,
+		},
+		{
+			name:         "fractional event_ref falls back",
+			payload:      `{"node_id": 5, "event_seq": "9", "data": {"event_ref": 12.5, "event_code": 1, "event_value": 1}}`,
+			wantEventRef: fallbackRef,
+		},
+		{
+			name:         "overflow uint32 event_ref (4294967296) falls back",
+			payload:      `{"node_id": 5, "event_seq": "10", "data": {"event_ref": 4294967296, "event_code": 1, "event_value": 1}}`,
+			wantEventRef: fallbackRef,
+		},
+		{
+			name:         "string event_ref falls back",
+			payload:      `{"node_id": 5, "event_seq": "11", "data": {"event_ref": "1001", "event_code": 1, "event_value": 1}}`,
+			wantEventRef: fallbackRef,
+		},
+		{
+			name:         "null event_ref falls back",
+			payload:      `{"node_id": 5, "event_seq": "12", "data": {"event_ref": null, "event_code": 1, "event_value": 1}}`,
+			wantEventRef: fallbackRef,
+		},
+		{
+			name:         "boolean event_ref falls back",
+			payload:      `{"node_id": 5, "event_seq": "13", "data": {"event_ref": true, "event_code": 1, "event_value": 1}}`,
+			wantEventRef: fallbackRef,
+		},
+		{
+			name:         "object event_ref falls back",
+			payload:      `{"node_id": 5, "event_seq": "14", "data": {"event_ref": {}, "event_code": 1, "event_value": 1}}`,
+			wantEventRef: fallbackRef,
+		},
+		{
+			name:         "array event_ref falls back",
+			payload:      `{"node_id": 5, "event_seq": "15", "data": {"event_ref": [1001], "event_code": 1, "event_value": 1}}`,
+			wantEventRef: fallbackRef,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			evtStore := &mockEventStore{}
+			mHub := &mockHub{}
+			sub := NewGatewayStatusSubscriber("tcp://localhost:1883", nil, nil, evtStore, nil, nil, WithClock(clock))
+			sub.hub = mHub
+
+			sub.handleAlertMessage(nil, &mockMessage{
+				topic:   "iot/v1/gw/gw01/uplink/alert",
+				payload: []byte(tc.payload),
+			})
+
+			evtStore.mu.Lock()
+			recorded := evtStore.recorded
+			evtStore.mu.Unlock()
+			if recorded == nil {
+				t.Fatalf("expected RecordEvent to be called for payload %s", tc.payload)
+			}
+			if recorded.Data.EventRef != tc.wantEventRef {
+				t.Errorf("DB domain.Event.Data.EventRef = %d, want %d (payload=%s)", recorded.Data.EventRef, tc.wantEventRef, tc.payload)
+			}
+
+			alerts := mHub.getAlertPayloads()
+			if len(alerts) != 1 {
+				t.Fatalf("expected 1 BroadcastAlert call, got %d", len(alerts))
+			}
+			if alerts[0].EventRef != tc.wantEventRef {
+				t.Errorf("WS AlertTriggeredPayload.EventRef = %d, want %d (payload=%s)", alerts[0].EventRef, tc.wantEventRef, tc.payload)
+			}
+		})
+	}
+}
+
+func TestHandleAlertMessage_TestMode_EventRefDedupAndARQRetransmissionRegression(t *testing.T) {
+	now := time.Date(2026, 12, 7, 16, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	tracker := testmode.NewSessionTracker(testmode.WithClock(clock))
+	if _, err := tracker.StartWithPublish(context.Background(), []testmode.NodeTarget{
+		{GatewayID: "gw01", NodeID: 5},
+		{GatewayID: "gw01", NodeID: 6},
+		{GatewayID: "gw02", NodeID: 5},
+	}, func(context.Context, []string) error { return nil }); err != nil {
+		t.Fatalf("StartWithPublish failed: %v", err)
+	}
+
+	sub := NewGatewayStatusSubscriber(
+		"tcp://localhost:1883",
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		WithTestModeTracker(tracker),
+		WithClock(clock),
+	)
+
+	// 1. Original LoRa uplink event_ref=1001 on (gw01, 5) with event_seq=10 -> counted (#1)
+	now = now.Add(1 * time.Second)
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:   "iot/v1/gw/gw01/uplink/alert",
+		payload: []byte(`{"node_id": 5, "gateway_epoch": "ep-1", "event_seq": "10", "buffered": false, "data": {"event_ref": 1001, "event_code": 1, "event_value": 1}, "rf": {"rssi_dbm": -70, "snr_db": 9.0}}`),
+	})
+
+	// 2. ARQ retransmissions of SAME event_ref=1001 with DIFFERENT gateway event_seq (11, 12) and skewed RF -> MUST be deduplicated
+	now = now.Add(1 * time.Second)
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:     "iot/v1/gw/gw01/uplink/alert",
+		payload:   []byte(`{"node_id": 5, "gateway_epoch": "ep-1", "event_seq": "11", "buffered": false, "data": {"event_ref": 1001, "event_code": 1, "event_value": 1}, "rf": {"rssi_dbm": -20, "snr_db": 20.0}}`),
+		duplicate: false,
+	})
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:     "iot/v1/gw/gw01/uplink/alert",
+		payload:   []byte(`{"node_id": 5, "gateway_epoch": "ep-1", "event_seq": "12", "buffered": false, "data": {"event_ref": 1001, "event_code": 1, "event_value": 1}, "rf": {"rssi_dbm": -10, "snr_db": 25.0}}`),
+		duplicate: true,
+	})
+
+	// 3. Distinct event_ref=1002 on (gw01, 5), even when first delivery has msg.Duplicate()==true -> counted (#2), then retransmit deduped
+	now = now.Add(1 * time.Second)
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:     "iot/v1/gw/gw01/uplink/alert",
+		payload:   []byte(`{"node_id": 5, "gateway_epoch": "ep-1", "event_seq": "13", "buffered": false, "data": {"event_ref": 1002, "event_code": 1, "event_value": 2}, "rf": {"rssi_dbm": -90, "snr_db": 7.0}}`),
+		duplicate: true,
+	})
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:     "iot/v1/gw/gw01/uplink/alert",
+		payload:   []byte(`{"node_id": 5, "gateway_epoch": "ep-1", "event_seq": "14", "buffered": false, "data": {"event_ref": 1002, "event_code": 1, "event_value": 2}, "rf": {"rssi_dbm": -15, "snr_db": 22.0}}`),
+		duplicate: false,
+	})
+
+	// 4. High boundary event_ref=MaxUint32 on (gw01, 5) -> counted (#3), retransmit with new event_seq deduped
+	now = now.Add(1 * time.Second)
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:   "iot/v1/gw/gw01/uplink/alert",
+		payload: []byte(fmt.Sprintf(`{"node_id": 5, "gateway_epoch": "ep-1", "event_seq": "15", "buffered": false, "data": {"event_ref": %d, "event_code": 1, "event_value": 3}, "rf": {"rssi_dbm": -80, "snr_db": 8.0}}`, uint32(math.MaxUint32))),
+	})
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:   "iot/v1/gw/gw01/uplink/alert",
+		payload: []byte(fmt.Sprintf(`{"node_id": 5, "gateway_epoch": "ep-1", "event_seq": "16", "buffered": false, "data": {"event_ref": %d, "event_code": 1, "event_value": 3}, "rf": {"rssi_dbm": -25, "snr_db": 18.0}}`, uint32(math.MaxUint32))),
+	})
+
+	// 5. Buffered replay (buffered: true) with fresh event_ref=1003 -> ignored by test-mode tracker
+	now = now.Add(1 * time.Second)
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:   "iot/v1/gw/gw01/uplink/alert",
+		payload: []byte(`{"node_id": 5, "gateway_epoch": "ep-1", "event_seq": "17", "buffered": true, "data": {"event_ref": 1003, "event_code": 1, "event_value": 4}, "rf": {"rssi_dbm": -30, "snr_db": 19.0}}`),
+	})
+
+	// 6. Same event_ref=1001 on different node (gw01, 6) and different gateway (gw02, 5) -> counted independently
+	now = now.Add(1 * time.Second)
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:   "iot/v1/gw/gw01/uplink/alert",
+		payload: []byte(`{"node_id": 6, "gateway_epoch": "ep-1", "event_seq": "18", "buffered": false, "data": {"event_ref": 1001, "event_code": 1, "event_value": 1}, "rf": {"rssi_dbm": -84, "snr_db": 6.5}}`),
+	})
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:   "iot/v1/gw/gw02/uplink/alert",
+		payload: []byte(`{"node_id": 5, "gateway_epoch": "ep-2", "event_seq": "1", "buffered": false, "data": {"event_ref": 1001, "event_code": 1, "event_value": 1}, "rf": {"rssi_dbm": -76, "snr_db": 10.5}}`),
+	})
+
+	snap := tracker.Snapshot()
+	if len(snap.Nodes) != 3 {
+		t.Fatalf("expected 3 nodes in snapshot, got %d", len(snap.Nodes))
+	}
+
+	// (gw01, 5): 3 packets, avg_rssi = (-70 + -90 + -80)/3 = -80.0, avg_snr = (9.0 + 7.0 + 8.0)/3 = 8.0
+	n5 := snap.Nodes[0]
+	if n5.ReceivedPackets != 3 {
+		t.Errorf("(gw01, 5): received_packets = %d, want 3", n5.ReceivedPackets)
+	}
+	if n5.AvgRSSIDbm == nil || *n5.AvgRSSIDbm != -80.0 {
+		t.Errorf("(gw01, 5): avg_rssi_dbm = %v, want -80.0", n5.AvgRSSIDbm)
+	}
+	if n5.AvgSNRDb == nil || *n5.AvgSNRDb != 8.0 {
+		t.Errorf("(gw01, 5): avg_snr_db = %v, want 8.0", n5.AvgSNRDb)
+	}
+
+	// (gw01, 6): 1 packet, rssi=-84.0, snr=6.5
+	n6 := snap.Nodes[1]
+	if n6.ReceivedPackets != 1 {
+		t.Errorf("(gw01, 6): received_packets = %d, want 1", n6.ReceivedPackets)
+	}
+	if n6.AvgRSSIDbm == nil || *n6.AvgRSSIDbm != -84.0 {
+		t.Errorf("(gw01, 6): avg_rssi_dbm = %v, want -84.0", n6.AvgRSSIDbm)
+	}
+	if n6.AvgSNRDb == nil || *n6.AvgSNRDb != 6.5 {
+		t.Errorf("(gw01, 6): avg_snr_db = %v, want 6.5", n6.AvgSNRDb)
+	}
+
+	// (gw02, 5): 1 packet, rssi=-76.0, snr=10.5
+	gw2n5 := snap.Nodes[2]
+	if gw2n5.ReceivedPackets != 1 {
+		t.Errorf("(gw02, 5): received_packets = %d, want 1", gw2n5.ReceivedPackets)
+	}
+	if gw2n5.AvgRSSIDbm == nil || *gw2n5.AvgRSSIDbm != -76.0 {
+		t.Errorf("(gw02, 5): avg_rssi_dbm = %v, want -76.0", gw2n5.AvgRSSIDbm)
+	}
+	if gw2n5.AvgSNRDb == nil || *gw2n5.AvgSNRDb != 10.5 {
+		t.Errorf("(gw02, 5): avg_snr_db = %v, want 10.5", gw2n5.AvgSNRDb)
+	}
+}
+
+func TestHandleAlertMessage_TestMode_InvalidEventRefFallsBackToEventIDAndDuplicate(t *testing.T) {
+	now := time.Date(2026, 12, 7, 17, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	tracker := testmode.NewSessionTracker(testmode.WithClock(clock))
+	if _, err := tracker.StartWithPublish(context.Background(), []testmode.NodeTarget{
+		{GatewayID: "gw01", NodeID: 5},
+	}, func(context.Context, []string) error { return nil }); err != nil {
+		t.Fatalf("StartWithPublish failed: %v", err)
+	}
+
+	sub := NewGatewayStatusSubscriber(
+		"tcp://localhost:1883",
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		WithTestModeTracker(tracker),
+		WithClock(clock),
+	)
+
+	now = now.Add(1 * time.Second)
+	// Invalid event_ref=0 with explicit event_seq -> dedup by event_id
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:   "iot/v1/gw/gw01/uplink/alert",
+		payload: []byte(`{"node_id": 5, "gateway_epoch": "ep-1", "event_seq": "200", "data": {"event_ref": 0}, "rf": {"rssi_dbm": -80, "snr_db": 8.0}}`),
+	})
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:   "iot/v1/gw/gw01/uplink/alert",
+		payload: []byte(`{"node_id": 5, "gateway_epoch": "ep-1", "event_seq": "200", "data": {"event_ref": 0}, "rf": {"rssi_dbm": -20, "snr_db": 20.0}}`),
+	})
+
+	// Invalid negative event_ref=-5 with distinct event_seq -> counted by event_id fallback
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:   "iot/v1/gw/gw01/uplink/alert",
+		payload: []byte(`{"node_id": 5, "gateway_epoch": "ep-1", "event_seq": "201", "data": {"event_ref": -5}, "rf": {"rssi_dbm": -90, "snr_db": 10.0}}`),
+	})
+
+	// Invalid fractional event_ref=3.14 without event_seq: duplicate=true skipped, duplicate=false counted
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:     "iot/v1/gw/gw01/uplink/alert",
+		payload:   []byte(`{"node_id": 5, "data": {"event_ref": 3.14}, "rf": {"rssi_dbm": -10, "snr_db": 25.0}}`),
+		duplicate: true,
+	})
+	sub.handleAlertMessage(nil, &mockMessage{
+		topic:     "iot/v1/gw/gw01/uplink/alert",
+		payload:   []byte(`{"node_id": 5, "data": {"event_ref": 3.14}, "rf": {"rssi_dbm": -70, "snr_db": 6.0}}`),
+		duplicate: false,
+	})
+
+	snap := tracker.Snapshot()
+	n5 := snap.Nodes[0]
+	if n5.ReceivedPackets != 3 {
+		t.Errorf("received_packets = %d, want 3", n5.ReceivedPackets)
+	}
+	if n5.AvgRSSIDbm == nil || *n5.AvgRSSIDbm != -80.0 {
+		t.Errorf("avg_rssi_dbm = %v, want -80.0", n5.AvgRSSIDbm)
+	}
+	if n5.AvgSNRDb == nil || *n5.AvgSNRDb != 8.0 {
+		t.Errorf("avg_snr_db = %v, want 8.0", n5.AvgSNRDb)
+	}
 }

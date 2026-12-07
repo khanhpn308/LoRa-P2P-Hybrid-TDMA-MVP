@@ -238,6 +238,18 @@ func (t *SessionTracker) Stop() (StatusSnapshot, error) {
 	return t.snapshotLocked(now), nil
 }
 
+// EventRefDedupKey builds a deterministic, collision-proof deduplication key for a LoRa uplink
+// packet identified by (gatewayID, nodeID, eventRef). It uses '/' separators (disallowed in
+// gatewayIDPattern) so keys cannot collide with colon-delimited fallback MQTT event IDs
+// (gatewayID:epoch:seq). Returns "" if eventRef == 0, gatewayID is invalid, or nodeID is
+// outside [1, 254].
+func EventRefDedupKey(gatewayID string, nodeID int, eventRef uint32) string {
+	if eventRef == 0 || !gatewayIDPattern.MatchString(gatewayID) || nodeID < 1 || nodeID > 254 {
+		return ""
+	}
+	return fmt.Sprintf("ref/%s/%d/%d", gatewayID, nodeID, eventRef)
+}
+
 // RecordPacket counts an incoming uplink packet if the session is active (not stopped), its timestamp
 // falls within the strict [started_at, ends_at) window, and its (gatewayID, nodeID) belongs to the session.
 func (t *SessionTracker) RecordPacket(
@@ -248,6 +260,28 @@ func (t *SessionTracker) RecordPacket(
 	receivedAt time.Time,
 ) bool {
 	return t.RecordPacketWithKey(gatewayID, nodeID, "", rssiDbm, snrDb, receivedAt)
+}
+
+// RecordPacketWithEventRef counts an incoming uplink packet using (gatewayID, nodeID, eventRef)
+// deduplication when eventRef > 0, and otherwise falls back to RecordPacketWithKey with
+// fallbackEventKey (deduplicating when non-empty, or counting unkeyed when empty).
+func (t *SessionTracker) RecordPacketWithEventRef(
+	gatewayID string,
+	nodeID int,
+	eventRef uint32,
+	fallbackEventKey string,
+	rssiDbm *float64,
+	snrDb *float64,
+	receivedAt time.Time,
+) bool {
+	if eventRef > 0 {
+		key := EventRefDedupKey(gatewayID, nodeID, eventRef)
+		if key == "" {
+			return false
+		}
+		return t.RecordPacketWithKey(gatewayID, nodeID, key, rssiDbm, snrDb, receivedAt)
+	}
+	return t.RecordPacketWithKey(gatewayID, nodeID, fallbackEventKey, rssiDbm, snrDb, receivedAt)
 }
 
 // RecordPacketWithKey counts an incoming uplink packet if its timestamp falls within the strict
