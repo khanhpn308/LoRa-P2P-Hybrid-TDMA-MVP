@@ -8,6 +8,7 @@
  */
 
 #include <assert.h>
+#include <inttypes.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -37,6 +38,17 @@ extern void gateway_radio_bridge_test_set_downlink_counter(uint32_t value);
 
 const uint8_t DEFAULT_NONCE_PREFIX[8] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08};
 
+typedef enum {
+    BRIDGE_EVT_WAL_PUSH = 1,
+    BRIDGE_EVT_DELAY,
+    BRIDGE_EVT_TX,
+    BRIDGE_EVT_START_RX_CONT,
+    BRIDGE_EVT_RF_METRICS,
+    BRIDGE_EVT_PUBLISH_EVENT,
+} bridge_call_event_t;
+
+#define BRIDGE_CALL_LOG_MAX (32U)
+
 typedef struct {
     esp_err_t confirm_ret;
     uint32_t  confirm_calls;
@@ -64,24 +76,49 @@ typedef struct {
     uint32_t  last_ack_frame_counter;
     uint32_t  last_ack_event_ref;
 
+    uint32_t  start_rx_cont_calls;
+
     esp_err_t hb_ret;
     uint32_t  hb_calls;
     uint8_t   last_hb_buf[32];
     size_t    last_hb_len;
 
+    esp_err_t wal_ret;
     uint32_t  wal_push_calls;
     gateway_wal_event_t last_wal_event;
     uint32_t  publish_event_calls;
+    char      last_alert_payload[GATEWAY_TRANSPORT_MAX_PAYLOAD_LEN + 1U];
+    size_t    last_alert_payload_len;
+    uint64_t  rf_seq_counter;
     uint32_t  rf_metrics_calls;
+    uint64_t  last_rf_metrics_seq;
+    uint64_t  last_alert_block_seq;
     uint32_t  liveness_event_calls;
     uint8_t   last_liveness_node_id;
 
     uint32_t  delay_calls;
+    TickType_t last_delay_ticks;
+
+    bridge_call_event_t call_log[BRIDGE_CALL_LOG_MAX];
+    size_t    call_log_count;
 } bridge_mock_state_t;
 
 static bridge_mock_state_t s_mock;
 static gateway_v2_join_engine_t s_test_join_engine;
 static gateway_wal_t s_test_wal;
+
+static void record_call_event(bridge_call_event_t ev)
+{
+    if (s_mock.call_log_count < BRIDGE_CALL_LOG_MAX) {
+        s_mock.call_log[s_mock.call_log_count++] = ev;
+    }
+}
+
+static void clear_call_log(void)
+{
+    memset(s_mock.call_log, 0, sizeof(s_mock.call_log));
+    s_mock.call_log_count = 0U;
+}
 
 static void reset_mock_state(void)
 {
@@ -93,6 +130,7 @@ static void reset_mock_state(void)
     s_mock.deser_ret = ESP_OK;
     s_mock.tx_ret = ESP_OK;
     s_mock.hb_ret = ESP_OK;
+    s_mock.wal_ret = ESP_OK;
     s_mock.confirm_finish_len = LORA_MAC_V2_LEN_DOWN_JOIN_FINISH;
     for (size_t i = 0; i < LORA_MAC_V2_LEN_DOWN_JOIN_FINISH; i++) {
         s_mock.confirm_finish_bytes[i] = (uint8_t)(0xA0U + i);
@@ -118,8 +156,9 @@ static void reset_mock_state(void)
 
 void vTaskDelay(TickType_t xTicksToDelay)
 {
-    (void)xTicksToDelay;
     s_mock.delay_calls++;
+    s_mock.last_delay_ticks = xTicksToDelay;
+    record_call_event(BRIDGE_EVT_DELAY);
 }
 
 TaskHandle_t xTaskCreateStatic(TaskFunction_t pxTaskCode,
@@ -201,6 +240,7 @@ esp_err_t sx1276_tx(const uint8_t *payload, uint8_t length, TickType_t timeout_t
     s_mock.tx_calls++;
     s_mock.last_tx_len = length;
     s_mock.last_tx_timeout = timeout_ticks;
+    record_call_event(BRIDGE_EVT_TX);
     if (payload != NULL && length > 0U) {
         memcpy(s_mock.last_tx_buf, payload, length);
         if (length == LORA_MAC_V2_LEN_DOWN_EVENT_ACK &&
@@ -222,6 +262,8 @@ esp_err_t sx1276_tx(const uint8_t *payload, uint8_t length, TickType_t timeout_t
 
 esp_err_t sx1276_start_rx_continuous(void)
 {
+    s_mock.start_rx_cont_calls++;
+    record_call_event(BRIDGE_EVT_START_RX_CONT);
     return ESP_OK;
 }
 
@@ -255,9 +297,19 @@ esp_err_t gateway_transport_publish_join_relay(const uint8_t *payload, size_t le
 
 esp_err_t gateway_transport_publish_event(const uint8_t *payload, size_t len)
 {
-    (void)payload;
-    (void)len;
     s_mock.publish_event_calls++;
+    record_call_event(BRIDGE_EVT_PUBLISH_EVENT);
+    s_mock.last_alert_payload_len = 0U;
+    s_mock.last_alert_payload[0] = '\0';
+    if (payload != NULL && len > 0U) {
+        size_t copy_len = len;
+        if (copy_len > GATEWAY_TRANSPORT_MAX_PAYLOAD_LEN) {
+            copy_len = GATEWAY_TRANSPORT_MAX_PAYLOAD_LEN;
+        }
+        memcpy(s_mock.last_alert_payload, payload, copy_len);
+        s_mock.last_alert_payload[copy_len] = '\0';
+        s_mock.last_alert_payload_len = copy_len;
+    }
     return ESP_OK;
 }
 
@@ -273,6 +325,36 @@ const char *gateway_rf_metrics_get_epoch(void)
     return "01234567-89ab-cdef-0123-456789abcdef";
 }
 
+uint64_t gateway_rf_metrics_next_seq(void)
+{
+    return ++s_mock.rf_seq_counter;
+}
+
+esp_err_t gateway_rf_metrics_record_and_publish_node_with_seq(uint8_t node_id,
+                                                              uint8_t channel_idx,
+                                                              int16_t rssi_dbm,
+                                                              int8_t snr_db_quarter,
+                                                              uint64_t rx_monotonic_us,
+                                                              const char *source,
+                                                              bool is_mic_verified,
+                                                              uint64_t sample_seq)
+{
+    (void)node_id;
+    (void)channel_idx;
+    (void)rssi_dbm;
+    (void)snr_db_quarter;
+    (void)rx_monotonic_us;
+    (void)source;
+    (void)is_mic_verified;
+    if (source == NULL || sample_seq == 0U) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    s_mock.rf_metrics_calls++;
+    s_mock.last_rf_metrics_seq = sample_seq;
+    record_call_event(BRIDGE_EVT_RF_METRICS);
+    return ESP_OK;
+}
+
 esp_err_t gateway_rf_metrics_record_and_publish_node(uint8_t node_id,
                                                      uint8_t channel_idx,
                                                      int16_t rssi_dbm,
@@ -282,18 +364,18 @@ esp_err_t gateway_rf_metrics_record_and_publish_node(uint8_t node_id,
                                                      bool is_mic_verified,
                                                      uint64_t *out_sample_seq)
 {
-    (void)node_id;
-    (void)channel_idx;
-    (void)rssi_dbm;
-    (void)snr_db_quarter;
-    (void)rx_monotonic_us;
-    (void)source;
-    (void)is_mic_verified;
-    s_mock.rf_metrics_calls++;
+    uint64_t seq = gateway_rf_metrics_next_seq();
     if (out_sample_seq != NULL) {
-        *out_sample_seq = (uint64_t)s_mock.rf_metrics_calls;
+        *out_sample_seq = seq;
     }
-    return ESP_OK;
+    return gateway_rf_metrics_record_and_publish_node_with_seq(node_id,
+                                                               channel_idx,
+                                                               rssi_dbm,
+                                                               snr_db_quarter,
+                                                               rx_monotonic_us,
+                                                               source,
+                                                               is_mic_verified,
+                                                               seq);
 }
 
 esp_err_t gateway_rf_metrics_format_alert_block(char *buf,
@@ -304,13 +386,17 @@ esp_err_t gateway_rf_metrics_format_alert_block(char *buf,
                                                 int16_t rssi_dbm,
                                                 int8_t snr_db_quarter)
 {
-    (void)sample_seq;
     (void)rx_monotonic_us;
     (void)channel_idx;
     (void)rssi_dbm;
     (void)snr_db_quarter;
-    if (buf != NULL && buf_size > 0U) {
-        buf[0] = '\0';
+    s_mock.last_alert_block_seq = sample_seq;
+    if (buf == NULL || buf_size == 0U) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    int n = snprintf(buf, buf_size, "\"rf\":{\"sample_seq\":\"%" PRIu64 "\"}", sample_seq);
+    if (n < 0 || (size_t)n >= buf_size) {
+        return ESP_ERR_INVALID_SIZE;
     }
     return ESP_OK;
 }
@@ -391,10 +477,11 @@ esp_err_t gateway_wal_push(gateway_wal_t *wal, const gateway_wal_event_t *event)
 {
     (void)wal;
     s_mock.wal_push_calls++;
+    record_call_event(BRIDGE_EVT_WAL_PUSH);
     if (event != NULL) {
         s_mock.last_wal_event = *event;
     }
-    return ESP_OK;
+    return s_mock.wal_ret;
 }
 
 esp_err_t lora_mac_v2_header_parse(const uint8_t *raw_buf, size_t len, lora_mac_v2_header_t *out_hdr)
@@ -1422,6 +1509,131 @@ static void test_up_event_arq_retry_bound_and_fresh_reset(void)
     printf("PASSED\n");
 }
 
+static void test_up_event_fast_sifs_order_and_seq_consistency(void)
+{
+    printf("Running test_up_event_fast_sifs_order_and_seq_consistency ... ");
+    reset_mock_state();
+    clear_call_log();
+
+    assert(GATEWAY_EVENT_ACK_SIFS_MS == 10U);
+
+    sx1276_rx_frame_t frame = build_up_event_frame(7U, 0U, 200U, 900U, 1700000100U, 3U, 512);
+    esp_err_t err = process_radio_frame(&frame);
+    assert(err == ESP_OK);
+
+    /* Exact deterministic Fast-SIFS order: WAL -> SIFS DELAY -> TX -> START_RX_CONT -> RF_METRICS -> PUBLISH_EVENT */
+    assert(s_mock.call_log_count == 6U);
+    assert(s_mock.call_log[0] == BRIDGE_EVT_WAL_PUSH);
+    assert(s_mock.call_log[1] == BRIDGE_EVT_DELAY);
+    assert(s_mock.call_log[2] == BRIDGE_EVT_TX);
+    assert(s_mock.call_log[3] == BRIDGE_EVT_START_RX_CONT);
+    assert(s_mock.call_log[4] == BRIDGE_EVT_RF_METRICS);
+    assert(s_mock.call_log[5] == BRIDGE_EVT_PUBLISH_EVENT);
+
+    assert(s_mock.delay_calls == 1U);
+    assert(s_mock.last_delay_ticks == pdMS_TO_TICKS(GATEWAY_EVENT_ACK_SIFS_MS));
+    assert(s_mock.start_rx_cont_calls == 1U);
+
+    /* Sample sequence consistency across WAL, rf_metrics, alert block, and alert JSON */
+    uint64_t expected_seq = s_mock.last_wal_event.sample_seq;
+    assert(expected_seq == 1U);
+    assert(s_mock.last_rf_metrics_seq == expected_seq);
+    assert(s_mock.last_alert_block_seq == expected_seq);
+    assert(strstr(s_mock.last_alert_payload, "\"event_seq\":\"1\"") != NULL);
+    assert(strstr(s_mock.last_alert_payload, "\"rf\":{\"sample_seq\":\"1\"}") != NULL);
+    assert(strstr(s_mock.last_alert_payload, ":1\",\"gateway_id\":\"gw-test-01\"") != NULL);
+
+    printf("PASSED\n");
+}
+
+static void test_up_event_wal_push_failure_fails_closed(void)
+{
+    printf("Running test_up_event_wal_push_failure_fails_closed ... ");
+    reset_mock_state();
+    clear_call_log();
+    s_mock.wal_ret = ESP_FAIL;
+
+    sx1276_rx_frame_t frame = build_up_event_frame(8U, 0U, 300U, 950U, 1700000110U, 2U, 77);
+    esp_err_t err = process_radio_frame(&frame);
+    assert(err == ESP_FAIL);
+    assert(s_mock.wal_push_calls == 1U);
+    assert(s_mock.tx_calls == 0U);
+    assert(s_mock.delay_calls == 0U);
+    assert(s_mock.start_rx_cont_calls == 0U);
+    assert(s_mock.rf_metrics_calls == 0U);
+    assert(s_mock.publish_event_calls == 0U);
+
+    /* Once WAL recovers, re-submitting same (fc, ref) succeeds as FRESH (dedup was NOT recorded on failure) */
+    s_mock.wal_ret = ESP_OK;
+    clear_call_log();
+    err = process_radio_frame(&frame);
+    assert(err == ESP_OK);
+    assert(s_mock.wal_push_calls == 2U);
+    assert(s_mock.tx_calls == 1U);
+    assert(s_mock.start_rx_cont_calls == 1U);
+    assert(s_mock.rf_metrics_calls == 1U);
+    assert(s_mock.publish_event_calls == 1U);
+    assert(s_mock.call_log_count == 6U);
+    assert(s_mock.call_log[0] == BRIDGE_EVT_WAL_PUSH);
+    assert(s_mock.call_log[2] == BRIDGE_EVT_TX);
+    assert(s_mock.call_log[3] == BRIDGE_EVT_START_RX_CONT);
+    assert(s_mock.call_log[4] == BRIDGE_EVT_RF_METRICS);
+    assert(s_mock.call_log[5] == BRIDGE_EVT_PUBLISH_EVENT);
+
+    printf("PASSED\n");
+}
+
+static void test_up_event_immediate_rxcont_restore_on_tx_error_and_arq_retry(void)
+{
+    printf("Running test_up_event_immediate_rxcont_restore_on_tx_error_and_arq_retry ... ");
+    reset_mock_state();
+    clear_call_log();
+
+    /* 1. FRESH UP_EVENT where TX fails with ESP_ERR_TIMEOUT still restores RXCONT immediately before RF metrics & publish */
+    s_mock.tx_ret = ESP_ERR_TIMEOUT;
+    sx1276_rx_frame_t fresh = build_up_event_frame(9U, 0U, 400U, 1000U, 1700000120U, 1U, 33);
+    esp_err_t err = process_radio_frame(&fresh);
+    assert(err == ESP_ERR_TIMEOUT);
+    assert(s_mock.call_log_count == 6U);
+    assert(s_mock.call_log[0] == BRIDGE_EVT_WAL_PUSH);
+    assert(s_mock.call_log[1] == BRIDGE_EVT_DELAY);
+    assert(s_mock.call_log[2] == BRIDGE_EVT_TX);
+    assert(s_mock.call_log[3] == BRIDGE_EVT_START_RX_CONT);
+    assert(s_mock.call_log[4] == BRIDGE_EVT_RF_METRICS);
+    assert(s_mock.call_log[5] == BRIDGE_EVT_PUBLISH_EVENT);
+    assert(s_mock.last_delay_ticks == pdMS_TO_TICKS(GATEWAY_EVENT_ACK_SIFS_MS));
+    assert(s_mock.start_rx_cont_calls == 1U);
+
+    /* 2. ARQ RETRY with TX OK -> DELAY(SIFS) -> TX -> START_RX_CONT (no WAL/RF_METRICS/PUBLISH_EVENT) */
+    s_mock.tx_ret = ESP_OK;
+    clear_call_log();
+    err = process_radio_frame(&fresh);
+    assert(err == ESP_OK);
+    assert(s_mock.call_log_count == 3U);
+    assert(s_mock.call_log[0] == BRIDGE_EVT_DELAY);
+    assert(s_mock.call_log[1] == BRIDGE_EVT_TX);
+    assert(s_mock.call_log[2] == BRIDGE_EVT_START_RX_CONT);
+    assert(s_mock.last_delay_ticks == pdMS_TO_TICKS(GATEWAY_EVENT_ACK_SIFS_MS));
+    assert(s_mock.wal_push_calls == 1U);
+    assert(s_mock.rf_metrics_calls == 1U);
+    assert(s_mock.publish_event_calls == 1U);
+    assert(s_mock.start_rx_cont_calls == 2U);
+
+    /* 3. ARQ RETRY with TX error -> still executes DELAY(SIFS) -> TX -> START_RX_CONT */
+    s_mock.tx_ret = ESP_ERR_TIMEOUT;
+    clear_call_log();
+    err = process_radio_frame(&fresh);
+    assert(err == ESP_ERR_TIMEOUT);
+    assert(s_mock.call_log_count == 3U);
+    assert(s_mock.call_log[0] == BRIDGE_EVT_DELAY);
+    assert(s_mock.call_log[1] == BRIDGE_EVT_TX);
+    assert(s_mock.call_log[2] == BRIDGE_EVT_START_RX_CONT);
+    assert(s_mock.last_delay_ticks == pdMS_TO_TICKS(GATEWAY_EVENT_ACK_SIFS_MS));
+    assert(s_mock.start_rx_cont_calls == 3U);
+
+    printf("PASSED\n");
+}
+
 int main(void)
 {
     test_up_join_key_conf_valid_publishes_handshake_done();
@@ -1442,6 +1654,9 @@ int main(void)
     test_up_event_key_lookup_failure_has_no_side_effects();
     test_up_event_truncated_and_oversized_frames_have_no_side_effects();
     test_up_event_arq_retry_bound_and_fresh_reset();
+    test_up_event_fast_sifs_order_and_seq_consistency();
+    test_up_event_wal_push_failure_fails_closed();
+    test_up_event_immediate_rxcont_restore_on_tx_error_and_arq_retry();
 
     printf("All Gateway Radio Bridge unit tests PASSED successfully!\n");
     return 0;

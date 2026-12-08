@@ -4,6 +4,7 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "mbedtls/platform_util.h"
+#include <inttypes.h>
 #include <string.h>
 
 #ifdef ESP_PLATFORM
@@ -42,6 +43,9 @@ static gateway_transport_status_cb_t s_transport_status_cb = NULL;
 static uint32_t s_dropped_events = 0;
 static uint32_t s_published_events = 0;
 static uint32_t s_queued_events = 0;
+#ifndef ESP_PLATFORM
+static uint32_t s_host_queue_depth = 0U;
+#endif
 
 #ifdef ESP_PLATFORM
 static QueueHandle_t s_outbound_queue = NULL;
@@ -262,6 +266,43 @@ static void on_mqtt_downlink(const char *topic, size_t topic_len,
     }
 }
 
+static uint32_t get_effective_high_prio_reserve(void)
+{
+    const uint32_t cap = (uint32_t)GATEWAY_TRANSPORT_QUEUE_CAPACITY;
+    const uint32_t reserve = (uint32_t)GATEWAY_TRANSPORT_HIGH_PRIO_RESERVE;
+    if (cap <= 1U) {
+        return 0U;
+    }
+    if (reserve >= cap) {
+        return cap - 1U;
+    }
+    return reserve;
+}
+
+static bool is_low_priority_outbound_msg(gateway_msg_type_t type,
+                                         const uint8_t *payload,
+                                         size_t len)
+{
+    switch (type) {
+    case GATEWAY_MSG_TYPE_RF_METRICS:
+    case GATEWAY_MSG_TYPE_SCHEDULE_ACK:
+        return true;
+    case GATEWAY_MSG_TYPE_HEARTBEAT:
+        if (payload != NULL &&
+            len == sizeof(gateway_handshake_done_pkt_t) &&
+            payload[0] == HEARTBEAT_TYPE_HANDSHAKE_DONE) {
+            return false;
+        }
+        return true;
+    case GATEWAY_MSG_TYPE_EVENT:
+    case GATEWAY_MSG_TYPE_JOIN_RELAY:
+    case GATEWAY_MSG_TYPE_SESSION_KEY_ACK:
+    case GATEWAY_MSG_TYPE_STATUS:
+    default:
+        return false;
+    }
+}
+
 static esp_err_t enqueue_outbound(gateway_msg_type_t type, const uint8_t *payload, size_t len)
 {
     if (payload == NULL || len == 0 || len > GATEWAY_TRANSPORT_MAX_PAYLOAD_LEN) {
@@ -272,9 +313,22 @@ static esp_err_t enqueue_outbound(gateway_msg_type_t type, const uint8_t *payloa
         return ESP_ERR_INVALID_STATE;
     }
 
+    const uint32_t high_prio_reserve = get_effective_high_prio_reserve();
+    const bool low_prio = is_low_priority_outbound_msg(type, payload, len);
+
 #ifdef ESP_PLATFORM
     if (s_outbound_queue == NULL) {
         return ESP_ERR_INVALID_STATE;
+    }
+
+    const UBaseType_t free_slots = uxQueueSpacesAvailable(s_outbound_queue);
+    if (low_prio && (uint32_t)free_slots < high_prio_reserve) {
+        s_dropped_events++;
+        ESP_LOGW(TAG,
+                 "Outbound queue headroom reserved (free=%" PRIu32 " < reserve=%" PRIu32 ", cap=%" PRIu32 "), shedding low-prio type=%d (total dropped=%" PRIu32 ")",
+                 (uint32_t)free_slots, high_prio_reserve, (uint32_t)GATEWAY_TRANSPORT_QUEUE_CAPACITY,
+                 (int)type, s_dropped_events);
+        return ESP_ERR_NO_MEM;
     }
 
     gateway_outbound_msg_t msg;
@@ -286,17 +340,31 @@ static esp_err_t enqueue_outbound(gateway_msg_type_t type, const uint8_t *payloa
     BaseType_t res = xQueueSend(s_outbound_queue, &msg, 0);
     if (res != pdTRUE) {
         s_dropped_events++;
-        ESP_LOGW(TAG, "Outbound queue full (cap=%d), dropping event (total dropped=%" PRIu32 ")",
-                 GATEWAY_TRANSPORT_QUEUE_CAPACITY, s_dropped_events);
+        ESP_LOGW(TAG, "Outbound queue full (cap=%" PRIu32 "), dropping event (total dropped=%" PRIu32 ")",
+                 (uint32_t)GATEWAY_TRANSPORT_QUEUE_CAPACITY, s_dropped_events);
         return ESP_ERR_NO_MEM;
     }
 
     s_queued_events++;
     return ESP_OK;
 #else
-    (void)type;
-    (void)payload;
-    (void)len;
+    const uint32_t cap = (uint32_t)GATEWAY_TRANSPORT_QUEUE_CAPACITY;
+    const uint32_t free_slots = (s_host_queue_depth < cap) ? (cap - s_host_queue_depth) : 0U;
+    if (low_prio && free_slots < high_prio_reserve) {
+        s_dropped_events++;
+        ESP_LOGW(TAG,
+                 "Outbound queue headroom reserved (free=%" PRIu32 " < reserve=%" PRIu32 ", cap=%" PRIu32 "), shedding low-prio type=%d (total dropped=%" PRIu32 ")",
+                 free_slots, high_prio_reserve, cap, (int)type, s_dropped_events);
+        return ESP_ERR_NO_MEM;
+    }
+    if (free_slots == 0U) {
+        s_dropped_events++;
+        ESP_LOGW(TAG, "Outbound queue full (cap=%" PRIu32 "), dropping event (total dropped=%" PRIu32 ")",
+                 cap, s_dropped_events);
+        return ESP_ERR_NO_MEM;
+    }
+
+    s_host_queue_depth++;
     s_queued_events++;
     return ESP_OK;
 #endif
@@ -434,6 +502,9 @@ esp_err_t gateway_transport_init(const gateway_transport_config_t *cfg)
     s_dropped_events = 0;
     s_published_events = 0;
     s_queued_events = 0;
+#ifndef ESP_PLATFORM
+    s_host_queue_depth = 0U;
+#endif
 
 #ifdef ESP_PLATFORM
     s_state_mutex = xSemaphoreCreateMutex();
@@ -730,6 +801,9 @@ esp_err_t gateway_transport_deinit(void)
     s_test_mode_cb = NULL;
     s_transport_status_cb = NULL;
     memset(&s_config, 0, sizeof(s_config));
+#ifndef ESP_PLATFORM
+    s_host_queue_depth = 0U;
+#endif
     s_initialized = false;
     return ESP_OK;
 }
@@ -739,5 +813,17 @@ void gateway_transport_test_dispatch_downlink(const char *topic, size_t topic_le
                                               const uint8_t *data, size_t data_len)
 {
     on_mqtt_downlink(topic, topic_len, data, data_len);
+}
+
+uint32_t gateway_transport_test_get_host_queue_depth(void)
+{
+    return s_host_queue_depth;
+}
+
+uint32_t gateway_transport_test_drain_host_queue(uint32_t count)
+{
+    uint32_t drained = (count <= s_host_queue_depth) ? count : s_host_queue_depth;
+    s_host_queue_depth -= drained;
+    return drained;
 }
 #endif /* !ESP_PLATFORM */

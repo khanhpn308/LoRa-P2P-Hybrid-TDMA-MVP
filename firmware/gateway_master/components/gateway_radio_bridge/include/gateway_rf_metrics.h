@@ -56,6 +56,34 @@ const char *gateway_rf_metrics_get_epoch(void);
 uint64_t gateway_rf_metrics_next_seq(void);
 
 /**
+ * @brief Record node uplink RF observation in thread-safe bounded cache and publish to MQTT
+ *        using a caller-allocated sample sequence number.
+ *
+ * Task context only. Caller must obtain @p sample_seq via gateway_rf_metrics_next_seq()
+ * (must be non-zero). Does not take ownership of @p source (borrowed read-only string).
+ *
+ * @param node_id Transmitting node ID (1..32 cached; values > 32 published without cache write).
+ * @param channel_idx VN920 channel index (0..10).
+ * @param rssi_dbm Packet RSSI with HF correction and nearest-integer rounding.
+ * @param snr_db_quarter Signed raw RegPktSnrValue (0.25 dB / LSB).
+ * @param rx_monotonic_us ESP32 monotonic microsecond latch at RxDone.
+ * @param source Packet type ("UP_EVENT" or "UP_HEARTBEAT_ACK"), non-NULL.
+ * @param is_mic_verified True if authenticated with MIC, false if unauthenticated/CRC only.
+ * @param sample_seq Non-zero monotonic sequence number allocated via gateway_rf_metrics_next_seq().
+ * @return ESP_OK on success, ESP_ERR_INVALID_ARG on NULL source / out-of-range channel / zero sample_seq,
+ *         ESP_ERR_INVALID_STATE if uninitialized, ESP_ERR_INVALID_SIZE on JSON truncation,
+ *         or transport publish error code.
+ */
+esp_err_t gateway_rf_metrics_record_and_publish_node_with_seq(uint8_t node_id,
+                                                              uint8_t channel_idx,
+                                                              int16_t rssi_dbm,
+                                                              int8_t snr_db_quarter,
+                                                              uint64_t rx_monotonic_us,
+                                                              const char *source,
+                                                              bool is_mic_verified,
+                                                              uint64_t sample_seq);
+
+/**
  * @brief Record node uplink RF observation in thread-safe bounded cache and publish to MQTT.
  *
  * @param node_id Transmitting node ID (1..32).

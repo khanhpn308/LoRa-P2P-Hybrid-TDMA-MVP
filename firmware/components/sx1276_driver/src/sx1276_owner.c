@@ -8,7 +8,9 @@
 
 static const char *TAG = "sx1276_owner";
 
-#define SX1276_CMD_QUEUE_LEN 8U
+#define SX1276_CMD_QUEUE_LEN   8U
+#define SX1276_NOTIFY_BIT_DIO0 (1UL << 0)
+#define SX1276_NOTIFY_BIT_CMD  (1UL << 1)
 
 static TaskHandle_t         s_owner_task = NULL;
 static QueueHandle_t        s_cmd_queue = NULL;
@@ -25,10 +27,45 @@ static uint8_t              s_pool_head = 0;
 
 void IRAM_ATTR sx1276_owner_dio0_isr(void *arg)
 {
+    (void)arg;
     BaseType_t higher_woken = pdFALSE;
     if (s_owner_task != NULL) {
-        vTaskNotifyGiveFromISR(s_owner_task, &higher_woken);
+        (void)xTaskNotifyFromISR(s_owner_task, SX1276_NOTIFY_BIT_DIO0, eSetBits, &higher_woken);
         portYIELD_FROM_ISR(higher_woken);
+    }
+}
+
+static void clear_dio0_notify(void)
+{
+    uint32_t discarded = 0U;
+    (void)xTaskNotifyWait(SX1276_NOTIFY_BIT_DIO0, SX1276_NOTIFY_BIT_DIO0, &discarded, 0U);
+}
+
+static bool wait_for_dio0_notify(TickType_t timeout_ticks)
+{
+    const TickType_t start_tick = xTaskGetTickCount();
+    TickType_t remaining = timeout_ticks;
+
+    for (;;) {
+        uint32_t notify_bits = 0U;
+        BaseType_t got = xTaskNotifyWait(0U,
+                                         SX1276_NOTIFY_BIT_DIO0 | SX1276_NOTIFY_BIT_CMD,
+                                         &notify_bits,
+                                         remaining);
+        if (got != pdTRUE) {
+            return false;
+        }
+        if ((notify_bits & SX1276_NOTIFY_BIT_DIO0) != 0U) {
+            return true;
+        }
+        /* Woken by concurrent SX1276_NOTIFY_BIT_CMD; keep waiting within remaining budget. */
+        if (timeout_ticks != portMAX_DELAY) {
+            TickType_t elapsed = xTaskGetTickCount() - start_tick;
+            if (elapsed >= timeout_ticks) {
+                return false;
+            }
+            remaining = timeout_ticks - elapsed;
+        }
     }
 }
 
@@ -244,6 +281,21 @@ static esp_err_t execute_tx(const uint8_t *payload, uint8_t length, TickType_t t
         return ESP_ERR_INVALID_ARG;
     }
 
+    // 0. Pre-TX RX drain when transitioning out of RXCONT (RAD-002, RAD-004, ERR-005):
+    //    Capture any completed uplink already latched in silicon FIFO before STANDBY/TX.
+    if (s_current_mode == SX1276_MODE_RXCONT) {
+        uint8_t irq_flags = 0U;
+        esp_err_t pre_err = sx1276_hal_read_reg(SX1276_REG_IRQ_FLAGS, &irq_flags);
+        if (pre_err != ESP_OK) {
+            s_current_mode = SX1276_MODE_STANDBY;
+            s_diag.spi_failures++;
+            return pre_err;
+        }
+        if ((irq_flags & SX1276_IRQ_RXDONE) != 0U) {
+            (void)process_rx_packet();
+        }
+    }
+
     // 1. Switch to STANDBY
     s_current_mode = SX1276_MODE_STANDBY;
     esp_err_t err = sx1276_hal_write_reg(SX1276_REG_OP_MODE, SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_STANDBY);
@@ -287,8 +339,8 @@ static esp_err_t execute_tx(const uint8_t *payload, uint8_t length, TickType_t t
         return err;
     }
 
-    // 7. Clear stale notifications
-    ulTaskNotifyTake(pdTRUE, 0);
+    // 7. Clear stale DIO0 notifications
+    clear_dio0_notify();
 
     // 8. Transition to TX mode (0x83)
     s_current_mode = SX1276_MODE_TX;
@@ -300,10 +352,10 @@ static esp_err_t execute_tx(const uint8_t *payload, uint8_t length, TickType_t t
     }
 
     // 9. Await TxDone notification from DIO0 ISR
-    uint32_t notified = ulTaskNotifyTake(pdTRUE, timeout_ticks);
+    bool notified = wait_for_dio0_notify(timeout_ticks);
     s_current_mode = SX1276_MODE_STANDBY; // Silicon auto-reverts to STANDBY upon TxDone
 
-    if (notified == 0) {
+    if (!notified) {
         ESP_LOGE(TAG, "TX timeout waiting for TxDone");
         // Force Standby and clear TxDone
         if (sx1276_hal_write_reg(SX1276_REG_OP_MODE, SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_STANDBY) != ESP_OK) {
@@ -334,18 +386,18 @@ static esp_err_t execute_rx_single(TickType_t timeout_ticks)
     // 2. Route DIO0 to RxDone (00b)
     sx1276_hal_read_modify_write(SX1276_REG_DIO_MAPPING_1, SX1276_DIOMAPPING1_DIO0_MASK, SX1276_DIOMAPPING1_DIO0_RXDONE);
 
-    // 3. Clear stale notifications
-    ulTaskNotifyTake(pdTRUE, 0);
+    // 3. Clear stale DIO0 notifications
+    clear_dio0_notify();
 
     // 4. Enter RXSINGLE mode (0x86)
     s_current_mode = SX1276_MODE_RXSINGLE;
     sx1276_hal_write_reg(SX1276_REG_OP_MODE, SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_RXSINGLE);
 
     // 5. Stage 1 Search wait
-    uint32_t notified = ulTaskNotifyTake(pdTRUE, timeout_ticks);
+    bool notified = wait_for_dio0_notify(timeout_ticks);
     s_current_mode = SX1276_MODE_STANDBY; // Reverts to STANDBY upon RxDone or timeout
 
-    if (notified > 0) {
+    if (notified) {
         return process_rx_packet();
     }
 
@@ -372,8 +424,8 @@ static esp_err_t execute_rx_single(TickType_t timeout_ticks)
         (irq_flags & SX1276_IRQ_VALIDHEADER) != 0) {
         // Grant Stage 2 Bounded Demodulation Extension (up to 400 ms + margin)
         TickType_t demod_margin = pdMS_TO_TICKS(CONFIG_SX1276_RX_DEMOD_MARGIN_MS + 400);
-        notified = ulTaskNotifyTake(pdTRUE, demod_margin);
-        if (notified > 0) {
+        notified = wait_for_dio0_notify(demod_margin);
+        if (notified) {
             return process_rx_packet();
         }
         // Demodulator stalled
@@ -407,18 +459,18 @@ static esp_err_t execute_cad(bool *out_detected, TickType_t timeout_ticks)
     // 2. Route DIO0 to CadDone (10b in RegDioMapping1)
     sx1276_hal_read_modify_write(SX1276_REG_DIO_MAPPING_1, SX1276_DIOMAPPING1_DIO0_MASK, SX1276_DIOMAPPING1_DIO0_CADDONE);
 
-    // 3. Clear prior notifications
-    ulTaskNotifyTake(pdTRUE, 0);
+    // 3. Clear prior DIO0 notifications
+    clear_dio0_notify();
 
     // 4. Enter CAD mode (0x87)
     s_current_mode = SX1276_MODE_CAD;
     sx1276_hal_write_reg(SX1276_REG_OP_MODE, SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_CAD);
 
     // 5. Await CadDone notification
-    uint32_t notified = ulTaskNotifyTake(pdTRUE, timeout_ticks);
+    bool notified = wait_for_dio0_notify(timeout_ticks);
     s_current_mode = SX1276_MODE_STANDBY; // Reverts to STANDBY upon CadDone
 
-    if (notified == 0) {
+    if (!notified) {
         sx1276_hal_write_reg(SX1276_REG_OP_MODE, SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_STANDBY);
         sx1276_hal_write_reg(SX1276_REG_IRQ_FLAGS, SX1276_IRQ_CADDONE | SX1276_IRQ_CADDETECTED);
         return ESP_ERR_TIMEOUT;
@@ -443,14 +495,14 @@ static esp_err_t execute_cad(bool *out_detected, TickType_t timeout_ticks)
 
 static void sx1276_owner_task(void *pvParameters)
 {
+    (void)pvParameters;
     ESP_LOGI(TAG, "Radio Owner Task started (serialized SPI + state controller)");
 
     while (1) {
         sx1276_owner_cmd_t cmd;
-        TickType_t wait_ticks = (s_current_mode == SX1276_MODE_RXCONT) ? pdMS_TO_TICKS(10) : portMAX_DELAY;
 
-        BaseType_t ret = xQueueReceive(s_cmd_queue, &cmd, wait_ticks);
-        if (ret == pdTRUE) {
+        /* 1. Drain all pending owner commands non-blockingly (0-tick poll latency). */
+        while (xQueueReceive(s_cmd_queue, &cmd, 0) == pdTRUE) {
             esp_err_t res = ESP_OK;
             switch (cmd.type) {
                 case SX1276_CMD_APPLY_PLAN:
@@ -486,7 +538,7 @@ static void sx1276_owner_task(void *pvParameters)
                         s_diag.spi_failures++;
                         break;
                     }
-                    ulTaskNotifyTake(pdTRUE, 0);
+                    clear_dio0_notify();
                     res = sx1276_hal_write_reg(SX1276_REG_OP_MODE, SX1276_OPMODE_LONGRANGEMODE_LORA | SX1276_OPMODE_RXCONTINUOUS);
                     if (res != ESP_OK) {
                         s_diag.spi_failures++;
@@ -545,7 +597,7 @@ static void sx1276_owner_task(void *pvParameters)
                      * cannot short-circuit even if reset, verify, or apply fails (ERR-005). */
                     s_current_mode = SX1276_MODE_STANDBY;
                     /* Clear any stale DIO0 notification prior to hardware reset. */
-                    (void)ulTaskNotifyTake(pdTRUE, 0);
+                    clear_dio0_notify();
                     res = sx1276_hal_reset();
                     if (res != ESP_OK) {
                         break;
@@ -574,12 +626,17 @@ static void sx1276_owner_task(void *pvParameters)
             }
         }
 
-        // If in Continuous RX mode, service any packet arrivals signaled by DIO0 ISR
-        if (s_current_mode == SX1276_MODE_RXCONT) {
-            uint32_t notified = ulTaskNotifyTake(pdTRUE, 0);
-            if (notified > 0) {
-                process_rx_packet();
-            }
+        /* 2. Block event-driven until either DIO0 ISR or a new command notification arrives. */
+        uint32_t notify_bits = 0U;
+        (void)xTaskNotifyWait(0U,
+                              SX1276_NOTIFY_BIT_DIO0 | SX1276_NOTIFY_BIT_CMD,
+                              &notify_bits,
+                              portMAX_DELAY);
+
+        /* 3. Service RX packet ONLY on genuine DIO0 ISR wakeup while in Continuous RX. */
+        if (s_current_mode == SX1276_MODE_RXCONT &&
+            (notify_bits & SX1276_NOTIFY_BIT_DIO0) != 0U) {
+            (void)process_rx_packet();
         }
     }
 }
@@ -654,7 +711,7 @@ esp_err_t sx1276_owner_deinit(void)
 
 esp_err_t sx1276_owner_send_cmd(sx1276_owner_cmd_t *cmd, TickType_t wait_ticks)
 {
-    if (cmd == NULL || s_cmd_queue == NULL) {
+    if (cmd == NULL || s_cmd_queue == NULL || s_owner_task == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
     esp_err_t result = ESP_OK;
@@ -667,6 +724,9 @@ esp_err_t sx1276_owner_send_cmd(sx1276_owner_cmd_t *cmd, TickType_t wait_ticks)
     if (xQueueSend(s_cmd_queue, cmd, wait_ticks) != pdTRUE) {
         return ESP_ERR_TIMEOUT;
     }
+
+    // Wake Radio Owner immediately with 0-tick poll latency (RTOS-001, RAD-002)
+    (void)xTaskNotify(s_owner_task, SX1276_NOTIFY_BIT_CMD, eSetBits);
 
     // Await execution by Radio Owner
     if (ulTaskNotifyTake(pdTRUE, wait_ticks) == 0) {

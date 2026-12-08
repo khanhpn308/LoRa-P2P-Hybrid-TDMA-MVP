@@ -5,13 +5,21 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "esp_err.h"
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#endif
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 #define GATEWAY_TRANSPORT_MAX_PAYLOAD_LEN 1024
-#define GATEWAY_TRANSPORT_QUEUE_CAPACITY  16
+#ifdef CONFIG_GATEWAY_TRANSPORT_QUEUE_SIZE
+#define GATEWAY_TRANSPORT_QUEUE_CAPACITY  ((uint32_t)CONFIG_GATEWAY_TRANSPORT_QUEUE_SIZE)
+#else
+#define GATEWAY_TRANSPORT_QUEUE_CAPACITY  (32U)
+#endif
+#define GATEWAY_TRANSPORT_HIGH_PRIO_RESERVE (8U)
 #define GATEWAY_ID_MAX_LEN                32
 #define GATEWAY_TLS_NVS_NAMESPACE         "nvs_tls"
 #define GATEWAY_TLS_PEM_MAX_LEN           4096U
@@ -322,6 +330,25 @@ bool gateway_transport_test_mqtt_accepts_downlink(bool retain,
                                                   int data_len,
                                                   int current_data_offset,
                                                   int total_data_len);
+
+/**
+ * @brief Host-unit-test-only accessor for simulated outbound queue depth.
+ *
+ * Not compiled into ESP-IDF firmware targets.
+ *
+ * @return Current number of items buffered in the host outbound queue simulation.
+ */
+uint32_t gateway_transport_test_get_host_queue_depth(void);
+
+/**
+ * @brief Host-unit-test-only helper to drain up to @p count items from the simulated outbound queue.
+ *
+ * Not compiled into ESP-IDF firmware targets.
+ *
+ * @param[in] count Maximum number of buffered items to remove.
+ * @return Actual number of items drained.
+ */
+uint32_t gateway_transport_test_drain_host_queue(uint32_t count);
 #endif /* !ESP_PLATFORM */
 
 #ifdef __cplusplus
