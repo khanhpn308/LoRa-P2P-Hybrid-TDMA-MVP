@@ -121,4 +121,64 @@ describe("HTTP API Client & Security Interceptor", () => {
       }
     );
   });
+
+  test("apiFetch preserves backend JSON code, message, and details on 413 Payload Too Large", async () => {
+    globalThis.fetch = async () => {
+      return new Response(
+        JSON.stringify({
+          code: "IMAGE_TOO_LARGE",
+          message: "Map image exceeds maximum allowed size of 15 MiB",
+          details: { max_bytes: 15728640 },
+        }),
+        {
+          status: 413,
+          headers: { "Content-Type": "application/json" },
+        }
+      );
+    };
+
+    await assert.rejects(
+      async () => {
+        await apiFetch("/api/v1/maps/42/image", { method: "POST" });
+      },
+      (err: unknown) => {
+        assert.ok(err instanceof ApiClientError);
+        assert.strictEqual(err.status, 413);
+        assert.strictEqual(err.code, "IMAGE_TOO_LARGE");
+        assert.strictEqual(err.message, "Map image exceeds maximum allowed size of 15 MiB");
+        assert.deepStrictEqual(err.details, { max_bytes: 15728640 });
+        return true;
+      }
+    );
+  });
+
+  test("apiFetch maps non-JSON HTML 413 response from reverse proxy to PAYLOAD_TOO_LARGE", async () => {
+    globalThis.fetch = async () => {
+      return new Response(
+        "<html><head><title>413 Request Entity Too Large</title></head><body><h1>413 Request Entity Too Large</h1></body></html>",
+        {
+          status: 413,
+          headers: { "Content-Type": "text/html" },
+        }
+      );
+    };
+
+    await assert.rejects(
+      async () => {
+        await apiFetch("/api/v1/maps", { method: "POST" });
+      },
+      (err: unknown) => {
+        assert.ok(err instanceof ApiClientError);
+        assert.strictEqual(err.status, 413);
+        assert.strictEqual(err.code, "PAYLOAD_TOO_LARGE");
+        assert.strictEqual(
+          err.message,
+          "Tệp hoặc dữ liệu tải lên vượt quá giới hạn dung lượng cho phép của máy chủ."
+        );
+        assert.notStrictEqual(err.message, "Request failed with status 413");
+        assert.strictEqual(err.details, undefined);
+        return true;
+      }
+    );
+  });
 });

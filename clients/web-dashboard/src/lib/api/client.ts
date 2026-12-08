@@ -168,6 +168,22 @@ export async function apiFetch<T>(
     );
   }
 
+  // Handle 413 Payload Too Large
+  if (response.status === 413) {
+    let errorData: ApiError | null = null;
+    try {
+      errorData = await response.json();
+    } catch {
+      // ignore JSON parse error
+    }
+    throw new ApiClientError(
+      413,
+      errorData?.code || "PAYLOAD_TOO_LARGE",
+      errorData?.message || "Tệp hoặc dữ liệu tải lên vượt quá giới hạn dung lượng cho phép của máy chủ.",
+      errorData?.details
+    );
+  }
+
   // Handle non-2xx responses
   if (!response.ok) {
     let errorData: ApiError | null = null;
