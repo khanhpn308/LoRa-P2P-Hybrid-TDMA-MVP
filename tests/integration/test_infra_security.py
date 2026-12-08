@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import re
 import subprocess
 import unittest
 from pathlib import Path
@@ -151,6 +152,239 @@ class SubscriberProcessTests(unittest.TestCase):
         with self.assertRaises(subprocess.TimeoutExpired):
             self.exchange()
         self.assert_owned_container_removed()
+
+
+def _strip_nginx_comments(text: str) -> str:
+    """Strip `#` comments while preserving `#` inside single/double quotes."""
+    out = []
+    in_quote = None
+    escaped = False
+    i = 0
+    length = len(text)
+    while i < length:
+        ch = text[i]
+        if in_quote:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            i += 1
+        elif ch in ("'", '"'):
+            in_quote = ch
+            out.append(ch)
+            i += 1
+        elif ch == "#":
+            while i < length and text[i] != "\n":
+                i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _normalize_nginx_stmt(stmt: str) -> str:
+    return " ".join(stmt.split())
+
+
+def _parse_nginx_block(body: str) -> tuple[list[str], list[tuple[str, str]]]:
+    """Parse one Nginx block level into (directives, [(block_header, inner_body)])."""
+    directives: list[str] = []
+    blocks: list[tuple[str, str]] = []
+    buf: list[str] = []
+    in_quote = None
+    escaped = False
+    i = 0
+    length = len(body)
+
+    while i < length:
+        ch = body[i]
+        if in_quote:
+            buf.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+
+        if ch in ("'", '"'):
+            in_quote = ch
+            buf.append(ch)
+            i += 1
+        elif ch == ";":
+            stmt = _normalize_nginx_stmt("".join(buf))
+            if stmt:
+                directives.append(stmt)
+            buf = []
+            i += 1
+        elif ch == "{":
+            header = _normalize_nginx_stmt("".join(buf))
+            buf = []
+            depth = 1
+            i += 1
+            start = i
+            block_quote = None
+            block_escaped = False
+            while i < length and depth > 0:
+                c = body[i]
+                if block_quote:
+                    if block_escaped:
+                        block_escaped = False
+                    elif c == "\\":
+                        block_escaped = True
+                    elif c == block_quote:
+                        block_quote = None
+                elif c in ("'", '"'):
+                    block_quote = c
+                elif c == "{":
+                    depth += 1
+                elif c == "}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                i += 1
+            if depth != 0:
+                raise AssertionError(f"Unbalanced braces in Nginx block: {header!r}")
+            blocks.append((header, body[start:i]))
+            i += 1
+        elif ch == "}":
+            raise AssertionError("Unexpected closing brace '}' in Nginx config")
+        else:
+            buf.append(ch)
+            i += 1
+
+    trailing = _normalize_nginx_stmt("".join(buf))
+    if trailing:
+        raise AssertionError(f"Unexpected trailing token in Nginx config: {trailing!r}")
+    return directives, blocks
+
+
+class ReverseProxyConfigTests(unittest.TestCase):
+    NGINX_CONF = Path(__file__).resolve().parents[2] / "deploy" / "reverse-proxy" / "nginx.conf"
+
+    REQUIRED_UPLOAD_LOCATIONS = {
+        "= /api/v1/maps",
+        "~ ^/api/v1/maps/[^/]+/image$",
+    }
+
+    REQUIRED_DEFAULT_LOCATIONS = {
+        "= /healthz",
+        "= /api/v1/ws/realtime",
+        "/api/v1/",
+        "/",
+    }
+
+    REQUIRED_UPLOAD_PROXY_DIRECTIVES = (
+        "proxy_pass http://backend:8080",
+        "proxy_http_version 1.1",
+        "proxy_set_header Host $host",
+        "proxy_set_header X-Real-IP $remote_addr",
+        "proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for",
+        "proxy_set_header X-Forwarded-Proto $scheme",
+    )
+
+    REQUIRED_SERVER_SECURITY_HEADERS = (
+        'add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always',
+        'add_header X-Content-Type-Options "nosniff" always',
+        'add_header X-Frame-Options "SAMEORIGIN" always',
+        'add_header Referrer-Policy "strict-origin-when-cross-origin" always',
+    )
+
+    def _load_parsed_nginx(self):
+        raw = self.NGINX_CONF.read_text(encoding="utf-8")
+        cleaned = _strip_nginx_comments(raw)
+        _, root_blocks = _parse_nginx_block(cleaned)
+
+        http_blocks = [body for header, body in root_blocks if header == "http"]
+        self.assertEqual(len(http_blocks), 1, "Expected exactly one http {} block")
+        http_directives, http_subblocks = _parse_nginx_block(http_blocks[0])
+
+        server_blocks = [body for header, body in http_subblocks if header == "server"]
+        self.assertEqual(len(server_blocks), 1, "Expected exactly one server {} block")
+        server_directives, server_subblocks = _parse_nginx_block(server_blocks[0])
+
+        locations: dict[str, list[str]] = {}
+        for header, body in server_subblocks:
+            self.assertTrue(
+                header.startswith("location "),
+                f"Unexpected sub-block inside server {{}}: {header!r}",
+            )
+            loc_key = header[len("location "):].strip()
+            self.assertNotIn(loc_key, locations, f"Duplicate location block: {loc_key!r}")
+            loc_directives, loc_nested = _parse_nginx_block(body)
+            self.assertEqual(loc_nested, [], f"Unexpected nested block inside location {loc_key!r}")
+            locations[loc_key] = loc_directives
+
+        return http_directives, server_directives, locations
+
+    def test_default_client_max_body_size_stays_1m_and_only_map_uploads_override_to_16m(self):
+        http_directives, server_directives, locations = self._load_parsed_nginx()
+
+        http_body_limits = [d for d in http_directives if d.startswith("client_max_body_size ")]
+        self.assertEqual(http_body_limits, ["client_max_body_size 1m"])
+
+        server_body_limits = [d for d in server_directives if d.startswith("client_max_body_size ")]
+        self.assertEqual(server_body_limits, [])
+
+        override_locations = {
+            loc_key
+            for loc_key, directives in locations.items()
+            if any(d.startswith("client_max_body_size ") for d in directives)
+        }
+        self.assertEqual(override_locations, self.REQUIRED_UPLOAD_LOCATIONS)
+
+        for loc_key in self.REQUIRED_UPLOAD_LOCATIONS:
+            with self.subTest(location=loc_key):
+                directives = locations[loc_key]
+                limits = [d for d in directives if d.startswith("client_max_body_size ")]
+                self.assertEqual(limits, ["client_max_body_size 16m"])
+                for expected in self.REQUIRED_UPLOAD_PROXY_DIRECTIVES:
+                    self.assertIn(expected, directives)
+
+    def test_upload_locations_inherit_server_security_headers_and_default_locations_remain_intact(self):
+        _, server_directives, locations = self._load_parsed_nginx()
+
+        for header_directive in self.REQUIRED_SERVER_SECURITY_HEADERS:
+            self.assertIn(header_directive, server_directives)
+
+        for loc_key in self.REQUIRED_UPLOAD_LOCATIONS:
+            with self.subTest(upload_location=loc_key):
+                add_headers = [d for d in locations[loc_key] if d.startswith("add_header ")]
+                self.assertEqual(
+                    add_headers,
+                    [],
+                    f"location {loc_key!r} must not declare add_header so server security headers are inherited",
+                )
+
+        for loc_key in self.REQUIRED_DEFAULT_LOCATIONS:
+            with self.subTest(default_location=loc_key):
+                self.assertIn(loc_key, locations)
+                limits = [d for d in locations[loc_key] if d.startswith("client_max_body_size ")]
+                self.assertEqual(limits, [])
+
+    def test_map_image_upload_location_regex_matches_only_valid_upload_paths(self):
+        _, _, locations = self._load_parsed_nginx()
+        regex_key = "~ ^/api/v1/maps/[^/]+/image$"
+        self.assertIn(regex_key, locations)
+        pattern = re.compile(regex_key[len("~ "):])
+
+        for valid_path in ("/api/v1/maps/42/image", "/api/v1/maps/map-uuid-1/image"):
+            with self.subTest(valid_path=valid_path):
+                self.assertIsNotNone(pattern.search(valid_path))
+
+        for invalid_path in (
+            "/api/v1/maps/42",
+            "/api/v1/maps/42/image/extra",
+            "/api/v1/maps//image",
+            "/api/v1/devices/1/image",
+        ):
+            with self.subTest(invalid_path=invalid_path):
+                self.assertIsNone(pattern.search(invalid_path))
 
 
 if __name__ == "__main__":
