@@ -89,6 +89,8 @@ type approveMockState struct {
 	healthInsertConflict bool
 	healthStatusRows     map[string]string // "gw:node" -> status
 	healthStatusErr      error
+	restartUpdatedAt     time.Time
+	restartErr           error
 	committed            bool
 	rolledBack           bool
 }
@@ -250,6 +252,29 @@ func (s *approveMockStmt) Query(args []driver.Value) (driver.Rows, error) {
 			}
 		}
 		return &approveMockRows{cols: []string{"health_status"}}, nil
+	}
+
+	if strings.Contains(lq, "update node_health") && strings.Contains(lq, "returning updated_at") {
+		if s.state.restartErr != nil {
+			return nil, s.state.restartErr
+		}
+		if len(args) >= 2 {
+			gw, _ := args[0].(string)
+			nid, _ := args[1].(int64)
+			key := gw + ":" + strconv.FormatInt(nid, 10)
+			if s.state.healthStatusRows[key] == string(domain.HealthStatusHandshakeFail) {
+				s.state.healthStatusRows[key] = string(domain.HealthStatusWaiting)
+				ts := s.state.restartUpdatedAt
+				if ts.IsZero() {
+					ts = s.state.healthUpdatedAt
+				}
+				return &approveMockRows{
+					cols: []string{"updated_at"},
+					data: [][]driver.Value{{ts}},
+				}, nil
+			}
+		}
+		return &approveMockRows{cols: []string{"updated_at"}}, nil
 	}
 
 	return &approveMockRows{cols: []string{"ok"}}, nil
@@ -1037,6 +1062,118 @@ func TestPostgresJoinRequestStorage_GetNodeHealthStatus(t *testing.T) {
 		}
 		if _, _, err := store.GetNodeHealthStatus(context.Background(), "gw01", 255); err == nil {
 			t.Fatalf("expected error for node_id=255")
+		}
+		if len(state.calls) != 0 {
+			t.Fatalf("expected 0 SQL calls on validation error, got %d", len(state.calls))
+		}
+	})
+}
+
+func TestPostgresJoinRequestStorage_RestartNodeHandshake(t *testing.T) {
+	t.Run("atomic CAS HANDSHAKE_FAIL -> WAITING returns UTC updated_at fence token without deleting events", func(t *testing.T) {
+		loc := time.FixedZone("UTC+7", 7*3600)
+		dbTS := time.Date(2026, 12, 8, 13, 0, 0, 456000, loc)
+		wantUTC := dbTS.UTC()
+		state := &approveMockState{
+			healthStatusRows: map[string]string{
+				"gw01:5": string(domain.HealthStatusHandshakeFail),
+			},
+			restartUpdatedAt: dbTS,
+		}
+		store := storage.NewPostgresJoinRequestStorage(openApproveMockDB(t, state))
+
+		var restarter storage.NodeHandshakeRestarter = store
+		updatedAt, restarted, err := restarter.RestartNodeHandshake(context.Background(), "gw01", 5)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !restarted {
+			t.Fatalf("expected restarted=true, got false")
+		}
+		if !updatedAt.Equal(wantUTC) || updatedAt.Location() != time.UTC {
+			t.Fatalf("expected UTC timestamp %v, got %v (loc=%v)", wantUTC, updatedAt, updatedAt.Location())
+		}
+		if state.healthStatusRows["gw01:5"] != string(domain.HealthStatusWaiting) {
+			t.Fatalf("expected node_health status WAITING, got %q", state.healthStatusRows["gw01:5"])
+		}
+
+		if len(state.calls) != 1 {
+			t.Fatalf("expected exactly 1 SQL call, got %d", len(state.calls))
+		}
+		c := state.calls[0]
+		lq := strings.ToLower(c.query)
+		if !strings.Contains(lq, "update node_health") ||
+			!strings.Contains(lq, "set health_status = 'waiting'") ||
+			!strings.Contains(lq, "greatest(clock_timestamp(), updated_at + interval '1 microsecond')") ||
+			!strings.Contains(lq, "where gateway_id = $1") ||
+			!strings.Contains(lq, "and node_id = $2") ||
+			!strings.Contains(lq, "and health_status = 'handshake_fail'") ||
+			!strings.Contains(lq, "returning updated_at") {
+			t.Fatalf("unexpected RestartNodeHandshake SQL query: %s", c.query)
+		}
+		if len(c.args) != 2 || c.args[0] != "gw01" || c.args[1] != int64(5) {
+			t.Fatalf("expected SQL args [gw01 5], got %#v", c.args)
+		}
+		for _, call := range state.calls {
+			if strings.Contains(strings.ToLower(call.query), "delete from events") {
+				t.Fatalf("RestartNodeHandshake must not delete events, got: %s", call.query)
+			}
+		}
+	})
+
+	t.Run("CAS mismatch (sql.ErrNoRows) returns zero time, false, nil", func(t *testing.T) {
+		for _, st := range []domain.HealthStatus{domain.HealthStatusWaiting, domain.HealthStatusOnline, ""} {
+			rows := map[string]string{}
+			if st != "" {
+				rows["gw01:5"] = string(st)
+			}
+			state := &approveMockState{
+				healthStatusRows: rows,
+				restartUpdatedAt: time.Now().UTC(),
+			}
+			store := storage.NewPostgresJoinRequestStorage(openApproveMockDB(t, state))
+
+			updatedAt, restarted, err := store.RestartNodeHandshake(context.Background(), "gw01", 5)
+			if err != nil {
+				t.Fatalf("status=%q: unexpected error: %v", st, err)
+			}
+			if restarted || !updatedAt.IsZero() {
+				t.Fatalf("status=%q: expected (zero, false), got (%v, %v)", st, updatedAt, restarted)
+			}
+		}
+	})
+
+	t.Run("propagates wrapped DB error", func(t *testing.T) {
+		state := &approveMockState{
+			healthStatusRows: map[string]string{
+				"gw01:5": string(domain.HealthStatusHandshakeFail),
+			},
+			restartErr: errors.New("connection reset"),
+		}
+		store := storage.NewPostgresJoinRequestStorage(openApproveMockDB(t, state))
+
+		updatedAt, restarted, err := store.RestartNodeHandshake(context.Background(), "gw01", 5)
+		if err == nil || restarted || !updatedAt.IsZero() {
+			t.Fatalf("expected DB error and (zero, false), got (%v, %v, %v)", updatedAt, restarted, err)
+		}
+		if !strings.Contains(err.Error(), "restart node handshake") {
+			t.Fatalf("expected wrapped error context, got: %v", err)
+		}
+	})
+
+	t.Run("rejects invalid gateway_id or node_id before SQL", func(t *testing.T) {
+		state := &approveMockState{
+			restartErr: errors.New("should not execute SQL"),
+		}
+		store := storage.NewPostgresJoinRequestStorage(openApproveMockDB(t, state))
+
+		if _, _, err := store.RestartNodeHandshake(context.Background(), "bad gw!", 5); !errors.Is(err, domain.ErrInvalidGatewayID) {
+			t.Fatalf("expected ErrInvalidGatewayID, got %v", err)
+		}
+		for _, badNodeID := range []int{0, -1, 255} {
+			if _, _, err := store.RestartNodeHandshake(context.Background(), "gw01", badNodeID); !errors.Is(err, domain.ErrInvalidHealthNodeID) {
+				t.Fatalf("nodeID=%d: expected ErrInvalidHealthNodeID, got %v", badNodeID, err)
+			}
 		}
 		if len(state.calls) != 0 {
 			t.Fatalf("expected 0 SQL calls on validation error, got %d", len(state.calls))
