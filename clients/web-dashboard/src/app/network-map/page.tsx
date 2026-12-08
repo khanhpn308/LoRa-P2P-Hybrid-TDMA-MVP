@@ -7,6 +7,10 @@ import {
   Settings2,
   MousePointer2,
   Move,
+  Shapes,
+  Crosshair,
+  Ruler,
+  Focus,
   AlertTriangle,
   CheckCircle2,
   RefreshCw,
@@ -17,13 +21,18 @@ import { useAuth } from "@/lib/auth/AuthContext";
 import { getGateways } from "@/lib/api/gateways";
 import { getNodes } from "@/lib/api/nodes";
 import {
+  createZone,
   deleteGatewayPlacement,
+  deleteZone,
   fetchMapImageBlob,
   getMapWorkspace,
   isSpatialConflictError,
   listMaps,
   listSpatialPlacements,
+  resetCalibration,
   updateMap,
+  updateZone,
+  upsertCalibration,
   upsertGatewayPlacement,
   upsertNodePlacement,
 } from "@/lib/api/spatial";
@@ -38,6 +47,8 @@ import type {
   SpatialMap,
   SpatialMapWorkspace,
   SpatialToolMode,
+  SpatialZone,
+  SpatialZoneKind,
   ViewportFrame,
 } from "@/types/spatial";
 import {
@@ -55,8 +66,23 @@ import {
   computeNodeGatewayDistance2dM,
   formatDistanceMeters,
 } from "@/lib/spatial/calibration";
+import {
+  GEOMETRY_EPSILON,
+  makeRectangleVertices,
+} from "@/lib/spatial/geometry";
+import {
+  computePolygonBounds,
+  focusNormalizedBox,
+} from "@/lib/spatial/viewport";
 import { SpatialViewport } from "@/components/spatial/SpatialViewport";
 import { BaseMapLayer } from "@/components/spatial/BaseMapLayer";
+import {
+  GridCalibrationLayer,
+  ScaleBarHud,
+} from "@/components/spatial/GridCalibrationLayer";
+import { CalibrationToolBar } from "@/components/spatial/CalibrationToolBar";
+import { ZonePolygonLayer } from "@/components/spatial/ZonePolygonLayer";
+import { ZoneEditorModal } from "@/components/spatial/ZoneEditorModal";
 import { NetworkLinksLayer } from "@/components/spatial/NetworkLinksLayer";
 import { DeviceMarkersLayer } from "@/components/spatial/DeviceMarkersLayer";
 import { LayerManagerPopover } from "@/components/spatial/LayerManagerPopover";
@@ -108,13 +134,33 @@ export default function NetworkMapPage() {
   const [layers, setLayers] = useState<LayerConfigState>(() => createDefaultLayerConfig());
   const [toolMode, setToolMode] = useState<SpatialToolMode>("VIEW_NAVIGATE");
   const [viewportFrame, setViewportFrame] = useState<ViewportFrame>(INITIAL_FRAME);
+  const [frameOverride, setFrameOverride] = useState<{
+    scale: number;
+    panX: number;
+    panY: number;
+    version: number;
+  } | null>(null);
   const [selectedGatewayFilter, setSelectedGatewayFilter] = useState<string>("ALL");
+  const [selectedZoneFilter, setSelectedZoneFilter] = useState<string>("ALL");
   const [hoveredNodeKey, setHoveredNodeKey] = useState<string | null>(null);
+  const [cursorNormalized, setCursorNormalized] = useState<NormalizedPoint | null>(null);
   const [armedPlacement, setArmedPlacement] = useState<{
     kind: "node" | "gateway";
     gatewayId: string;
     nodeId?: number;
   } | null>(null);
+
+  // Layer 02 Calibration & Ephemeral Ruler state (WU-08)
+  const [calibPointA, setCalibPointA] = useState<NormalizedPoint | null>(null);
+  const [calibPointB, setCalibPointB] = useState<NormalizedPoint | null>(null);
+  const [rulerPointA, setRulerPointA] = useState<NormalizedPoint | null>(null);
+  const [rulerPointB, setRulerPointB] = useState<NormalizedPoint | null>(null);
+
+  // Layer 03 Zone Editor state (WU-08)
+  const [editingZone, setEditingZone] = useState<SpatialZone | null>(null);
+  const [draftZoneKind, setDraftZoneKind] = useState<SpatialZoneKind>("RECTANGLE");
+  const [draftZoneVertices, setDraftZoneVertices] = useState<NormalizedPoint[]>([]);
+  const [draftZoneColor, setDraftZoneColor] = useState<string>("#2563EB");
 
   // Modals & Notifications
   const [mapModalOpen, setMapModalOpen] = useState<boolean>(false);
@@ -268,6 +314,13 @@ export default function NetworkMapPage() {
     let cancelled = false;
     setArmedPlacement(null);
     setSelectedGatewayFilter("ALL");
+    setSelectedZoneFilter("ALL");
+    setCalibPointA(null);
+    setCalibPointB(null);
+    setRulerPointA(null);
+    setRulerPointB(null);
+    setEditingZone(null);
+    setDraftZoneVertices([]);
 
     (async () => {
       setIsLoadingWorkspace(true);
@@ -589,22 +642,229 @@ export default function NetworkMapPage() {
   const handleToggleAllLayers = (visible: boolean) =>
     setLayers((prev) => setAllLayersVisible(prev, visible));
 
+  // Focus / Zoom-to-Zone (WU-08)
+  const handleFocusSelectedZone = useCallback(() => {
+    if (!workspace || selectedZoneFilter === "ALL" || selectedZoneFilter === "__UNZONED__") {
+      return;
+    }
+    const zone = workspace.zones.find((z) => z.zone_id === selectedZoneFilter);
+    if (!zone) return;
+    const bounds = computePolygonBounds(zone.vertices);
+    if (!bounds) return;
+    const focused = focusNormalizedBox(viewportFrame, bounds, 0.15);
+    setFrameOverride((prev) => ({
+      scale: focused.scale,
+      panX: focused.panX,
+      panY: focused.panY,
+      version: (prev?.version ?? 0) + 1,
+    }));
+  }, [selectedZoneFilter, viewportFrame, workspace]);
+
+  // Calibration save/reset handlers (WU-08)
+  const handleSaveCalibration = useCallback(
+    async (pointA: NormalizedPoint, pointB: NormalizedPoint, realDistanceM: number) => {
+      if (!activeMap) return;
+      const updated = await upsertCalibration(activeMap.map_id, {
+        point_a: pointA,
+        point_b: pointB,
+        real_distance_m: realDistanceM,
+        expected_revision: activeMap.revision,
+      });
+      setWorkspace((prev) => (prev ? { ...prev, map: updated } : prev));
+      setMaps((prev) => prev.map((m) => (m.map_id === updated.map_id ? updated : m)));
+      setToolMode("VIEW_NAVIGATE");
+      notify(
+        `Đã lưu hiệu chuẩn bản đồ [${updated.name}] (scale = ${updated.calibration?.scale_m_per_px.toFixed(4)} m/px, VALID).`
+      );
+    },
+    [activeMap, notify]
+  );
+
+  const handleResetCalibration = useCallback(async () => {
+    if (!activeMap) return;
+    const updated = await resetCalibration(activeMap.map_id, {
+      expectedRevision: activeMap.revision,
+    });
+    setWorkspace((prev) => (prev ? { ...prev, map: updated } : prev));
+    setMaps((prev) => prev.map((m) => (m.map_id === updated.map_id ? updated : m)));
+    notify(`Đã xóa hiệu chuẩn bản đồ [${updated.name}].`);
+  }, [activeMap, notify]);
+
+  // Zone CRUD handlers (WU-08) updating both zones & atomic PiP node_placements
+  const handleSaveZone = useCallback(
+    async (payload: {
+      zoneId?: string;
+      expectedRevision?: number;
+      name: string;
+      description: string;
+      kind: SpatialZoneKind;
+      color: string;
+      vertices: NormalizedPoint[];
+    }) => {
+      if (!activeMap) return;
+      if (payload.zoneId && payload.expectedRevision !== undefined) {
+        const res = await updateZone(activeMap.map_id, payload.zoneId, {
+          name: payload.name,
+          description: payload.description,
+          kind: payload.kind,
+          color: payload.color,
+          vertices: payload.vertices,
+          expected_revision: payload.expectedRevision,
+        });
+        setWorkspace((prev) =>
+          prev
+            ? {
+                ...prev,
+                zones: prev.zones.map((z) =>
+                  z.zone_id === res.zone.zone_id ? res.zone : z
+                ),
+                node_placements: res.node_placements,
+              }
+            : prev
+        );
+        notify(`Đã cập nhật Zone [${res.zone.name}] và đồng bộ vị trí Node.`);
+      } else {
+        const res = await createZone(activeMap.map_id, {
+          name: payload.name,
+          description: payload.description,
+          kind: payload.kind,
+          color: payload.color,
+          vertices: payload.vertices,
+        });
+        setWorkspace((prev) =>
+          prev
+            ? {
+                ...prev,
+                zones: [...prev.zones, res.zone],
+                node_placements: res.node_placements,
+              }
+            : prev
+        );
+        notify(`Đã tạo Zone [${res.zone.name}] thành công.`);
+      }
+      setEditingZone(null);
+      setDraftZoneVertices([]);
+      setToolMode("VIEW_NAVIGATE");
+    },
+    [activeMap, notify]
+  );
+
+  const handleDeleteZone = useCallback(
+    async (zone: SpatialZone) => {
+      if (!activeMap) return;
+      const res = await deleteZone(activeMap.map_id, zone.zone_id, {
+        expectedRevision: zone.revision,
+      });
+      setWorkspace((prev) =>
+        prev
+          ? {
+              ...prev,
+              zones: prev.zones.filter((z) => z.zone_id !== zone.zone_id),
+              node_placements: res.node_placements,
+            }
+          : prev
+      );
+      if (selectedZoneFilter === zone.zone_id) {
+        setSelectedZoneFilter("ALL");
+      }
+      setEditingZone(null);
+      setDraftZoneVertices([]);
+      setToolMode("VIEW_NAVIGATE");
+      notify(
+        `Đã xóa Zone [${zone.name}]. Các Node bên trong giữ nguyên tọa độ và chuyển sang Chưa thuộc Zone.`
+      );
+    },
+    [activeMap, notify, selectedZoneFilter]
+  );
+
+  // Canvas click dispatch across armed placement, Calibration, Measurement Ruler, and Zone drawing
+  const handleCanvasClickNormalized = useCallback(
+    (pt: NormalizedPoint) => {
+      if (armedPlacement) {
+        handleDropOrClickPlace(armedPlacement, pt);
+        return;
+      }
+
+      if (toolMode === "CALIBRATE") {
+        if (!calibPointA || (calibPointA && calibPointB)) {
+          setCalibPointA(pt);
+          setCalibPointB(null);
+        } else {
+          setCalibPointB(pt);
+        }
+        return;
+      }
+
+      if (toolMode === "MEASURE") {
+        if (!rulerPointA || (rulerPointA && rulerPointB)) {
+          setRulerPointA(pt);
+          setRulerPointB(null);
+        } else {
+          setRulerPointB(pt);
+        }
+        return;
+      }
+
+      if (toolMode === "ZONE_DRAW" || toolMode === "ZONE_EDIT") {
+        if (draftZoneKind === "RECTANGLE") {
+          setDraftZoneVertices((prev) => {
+            if (prev.length === 0 || prev.length === 4) {
+              return [pt];
+            }
+            return makeRectangleVertices(prev[0], pt);
+          });
+        } else {
+          setDraftZoneVertices((prev) => {
+            const last = prev[prev.length - 1];
+            if (
+              last &&
+              Math.hypot(pt.x_norm - last.x_norm, pt.y_norm - last.y_norm) <= GEOMETRY_EPSILON * 100
+            ) {
+              return prev;
+            }
+            return [...prev, pt];
+          });
+        }
+      }
+    },
+    [
+      armedPlacement,
+      calibPointA,
+      calibPointB,
+      draftZoneKind,
+      handleDropOrClickPlace,
+      rulerPointA,
+      rulerPointB,
+      toolMode,
+    ]
+  );
+
   const armedLabel = armedPlacement
     ? armedPlacement.kind === "gateway"
       ? `Gateway ${armedPlacement.gatewayId}`
       : `${armedPlacement.gatewayId} · ${formatNodeCode(armedPlacement.nodeId ?? 0)}`
     : null;
 
-  // Compact right-hand Node List preview for WU-07 (replaced by full NetworkNodeListPanel in WU-09)
+  // Compact right-hand Node List preview for WU-07/WU-08 (replaced by full NetworkNodeListPanel in WU-09)
   const placedNodesOnActiveMap = useMemo(() => {
     if (!workspace) return [];
     return workspace.node_placements.filter((np) => {
       if (selectedGatewayFilter !== "ALL" && np.gateway_id !== selectedGatewayFilter) {
         return false;
       }
+      if (selectedZoneFilter === "__UNZONED__" && np.zone_id !== null) {
+        return false;
+      }
+      if (
+        selectedZoneFilter !== "ALL" &&
+        selectedZoneFilter !== "__UNZONED__" &&
+        np.zone_id !== selectedZoneFilter
+      ) {
+        return false;
+      }
       return true;
     });
-  }, [workspace, selectedGatewayFilter]);
+  }, [workspace, selectedGatewayFilter, selectedZoneFilter]);
 
   const gwPlacementMap = useMemo(() => {
     const m = new Map<string, GatewayPlacement>();
@@ -691,6 +951,37 @@ export default function NetworkMapPage() {
               <span>Hiện bản đồ lưu trữ</span>
             </label>
 
+            {/* Zone Filter + Focus-to-Zone (WU-08) */}
+            <div className="flex items-center gap-1.5">
+              <select
+                data-testid="spatial-zone-filter"
+                aria-label="Lọc theo Zone"
+                value={selectedZoneFilter}
+                onChange={(e) => setSelectedZoneFilter(e.target.value)}
+                className="h-10 px-3 rounded-lg bg-surface border border-border text-xs font-medium text-text-primary cursor-pointer"
+              >
+                <option value="ALL">Zone: Tất cả ({workspace?.zones.length ?? 0})</option>
+                {workspace?.zones.map((z) => (
+                  <option key={z.zone_id} value={z.zone_id}>
+                    {z.name}
+                  </option>
+                ))}
+                <option value="__UNZONED__">Chưa thuộc Zone</option>
+              </select>
+              {selectedZoneFilter !== "ALL" && selectedZoneFilter !== "__UNZONED__" && (
+                <button
+                  type="button"
+                  data-testid="focus-zone-btn"
+                  onClick={handleFocusSelectedZone}
+                  title="Phóng to vào Zone đã chọn"
+                  className="h-10 px-2.5 rounded-lg bg-surface border border-border hover:bg-canvas text-xs font-medium text-interactive inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Focus className="w-3.5 h-3.5" />
+                  <span>Zoom Zone</span>
+                </button>
+              )}
+            </div>
+
             {/* Gateway Filter */}
             <select
               data-testid="spatial-gateway-filter"
@@ -713,7 +1004,7 @@ export default function NetworkMapPage() {
             <div
               role="group"
               aria-label="Chế độ thao tác bản đồ"
-              className="inline-flex items-center rounded-lg border border-border bg-canvas p-0.5"
+              className="inline-flex flex-wrap items-center rounded-lg border border-border bg-canvas p-0.5"
             >
               <button
                 type="button"
@@ -729,20 +1020,71 @@ export default function NetworkMapPage() {
                 <span>Xem</span>
               </button>
               {canEditSpatial && (
-                <button
-                  type="button"
-                  data-testid="tool-mode-placement"
-                  onClick={() => setToolMode("EDIT_PLACEMENT")}
-                  className={`h-9 px-2.5 rounded-md text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer ${
-                    toolMode === "EDIT_PLACEMENT"
-                      ? "bg-surface text-interactive font-semibold border border-border"
-                      : "text-text-secondary hover:text-text-primary"
-                  }`}
-                >
-                  <Move className="w-3.5 h-3.5" />
-                  <span>Đặt vị trí</span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    data-testid="tool-mode-placement"
+                    onClick={() => setToolMode("EDIT_PLACEMENT")}
+                    className={`h-9 px-2.5 rounded-md text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer ${
+                      toolMode === "EDIT_PLACEMENT"
+                        ? "bg-surface text-interactive font-semibold border border-border"
+                        : "text-text-secondary hover:text-text-primary"
+                    }`}
+                  >
+                    <Move className="w-3.5 h-3.5" />
+                    <span>Đặt vị trí</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="tool-mode-zone"
+                    onClick={() => {
+                      setEditingZone(null);
+                      setDraftZoneVertices([]);
+                      setToolMode("ZONE_DRAW");
+                    }}
+                    className={`h-9 px-2.5 rounded-md text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer ${
+                      toolMode === "ZONE_DRAW" || toolMode === "ZONE_EDIT"
+                        ? "bg-surface text-interactive font-semibold border border-border"
+                        : "text-text-secondary hover:text-text-primary"
+                    }`}
+                  >
+                    <Shapes className="w-3.5 h-3.5" />
+                    <span>Vẽ/Sửa Zone</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="tool-mode-calibrate"
+                    onClick={() => {
+                      if (activeMap?.calibration && !calibPointA && !calibPointB) {
+                        setCalibPointA(activeMap.calibration.point_a);
+                        setCalibPointB(activeMap.calibration.point_b);
+                      }
+                      setToolMode("CALIBRATE");
+                    }}
+                    className={`h-9 px-2.5 rounded-md text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer ${
+                      toolMode === "CALIBRATE"
+                        ? "bg-surface text-interactive font-semibold border border-border"
+                        : "text-text-secondary hover:text-text-primary"
+                    }`}
+                  >
+                    <Crosshair className="w-3.5 h-3.5" />
+                    <span>Hiệu chuẩn</span>
+                  </button>
+                </>
               )}
+              <button
+                type="button"
+                data-testid="tool-mode-measure"
+                onClick={() => setToolMode("MEASURE")}
+                className={`h-9 px-2.5 rounded-md text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer ${
+                  toolMode === "MEASURE"
+                    ? "bg-surface text-interactive font-semibold border border-border"
+                    : "text-text-secondary hover:text-text-primary"
+                }`}
+              >
+                <Ruler className="w-3.5 h-3.5" />
+                <span>Thước đo</span>
+              </button>
             </div>
 
             {/* Layer Manager Popover */}
@@ -788,13 +1130,25 @@ export default function NetworkMapPage() {
           <div
             role="status"
             data-testid="stale-calibration-banner"
-            className="p-3 rounded-lg border border-state-warning/50 bg-state-warning/10 flex items-center gap-2 text-xs text-text-primary"
+            className="p-3 rounded-lg border border-state-warning/50 bg-state-warning/10 flex flex-wrap items-center justify-between gap-2 text-xs text-text-primary"
           >
-            <AlertTriangle className="w-4 h-4 text-state-warning shrink-0" />
-            <span>
-              Hiệu chuẩn bản đồ đang ở trạng thái <strong>STALE</strong> sau khi thay ảnh nền.
-              Khoảng cách 2D tạm ẩn (<code>—</code>) cho đến khi hiệu chuẩn lại.
-            </span>
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-state-warning shrink-0" />
+              <span>
+                Hiệu chuẩn bản đồ đang ở trạng thái <strong>STALE</strong> sau khi thay ảnh nền.
+                Khoảng cách 2D tạm ẩn (<code>—</code>) cho đến khi hiệu chuẩn lại.
+              </span>
+            </div>
+            {canEditSpatial && (
+              <button
+                type="button"
+                data-testid="stale-recalibrate-btn"
+                onClick={() => setToolMode("CALIBRATE")}
+                className="h-8 px-3 rounded-md bg-surface border border-border hover:bg-canvas text-xs font-medium text-interactive cursor-pointer"
+              >
+                Hiệu chuẩn lại ngay
+              </button>
+            )}
           </div>
         )}
 
@@ -823,6 +1177,49 @@ export default function NetworkMapPage() {
           </section>
         ) : (
           <>
+            {/* Contextual Calibration / Measurement Toolbar (WU-08) */}
+            <CalibrationToolBar
+              map={activeMap}
+              toolMode={toolMode}
+              role={role}
+              isDemoMode={false}
+              calibPointA={calibPointA}
+              calibPointB={calibPointB}
+              onChangeCalibPoints={(a, b) => {
+                setCalibPointA(a);
+                setCalibPointB(b);
+              }}
+              onSaveCalibration={handleSaveCalibration}
+              onResetCalibration={handleResetCalibration}
+              rulerPointA={rulerPointA}
+              rulerPointB={rulerPointB}
+              onClearRuler={() => {
+                setRulerPointA(null);
+                setRulerPointB(null);
+              }}
+              onExitTool={() => setToolMode("VIEW_NAVIGATE")}
+            />
+
+            {/* Contextual Zone Editor Panel (WU-08) */}
+            <ZoneEditorModal
+              isOpen={canEditSpatial && (toolMode === "ZONE_DRAW" || toolMode === "ZONE_EDIT")}
+              editingZone={editingZone}
+              existingZones={workspace?.zones ?? []}
+              draftKind={draftZoneKind}
+              draftVertices={draftZoneVertices}
+              draftColor={draftZoneColor}
+              onChangeDraftKind={setDraftZoneKind}
+              onChangeDraftVertices={setDraftZoneVertices}
+              onChangeDraftColor={setDraftZoneColor}
+              onSaveZone={handleSaveZone}
+              onDeleteZone={handleDeleteZone}
+              onClose={() => {
+                setEditingZone(null);
+                setDraftZoneVertices([]);
+                setToolMode("VIEW_NAVIGATE");
+              }}
+            />
+
             {/* Collapsible Co-Map Unplaced Devices Tray */}
             <UnplacedDevicesTray
               activeMap={activeMap}
@@ -850,17 +1247,16 @@ export default function NetworkMapPage() {
                   imageWidthPx={activeMap.image_width_px}
                   imageHeightPx={activeMap.image_height_px}
                   toolMode={toolMode}
+                  frameOverride={frameOverride}
                   onFrameChange={setViewportFrame}
                   armedPlacementLabel={armedLabel}
                   onCancelArmedPlacement={() => setArmedPlacement(null)}
-                  onCanvasClickNormalized={(pt) => {
-                    if (armedPlacement) {
-                      handleDropOrClickPlace(armedPlacement, pt);
-                    }
-                  }}
+                  onCanvasClickNormalized={handleCanvasClickNormalized}
+                  onCanvasMouseMoveNormalized={setCursorNormalized}
                   onCanvasDropDevice={(payload, pt) => {
                     handleDropOrClickPlace(payload, pt);
                   }}
+                  hudBottomLeft={<ScaleBarHud frame={viewportFrame} map={activeMap} />}
                   layer01={
                     <BaseMapLayer
                       imageObjectUrl={imageObjectUrl}
@@ -869,6 +1265,46 @@ export default function NetworkMapPage() {
                       opacity={layers.L01.opacity}
                       loading={imageLoading}
                       error={imageError}
+                    />
+                  }
+                  layer02={
+                    <GridCalibrationLayer
+                      map={activeMap}
+                      visible={layers.L02.visible}
+                      opacity={layers.L02.opacity}
+                      viewportScale={viewportFrame.scale}
+                      isCalibrating={toolMode === "CALIBRATE"}
+                      calibPointA={calibPointA}
+                      calibPointB={calibPointB}
+                      isMeasuring={toolMode === "MEASURE"}
+                      rulerPointA={rulerPointA}
+                      rulerPointB={rulerPointB}
+                      cursorNormalized={cursorNormalized}
+                    />
+                  }
+                  layer03={
+                    <ZonePolygonLayer
+                      map={activeMap}
+                      zones={workspace?.zones ?? []}
+                      nodePlacements={workspace?.node_placements ?? []}
+                      visible={layers.L03.visible}
+                      opacity={layers.L03.opacity}
+                      viewportScale={viewportFrame.scale}
+                      toolMode={toolMode}
+                      selectedZoneFilter={selectedZoneFilter}
+                      editingZoneId={editingZone?.zone_id ?? null}
+                      draftKind={draftZoneKind}
+                      draftVertices={draftZoneVertices}
+                      draftColor={draftZoneColor}
+                      cursorNormalized={cursorNormalized}
+                      onSelectZoneForEdit={(zone) => {
+                        if (!canEditSpatial) return;
+                        setEditingZone(zone);
+                        setDraftZoneKind(zone.kind);
+                        setDraftZoneColor(zone.color);
+                        setDraftZoneVertices(zone.vertices.map((v) => ({ ...v })));
+                        setToolMode("ZONE_EDIT");
+                      }}
                     />
                   }
                   layer04={
@@ -880,6 +1316,7 @@ export default function NetworkMapPage() {
                       viewportScale={viewportFrame.scale}
                       hoveredNodeKey={hoveredNodeKey}
                       selectedGatewayFilter={selectedGatewayFilter}
+                      selectedZoneFilter={selectedZoneFilter}
                     />
                   }
                   layer05={
@@ -896,6 +1333,7 @@ export default function NetworkMapPage() {
                       nodesByKey={nodesByKey}
                       hoveredNodeKey={hoveredNodeKey}
                       selectedGatewayFilter={selectedGatewayFilter}
+                      selectedZoneFilter={selectedZoneFilter}
                       onHoverNode={setHoveredNodeKey}
                       onNodeClick={handleNodeNavigate}
                       onGatewayClick={handleGatewayNavigate}
