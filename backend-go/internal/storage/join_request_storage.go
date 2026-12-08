@@ -37,6 +37,11 @@ type NodeHealthStatusReader interface {
 	GetNodeHealthStatus(ctx context.Context, gatewayID string, nodeID int) (domain.HealthStatus, bool, error)
 }
 
+// NodeHandshakeRestarter is an optional interface for atomically restarting a failed handshake from HANDSHAKE_FAIL to WAITING.
+type NodeHandshakeRestarter interface {
+	RestartNodeHandshake(ctx context.Context, gatewayID string, nodeID int) (time.Time, bool, error)
+}
+
 // PostgresJoinRequestStorage implements JoinRequestStorage with PostgreSQL.
 type PostgresJoinRequestStorage struct {
 	db *sql.DB
@@ -485,4 +490,34 @@ func (s *PostgresJoinRequestStorage) GetNodeHealthStatus(ctx context.Context, ga
 		return "", false, fmt.Errorf("query node health status: %w", err)
 	}
 	return domain.HealthStatus(status), true, nil
+}
+
+// RestartNodeHandshake atomically transitions node_health from HANDSHAKE_FAIL to WAITING via SQL CAS
+// and returns the strictly monotonic updated_at UTC ABA fence token.
+func (s *PostgresJoinRequestStorage) RestartNodeHandshake(ctx context.Context, gatewayID string, nodeID int) (time.Time, bool, error) {
+	if !domain.GatewayIDPattern.MatchString(gatewayID) {
+		return time.Time{}, false, fmt.Errorf("%w: '%s'", domain.ErrInvalidGatewayID, gatewayID)
+	}
+	if nodeID < 1 || nodeID > 254 {
+		return time.Time{}, false, fmt.Errorf("%w: %d", domain.ErrInvalidHealthNodeID, nodeID)
+	}
+
+	const query = `
+		UPDATE node_health
+		SET health_status = 'WAITING',
+		    updated_at = GREATEST(clock_timestamp(), updated_at + INTERVAL '1 microsecond')
+		WHERE gateway_id = $1
+		  AND node_id = $2
+		  AND health_status = 'HANDSHAKE_FAIL'
+		RETURNING updated_at;
+	`
+	var updatedAt time.Time
+	err := s.db.QueryRowContext(ctx, query, gatewayID, nodeID).Scan(&updatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("restart node handshake: %w", err)
+	}
+	return updatedAt.UTC(), true, nil
 }
