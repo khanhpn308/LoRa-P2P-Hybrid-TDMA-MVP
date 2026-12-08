@@ -1,0 +1,93 @@
+{
+  "generatedAt": "2026-12-08T07:47:12.037Z",
+  "previewUrl": "http://127.0.0.1:3105/dev/network-visualization-preview",
+  "browserVersion": "Chrome/155.0.8059.84",
+  "viewport": "1440x900@1x",
+  "topology": "50 Nodes, 3 Gateways, 4 Zones (deterministic fixtures.ts)",
+  "beforeCustomEngine": {
+    "frameCount": 151,
+    "fps": 60,
+    "meanMs": 16.67,
+    "p50Ms": 16.7,
+    "p95Ms": 16.7,
+    "maxMs": 16.8,
+    "peakActiveSlots": 24,
+    "acceptedPackets": 30,
+    "reactRendersBeforeBurst": 2,
+    "reactRendersAt160ms": 19,
+    "reactRendersAfterBurst": 115,
+    "reactRenderDeltaDuringBurst": 113,
+    "reactRenderDeltaDuringFlight": 96,
+    "jsHeapBeforeMB": 5.93,
+    "jsHeapAfterMB": 8.16,
+    "jsHeapDeltaMB": 2.23
+  },
+  "afterGsapSpike": {
+    "frameCount": 150,
+    "fps": 59.6,
+    "meanMs": 16.78,
+    "p50Ms": 16.7,
+    "p95Ms": 16.7,
+    "maxMs": 33.3,
+    "peakActiveSlots": 24,
+    "acceptedPackets": 30,
+    "reactRendersBeforeBurst": 1,
+    "reactRendersAt160ms": 1,
+    "reactRendersAfterBurst": 1,
+    "reactRenderDeltaDuringBurst": 0,
+    "reactRenderDeltaDuringFlight": 0,
+    "jsHeapBeforeMB": 9.17,
+    "jsHeapAfterMB": 9.78,
+    "jsHeapDeltaMB": 0.61
+  },
+  "scenarios": {
+    "scenarioA_singleAndCurves": {
+      "pass": true,
+      "curvedPathSample": "M 262.48967156834726 191.83335950362087 Q 280.51901716824693 232.96184329671001 318.1822959005858 257.4176589038242",
+      "straightPathSample": "M 262.48967156834726 191.83335950362087 L 318.1822959005858 257.4176589038242"
+    },
+    "scenarioB_multiAndDedup": {
+      "pass": true,
+      "multiActiveSlots": 8,
+      "duplicateDrops": 1
+    },
+    "scenarioC_dynamicDragAndZoom": {
+      "pass": true,
+      "activeNodeKey": "GW-01:1",
+      "preDragPath": "M 262.48967156834726 191.83335950362087 Q 280.51901716824693 232.96184329671001 318.1822959005858 257.4176589038242",
+      "postDragPath": "M 439.73859612585477 296.32138477967567 Q 403.4129784551301 278.2358232436543 363.1250918521291 283.0860014152909",
+      "preDragProgress": 0.265,
+      "postDragProgress": 0.621,
+      "zoomPctTested": "156%"
+    },
+    "scenarioD_lifecycleAndTelemetry": {
+      "pass": true,
+      "animOffAccepted": 8,
+      "animOffActiveSlots": 0,
+      "animOffTweens": 0,
+      "reducedMotionTweens": 0,
+      "preMapSwitchTweens": 96,
+      "postMapSwitchTweens": 0,
+      "postTabResumeTweens": 0,
+      "preUnmountTweens": 288,
+      "postUnmountTweens": 0
+    }
+  },
+  "cssOffsetPathVsMotionPathProbe": {
+    "expectedViewBoxMid": {
+      "x": 865,
+      "y": 279.5
+    },
+    "cssOffsetPathRenderedViewBox": {
+      "x": 865,
+      "y": 279.4
+    },
+    "driftViewBoxUnits": 0.1,
+    "viewBoxScaleMismatchObserved": false,
+    "explanation": "CSS offset-path matched SVG viewBox coordinates on this browser build, though it still lacks programmatic timeline chaining, live path re-anchoring, and cross-browser SVG transform-box parity provided by GSAP MotionPathPlugin."
+  },
+  "errors": {
+    "pageErrors": [],
+    "consoleErrors": []
+  }
+}

@@ -15,16 +15,26 @@ export function AuthGuard({ children }: AuthGuardProps) {
   const router = useRouter();
 
   const isLoginPage = pathname === "/login" || pathname?.startsWith("/login/");
+  const isDevPreviewEnabled =
+    process.env.NODE_ENV === "development" ||
+    process.env.NEXT_PUBLIC_ENABLE_VIZ_PREVIEW === "true";
+  const isDevVizPreviewRoute =
+    isDevPreviewEnabled && pathname === "/dev/network-visualization-preview";
 
   useEffect(() => {
-    if (isLoading) return;
+    if (isLoading || isDevVizPreviewRoute) return;
 
     if (!isAuthenticated && !isLoginPage) {
       router.replace("/login");
     } else if (isAuthenticated && isLoginPage) {
       router.replace("/");
     }
-  }, [isAuthenticated, isLoading, isLoginPage, router]);
+  }, [isAuthenticated, isLoading, isLoginPage, isDevVizPreviewRoute, router]);
+
+  // Narrow read-only preview harness exemption (zero authenticated API/WSS calls; RealtimeProvider remains disconnected)
+  if (isDevVizPreviewRoute) {
+    return <>{children}</>;
+  }
 
   // While initializing auth state, show loading canvas to prevent UI flicker and data leak
   if (isLoading) {

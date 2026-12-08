@@ -1,0 +1,1140 @@
+=== npm test ===
+CMD: npm test
+npm notice run iiot-lora-web-dashboard@0.1.0 test
+npm notice run node --test --experimental-strip-types tests/*.test.ts
+TAP version 13
+# Subtest: HTTP API Client & Security Interceptor
+    # Subtest: getApiBaseUrl defaults to http://localhost:8080 when env not set
+    ok 1 - getApiBaseUrl defaults to http://localhost:8080 when env not set
+      ---
+      duration_ms: 2.941911
+      type: 'test'
+      ...
+    # Subtest: getStoredToken and clearAuthSession manage credentials
+    ok 2 - getStoredToken and clearAuthSession manage credentials
+      ---
+      duration_ms: 1.810707
+      type: 'test'
+      ...
+    # Subtest: apiFetch attaches Authorization: Bearer <token> when available
+    ok 3 - apiFetch attaches Authorization: Bearer <token> when available
+      ---
+      duration_ms: 95.665075
+      type: 'test'
+      ...
+    # Subtest: apiFetch intercepts 401 Unauthorized and clears session
+    ok 4 - apiFetch intercepts 401 Unauthorized and clears session
+      ---
+      duration_ms: 3.464414
+      type: 'test'
+      ...
+    # Subtest: apiFetch throws 403 Forbidden on insufficient permissions
+    ok 5 - apiFetch throws 403 Forbidden on insufficient permissions
+      ---
+      duration_ms: 3.256913
+      type: 'test'
+      ...
+    1..5
+ok 1 - HTTP API Client & Security Interceptor
+  ---
+  duration_ms: 112.02004
+  type: 'suite'
+  ...
+# Subtest: Spatial Planar Geometry Engine (epsilon=1e-9 parity with Go)
+    # Subtest: validates convex rectangle and concave L-shaped polygon
+    ok 1 - validates convex rectangle and concave L-shaped polygon
+      ---
+      duration_ms: 3.712314
+      type: 'test'
+      ...
+    # Subtest: rejects <3 vertices, >256 vertices, out-of-range coordinates, collinear & bowtie/fold polygons
+    ok 2 - rejects <3 vertices, >256 vertices, out-of-range coordinates, collinear & bowtie/fold polygons
+      ---
+      duration_ms: 1.942707
+      type: 'test'
+      ...
+    # Subtest: positive-area overlap rejects overlaps, inscribed & identical polygons while allowing shared-edge touch
+    ok 3 - positive-area overlap rejects overlaps, inscribed & identical polygons while allowing shared-edge touch
+      ---
+      duration_ms: 3.242513
+      type: 'test'
+      ...
+    # Subtest: boundary-inclusive PiP and deterministic BigInt(zone_id) ascending tie-break
+    ok 4 - boundary-inclusive PiP and deterministic BigInt(zone_id) ascending tie-break
+      ---
+      duration_ms: 0.925503
+      type: 'test'
+      ...
+    1..4
+ok 2 - Spatial Planar Geometry Engine (epsilon=1e-9 parity with Go)
+  ---
+  duration_ms: 12.92745
+  type: 'suite'
+  ...
+# Subtest: Spatial Viewport, Calibration, Gesture FSM & Multi-Gateway Navigation
+    # Subtest: affine viewport roundtrip error < 1e-9 across scale [0.5, 8.0], pan, and fitFrame 0.5px hysteresis
+    ok 1 - affine viewport roundtrip error < 1e-9 across scale [0.5, 8.0], pan, and fitFrame 0.5px hysteresis
+      ---
+      duration_ms: 2.974212
+      type: 'test'
+      ...
+    # Subtest: 2-point CAD calibration (<0.1% error), 4-gate distance guard, 1-2-5 Scale Bar, and AR delta classifier
+    ok 2 - 2-point CAD calibration (<0.1% error), 4-gate distance guard, 1-2-5 Scale Bar, and AR delta classifier
+      ---
+      duration_ms: 2.44801
+      type: 'test'
+      ...
+    # Subtest: <5.0 CSS px click navigates vs >=5.0 CSS px drag commits/cancels and enforces RBAC
+    ok 3 - <5.0 CSS px click navigates vs >=5.0 CSS px drag commits/cancels and enforces RBAC
+      ---
+      duration_ms: 4.955319
+      type: 'test'
+      ...
+    # Subtest: buildNodeDetailHref encodes multi-gateway ?gateway_id= and parses numeric node IDs
+    ok 4 - buildNodeDetailHref encodes multi-gateway ?gateway_id= and parses numeric node IDs
+      ---
+      duration_ms: 2.57461
+      type: 'test'
+      ...
+    1..4
+ok 3 - Spatial Viewport, Calibration, Gesture FSM & Multi-Gateway Navigation
+  ---
+  duration_ms: 14.134756
+  type: 'suite'
+  ...
+# Subtest: Spatial Image Validation, Authenticated Blob, Realtime Queue & Demo Isolation
+    # Subtest: validates static PNG header and rejects SVG XSS, format mismatch, animated WebP, and 20000x20000 bomb
+    ok 1 - validates static PNG header and rejects SVG XSS, format mismatch, animated WebP, and 20000x20000 bomb
+      ---
+      duration_ms: 6.496925
+      type: 'test'
+      ...
+    # Subtest: fetchAuthenticatedBlobUrl sends Authorization: Bearer header, rejects SVG, and revokes objectURL once
+    ok 2 - fetchAuthenticatedBlobUrl sends Authorization: Bearer header, rejects SVG, and revokes objectURL once
+      ---
+      duration_ms: 77.588905
+      type: 'test'
+      ...
+    # Subtest: SpatialRealtimeQueue 3-key dedup, MAX_ACTIVE_ANIMATIONS=24 cap, zero waves on ACK, and map-switch reset
+    ok 3 - SpatialRealtimeQueue 3-key dedup, MAX_ACTIVE_ANIMATIONS=24 cap, zero waves on ACK, and map-switch reset
+      ---
+      duration_ms: 6.583426
+      type: 'test'
+      ...
+    # Subtest: DemoSimulation blocks all writes and layerState toggles non-destructively
+    ok 4 - DemoSimulation blocks all writes and layerState toggles non-destructively
+      ---
+      duration_ms: 4.430117
+      type: 'test'
+      ...
+    # Subtest: spatial REST client serializes Co-Map endpoints, FormData uploads, query flags, and 409 conflict checks
+    ok 5 - spatial REST client serializes Co-Map endpoints, FormData uploads, query flags, and 409 conflict checks
+      ---
+      duration_ms: 11.436645
+      type: 'test'
+      ...
+    1..5
+ok 4 - Spatial Image Validation, Authenticated Blob, Realtime Queue & Demo Isolation
+  ---
+  duration_ms: 107.625622
+  type: 'suite'
+  ...
+# Subtest: Spatial RF Analytics, 0 dB SNR Preservation & Formula-Safe CSV/JSON Export
+    # Subtest: preserves 0.0 dB SNR, separates stale samples, and computes exact Zone Min/Avg/Median stats
+    ok 1 - preserves 0.0 dB SNR, separates stale samples, and computes exact Zone Min/Avg/Median stats
+      ---
+      duration_ms: 1.515406
+      type: 'test'
+      ...
+    # Subtest: neutralizes CSV formula injection on string cells without corrupting negative numbers (-105, -7.75)
+    ok 2 - neutralizes CSV formula injection on string cells without corrupting negative numbers (-105, -7.75)
+      ---
+      duration_ms: 18.819274
+      type: 'test'
+      ...
+    1..2
+ok 5 - Spatial RF Analytics, 0 dB SNR Preservation & Formula-Safe CSV/JSON Export
+  ---
+  duration_ms: 20.645381
+  type: 'suite'
+  ...
+# Subtest: Web Integration Services & Realtime Contracts
+    # Subtest: POST /api/v1/auth/login handles valid credentials (ADR-0005)
+    ok 1 - POST /api/v1/auth/login handles valid credentials (ADR-0005)
+      ---
+      duration_ms: 2.780211
+      type: 'test'
+      ...
+    # Subtest: POST /api/v1/auth/ws-ticket requests single-use handshake ticket
+    ok 2 - POST /api/v1/auth/ws-ticket requests single-use handshake ticket
+      ---
+      duration_ms: 3.293913
+      type: 'test'
+      ...
+    # Subtest: getWsBaseUrl correctly converts http to ws
+    ok 3 - getWsBaseUrl correctly converts http to ws
+      ---
+      duration_ms: 0.670603
+      type: 'test'
+      ...
+    # Subtest: GET /api/v1/nodes returns confirmed nodes list
+    ok 4 - GET /api/v1/nodes returns confirmed nodes list
+      ---
+      duration_ms: 2.790411
+      type: 'test'
+      ...
+    # Subtest: GET /api/v1/alerts and POST /api/v1/alerts/{id}/acknowledge flow
+    ok 5 - GET /api/v1/alerts and POST /api/v1/alerts/{id}/acknowledge flow
+      ---
+      duration_ms: 2.62811
+      type: 'test'
+      ...
+    # Subtest: GET /api/v1/alerts forwards from/to query params, omits when absent, and parses total_count
+    ok 6 - GET /api/v1/alerts forwards from/to query params, omits when absent, and parses total_count
+      ---
+      duration_ms: 2.404309
+      type: 'test'
+      ...
+    # Subtest: resolveAlertTimeRangeFrom computes exact UTC ISO bounds for all presets
+    ok 7 - resolveAlertTimeRangeFrom computes exact UTC ISO bounds for all presets
+      ---
+      duration_ms: 0.496602
+      type: 'test'
+      ...
+    # Subtest: formatAlertCountLabel formats truncated, exact, and clamped event counts
+    ok 8 - formatAlertCountLabel formats truncated, exact, and clamped event counts
+      ---
+      duration_ms: 0.372202
+      type: 'test'
+      ...
+    # Subtest: isAlertTimestampInRange validates active time-range presets and edge cases
+    ok 9 - isAlertTimestampInRange validates active time-range presets and edge cases
+      ---
+      duration_ms: 0.899703
+      type: 'test'
+      ...
+    # Subtest: getAllAlerts paginates across multiple cursors (>100 items, e.g. 255 across 3 pages)
+    ok 10 - getAllAlerts paginates across multiple cursors (>100 items, e.g. 255 across 3 pages)
+      ---
+      duration_ms: 4.749718
+      type: 'test'
+      ...
+    # Subtest: getAllAlerts enforces defensive maxItems ceiling, marks truncated, and preserves total_count
+    ok 11 - getAllAlerts enforces defensive maxItems ceiling, marks truncated, and preserves total_count
+      ---
+      duration_ms: 3.201913
+      type: 'test'
+      ...
+    # Subtest: getAllAlerts cancels immediately on pre-aborted and mid-pagination AbortSignal
+    ok 12 - getAllAlerts cancels immediately on pre-aborted and mid-pagination AbortSignal
+      ---
+      duration_ms: 1.422205
+      type: 'test'
+      ...
+    # Subtest: getAllAlerts deduplicates alert_id across pages, reuses firstPage, and guards cursor cycles
+    ok 13 - getAllAlerts deduplicates alert_id across pages, reuses firstPage, and guards cursor cycles
+      ---
+      duration_ms: 3.174613
+      type: 'test'
+      ...
+    # Subtest: reconcileAlertPageUpdates applies page-1 field changes, preserves older alerts, and keeps reference when unchanged
+    ok 14 - reconcileAlertPageUpdates applies page-1 field changes, preserves older alerts, and keeps reference when unchanged
+      ---
+      duration_ms: 1.373405
+      type: 'test'
+      ...
+    # Subtest: buildSeenAlertIdSet inserts newest-first items oldest-to-newest and preserves FIFO eviction order
+    ok 15 - buildSeenAlertIdSet inserts newest-first items oldest-to-newest and preserves FIFO eviction order
+      ---
+      duration_ms: 0.846903
+      type: 'test'
+      ...
+    # Subtest: POST /api/v1/devices/provision submits key registration payload
+    ok 16 - POST /api/v1/devices/provision submits key registration payload
+      ---
+      duration_ms: 1.272505
+      type: 'test'
+      ...
+    # Subtest: GET /api/v1/gateways/{id}/status and channels aggregation
+    ok 17 - GET /api/v1/gateways/{id}/status and channels aggregation
+      ---
+      duration_ms: 3.150912
+      type: 'test'
+      ...
+    # Subtest: GET /api/v1/users and POST /api/v1/users user management lifecycle
+    ok 18 - GET /api/v1/users and POST /api/v1/users user management lifecycle
+      ---
+      duration_ms: 2.770211
+      type: 'test'
+      ...
+    # Subtest: WU-06: approveDeviceJoinRequest sends optional map_id, preserves map_assignment_warning, and deleteNode scopes ?gateway_id=
+    ok 19 - WU-06: approveDeviceJoinRequest sends optional map_id, preserves map_assignment_warning, and deleteNode scopes ?gateway_id=
+      ---
+      duration_ms: 3.592414
+      type: 'test'
+      ...
+    1..19
+ok 6 - Web Integration Services & Realtime Contracts
+  ---
+  duration_ms: 46.346382
+  type: 'suite'
+  ...
+# Subtest: Node Status Presentation, WS Reconciliation & Bounded WAITING Polling (\#524)
+    # Subtest: 1. Status validation, normalization & presentation
+        # Subtest: validates all 6 NodeStatus enum values and falls back safely to UNKNOWN
+        ok 1 - validates all 6 NodeStatus enum values and falls back safely to UNKNOWN
+          ---
+          duration_ms: 6.601826
+          type: 'test'
+          ...
+        # Subtest: maps distinct presentations for ONLINE, WAITING, HANDSHAKE_FAIL, and disconnected states
+        ok 2 - maps distinct presentations for ONLINE, WAITING, HANDSHAKE_FAIL, and disconnected states
+          ---
+          duration_ms: 5.943524
+          type: 'test'
+          ...
+        1..2
+    ok 1 - 1. Status validation, normalization & presentation
+      ---
+      duration_ms: 15.958163
+      type: 'suite'
+      ...
+    # Subtest: 2. Connection filter matching
+        # Subtest: matches all, connected, waiting, handshake_fail, and disconnected filters
+        ok 1 - matches all, connected, waiting, handshake_fail, and disconnected filters
+          ---
+          duration_ms: 0.834803
+          type: 'test'
+          ...
+        1..1
+    ok 2 - 2. Connection filter matching
+      ---
+      duration_ms: 1.441706
+      type: 'suite'
+      ...
+    # Subtest: 3. WebSocket NODE_STATUS_CHANGED payload parsing
+        # Subtest: parses valid payloads with UTC Z timestamp or null updated_at
+        ok 1 - parses valid payloads with UTC Z timestamp or null updated_at
+          ---
+          duration_ms: 2.819211
+          type: 'test'
+          ...
+        # Subtest: rejects malformed or out-of-range payloads
+        ok 2 - rejects malformed or out-of-range payloads
+          ---
+          duration_ms: 16.064163
+          type: 'test'
+          ...
+        1..2
+    ok 3 - 3. WebSocket NODE_STATUS_CHANGED payload parsing
+      ---
+      duration_ms: 19.642578
+      type: 'suite'
+      ...
+    # Subtest: 4. List and detail reconciliation (strict (gateway_id, node_id) keying)
+        # Subtest: applyNodeStatusToList updates only matching (gateway_id, node_id) without cross-gateway collision
+        ok 1 - applyNodeStatusToList updates only matching (gateway_id, node_id) without cross-gateway collision
+          ---
+          duration_ms: 1.347905
+          type: 'test'
+          ...
+        # Subtest: applyNodeStatusToDetail rejects unknown/placeholder gateway '--' and mismatched gateways
+        ok 2 - applyNodeStatusToDetail rejects unknown/placeholder gateway '--' and mismatched gateways
+          ---
+          duration_ms: 0.699803
+          type: 'test'
+          ...
+        1..2
+    ok 4 - 4. List and detail reconciliation (strict (gateway_id, node_id) keying)
+      ---
+      duration_ms: 2.840311
+      type: 'suite'
+      ...
+    # Subtest: 5. Bounded WAITING fallback polling guards
+        # Subtest: enforces interval, visibility, max duration (40s), and max attempts (16)
+        ok 1 - enforces interval, visibility, max duration (40s), and max attempts (16)
+          ---
+          duration_ms: 0.650203
+          type: 'test'
+          ...
+        # Subtest: getWaitingNodesKey builds deterministic sorted key and changes when waiting set changes
+        ok 2 - getWaitingNodesKey builds deterministic sorted key and changes when waiting set changes
+          ---
+          duration_ms: 10.22644
+          type: 'test'
+          ...
+        1..2
+    ok 5 - 5. Bounded WAITING fallback polling guards
+      ---
+      duration_ms: 12.146448
+      type: 'suite'
+      ...
+    1..5
+ok 7 - Node Status Presentation, WS Reconciliation & Bounded WAITING Polling (\#524)
+  ---
+  duration_ms: 63.64855
+  type: 'suite'
+  ...
+# Subtest: LoRa RF Quality Contracts & Presentation (\#394)
+    # Subtest: 1. DTO Structure & Normalization
+        # Subtest: NodeSummary handles positive, negative, zero, and null RF values
+        ok 1 - NodeSummary handles positive, negative, zero, and null RF values
+          ---
+          duration_ms: 15.23336
+          type: 'test'
+          ...
+        # Subtest: GatewayStatus handles LoRa Channel RSSI and sample context
+        ok 2 - GatewayStatus handles LoRa Channel RSSI and sample context
+          ---
+          duration_ms: 0.841703
+          type: 'test'
+          ...
+        1..2
+    ok 1 - 1. DTO Structure & Normalization
+      ---
+      duration_ms: 18.400972
+      type: 'suite'
+      ...
+    # Subtest: 2. Node API Scoping, Identity Isolation & Pagination
+        # Subtest: getNode retrieves node 4 with gateway 'gw-a', RSSI -105 dBm and SNR -7.75 dB
+        ok 1 - getNode retrieves node 4 with gateway 'gw-a', RSSI -105 dBm and SNR -7.75 dB
+          ---
+          duration_ms: 123.381684
+          type: 'test'
+          ...
+        # Subtest: getNode isolates identity and rejects wrong gateway update for same node_id
+        ok 2 - getNode isolates identity and rejects wrong gateway update for same node_id
+          ---
+          duration_ms: 6.240125
+          type: 'test'
+          ...
+        # Subtest: getNode handles pagination via cursor until target node is found
+        ok 3 - getNode handles pagination via cursor until target node is found
+          ---
+          duration_ms: 4.651518
+          type: 'test'
+          ...
+        # Subtest: getNode normalizes omitted RF fields to null without fabricating zeros
+        ok 4 - getNode normalizes omitted RF fields to null without fabricating zeros
+          ---
+          duration_ms: 2.746211
+          type: 'test'
+          ...
+        1..4
+    ok 2 - 2. Node API Scoping, Identity Isolation & Pagination
+      ---
+      duration_ms: 138.119741
+      type: 'suite'
+      ...
+    # Subtest: 3. Gateway API & LoRa Channel RSSI Isolation
+        # Subtest: getGatewayStatus retrieves fresh Channel RSSI -115 dBm and sample context
+        ok 1 - getGatewayStatus retrieves fresh Channel RSSI -115 dBm and sample context
+          ---
+          duration_ms: 2.705311
+          type: 'test'
+          ...
+        # Subtest: getGateways preserves channel RF metrics across gateway list
+        ok 2 - getGateways preserves channel RF metrics across gateway list
+          ---
+          duration_ms: 4.891819
+          type: 'test'
+          ...
+        1..2
+    ok 3 - 3. Gateway API & LoRa Channel RSSI Isolation
+      ---
+      duration_ms: 8.417533
+      type: 'suite'
+      ...
+    # Subtest: 4. Presentation Helpers & Formatting
+        # Subtest: formatRfSource maps known and fallback sources correctly
+        ok 1 - formatRfSource maps known and fallback sources correctly
+          ---
+          duration_ms: 1.955107
+          type: 'test'
+          ...
+        # Subtest: formatRfAge formats elapsed time appropriately
+        ok 2 - formatRfAge formats elapsed time appropriately
+          ---
+          duration_ms: 1.391306
+          type: 'test'
+          ...
+        1..2
+    ok 4 - 4. Presentation Helpers & Formatting
+      ---
+      duration_ms: 4.328317
+      type: 'suite'
+      ...
+    # Subtest: 5. Presence vs RF Independence
+        # Subtest: Node presence is not derived from RF metrics presence or absence
+        ok 1 - Node presence is not derived from RF metrics presence or absence
+          ---
+          duration_ms: 0.753403
+          type: 'test'
+          ...
+        1..1
+    ok 5 - 5. Presence vs RF Independence
+      ---
+      duration_ms: 1.016104
+      type: 'suite'
+      ...
+    # Subtest: 6. Event-Triggered RF Refresh & Concurrency Reconciliation (\#400)
+        # Subtest: In-flight REST request at matching alert arrival executes trailing refresh with zero overlapping requests
+        ok 1 - In-flight REST request at matching alert arrival executes trailing refresh with zero overlapping requests
+          ---
+          duration_ms: 91.358058
+          type: 'test'
+          ...
+        # Subtest: Multiple alerts arriving during in-flight request are coalesced into a single trailing refresh
+        ok 2 - Multiple alerts arriving during in-flight request are coalesced into a single trailing refresh
+          ---
+          duration_ms: 82.288522
+          type: 'test'
+          ...
+        # Subtest: Unmount cancellation suppresses trailing refresh and aborts active request
+        ok 3 - Unmount cancellation suppresses trailing refresh and aborts active request
+          ---
+          duration_ms: 1.348905
+          type: 'test'
+          ...
+        # Subtest: Matching ALERT_TRIGGERED filters by node_id and gateway_id strictly
+        ok 4 - Matching ALERT_TRIGGERED filters by node_id and gateway_id strictly
+          ---
+          duration_ms: 0.662402
+          type: 'test'
+          ...
+        # Subtest: getNode with aborted signal returns null without making network calls
+        ok 5 - getNode with aborted signal returns null without making network calls
+          ---
+          duration_ms: 0.593802
+          type: 'test'
+          ...
+        # Subtest: API error preserves last known values as rf_stale: true
+        ok 6 - API error preserves last known values as rf_stale: true
+          ---
+          duration_ms: 0.269801
+          type: 'test'
+          ...
+        1..6
+    ok 6 - 6. Event-Triggered RF Refresh & Concurrency Reconciliation (\#400)
+      ---
+      duration_ms: 177.750197
+      type: 'suite'
+      ...
+    1..6
+ok 8 - LoRa RF Quality Contracts & Presentation (\#394)
+  ---
+  duration_ms: 372.139659
+  type: 'suite'
+  ...
+# Subtest: Spatial Planar Geometry Engine (epsilon=1e-9 parity with Go)
+    # Subtest: validates convex rectangle and concave L-shaped polygon
+    ok 1 - validates convex rectangle and concave L-shaped polygon
+      ---
+      duration_ms: 15.879462
+      type: 'test'
+      ...
+    # Subtest: rejects <3 vertices, >256 vertices, out-of-range coordinates, collinear & bowtie/fold polygons
+    ok 2 - rejects <3 vertices, >256 vertices, out-of-range coordinates, collinear & bowtie/fold polygons
+      ---
+      duration_ms: 10.266241
+      type: 'test'
+      ...
+    # Subtest: positive-area overlap rejects overlaps, inscribed & identical polygons while allowing shared-edge touch
+    ok 3 - positive-area overlap rejects overlaps, inscribed & identical polygons while allowing shared-edge touch
+      ---
+      duration_ms: 19.284576
+      type: 'test'
+      ...
+    # Subtest: boundary-inclusive PiP and deterministic BigInt(zone_id) ascending tie-break
+    ok 4 - boundary-inclusive PiP and deterministic BigInt(zone_id) ascending tie-break
+      ---
+      duration_ms: 1.079605
+      type: 'test'
+      ...
+    1..4
+ok 9 - Spatial Planar Geometry Engine (epsilon=1e-9 parity with Go)
+  ---
+  duration_ms: 49.882796
+  type: 'suite'
+  ...
+# Subtest: Spatial RF Analytics, 0 dB SNR Preservation & Formula-Safe CSV/JSON Export
+    # Subtest: preserves 0.0 dB SNR, separates stale samples, and computes exact Zone Min/Avg/Median stats
+    ok 1 - preserves 0.0 dB SNR, separates stale samples, and computes exact Zone Min/Avg/Median stats
+      ---
+      duration_ms: 8.976335
+      type: 'test'
+      ...
+    # Subtest: neutralizes CSV formula injection on string cells without corrupting negative numbers (-105, -7.75)
+    ok 2 - neutralizes CSV formula injection on string cells without corrupting negative numbers (-105, -7.75)
+      ---
+      duration_ms: 44.417774
+      type: 'test'
+      ...
+    1..2
+ok 10 - Spatial RF Analytics, 0 dB SNR Preservation & Formula-Safe CSV/JSON Export
+  ---
+  duration_ms: 60.882639
+  type: 'suite'
+  ...
+# Subtest: Spatial Image Validation, Authenticated Blob, Realtime Queue & Demo Isolation
+    # Subtest: validates static PNG header and rejects SVG XSS, format mismatch, animated WebP, and 20000x20000 bomb
+    ok 1 - validates static PNG header and rejects SVG XSS, format mismatch, animated WebP, and 20000x20000 bomb
+      ---
+      duration_ms: 13.752654
+      type: 'test'
+      ...
+    # Subtest: fetchAuthenticatedBlobUrl sends Authorization: Bearer header, rejects SVG, and revokes objectURL once
+    ok 2 - fetchAuthenticatedBlobUrl sends Authorization: Bearer header, rejects SVG, and revokes objectURL once
+      ---
+      duration_ms: 151.000292
+      type: 'test'
+      ...
+    # Subtest: SpatialRealtimeQueue 3-key dedup, MAX_ACTIVE_ANIMATIONS=24 cap, zero waves on ACK, and map-switch reset
+    ok 3 - SpatialRealtimeQueue 3-key dedup, MAX_ACTIVE_ANIMATIONS=24 cap, zero waves on ACK, and map-switch reset
+      ---
+      duration_ms: 6.169824
+      type: 'test'
+      ...
+    # Subtest: DemoSimulation blocks all writes and layerState toggles non-destructively
+    ok 4 - DemoSimulation blocks all writes and layerState toggles non-destructively
+      ---
+      duration_ms: 4.98172
+      type: 'test'
+      ...
+    # Subtest: spatial REST client serializes Co-Map endpoints, FormData uploads, query flags, and 409 conflict checks
+    ok 5 - spatial REST client serializes Co-Map endpoints, FormData uploads, query flags, and 409 conflict checks
+      ---
+      duration_ms: 12.736849
+      type: 'test'
+      ...
+    1..5
+ok 11 - Spatial Image Validation, Authenticated Blob, Realtime Queue & Demo Isolation
+  ---
+  duration_ms: 192.012253
+  type: 'suite'
+  ...
+# Subtest: Spatial Viewport, Calibration, Gesture FSM & Multi-Gateway Navigation
+    # Subtest: affine viewport roundtrip error < 1e-9 across scale [0.5, 8.0], pan, and fitFrame 0.5px hysteresis
+    ok 1 - affine viewport roundtrip error < 1e-9 across scale [0.5, 8.0], pan, and fitFrame 0.5px hysteresis
+      ---
+      duration_ms: 21.047483
+      type: 'test'
+      ...
+    # Subtest: 2-point CAD calibration (<0.1% error), 4-gate distance guard, 1-2-5 Scale Bar, and AR delta classifier
+    ok 2 - 2-point CAD calibration (<0.1% error), 4-gate distance guard, 1-2-5 Scale Bar, and AR delta classifier
+      ---
+      duration_ms: 3.952516
+      type: 'test'
+      ...
+    # Subtest: <5.0 CSS px click navigates vs >=5.0 CSS px drag commits/cancels and enforces RBAC
+    ok 3 - <5.0 CSS px click navigates vs >=5.0 CSS px drag commits/cancels and enforces RBAC
+      ---
+      duration_ms: 2.59051
+      type: 'test'
+      ...
+    # Subtest: buildNodeDetailHref encodes multi-gateway ?gateway_id= and parses numeric node IDs
+    ok 4 - buildNodeDetailHref encodes multi-gateway ?gateway_id= and parses numeric node IDs
+      ---
+      duration_ms: 1.002903
+      type: 'test'
+      ...
+    1..4
+ok 12 - Spatial Viewport, Calibration, Gesture FSM & Multi-Gateway Navigation
+  ---
+  duration_ms: 33.884333
+  type: 'suite'
+  ...
+# Subtest: Spatial Visualization Shared Core: Tokens, Geometry, LOD & PacketOrchestrator
+    # Subtest: semantic tokens enforce DESIGN.md palette, backdrop filters, status redundancy, and 0.0 dB SNR safety
+    ok 1 - semantic tokens enforce DESIGN.md palette, backdrop filters, status redundancy, and 0.0 dB SNR safety
+      ---
+      duration_ms: 12.217448
+      type: 'test'
+      ...
+    # Subtest: computeCssToViewBoxScale & endpoint trimming maintain optical invariance without inverting short chords
+    ok 2 - computeCssToViewBoxScale & endpoint trimming maintain optical invariance without inverting short chords
+      ---
+      duration_ms: 1.138505
+      type: 'test'
+      ...
+    # Subtest: static quadratic Bezier trajectories and circular sector arcs produce deterministic SVG paths
+    ok 3 - static quadratic Bezier trajectories and circular sector arcs produce deterministic SVG paths
+      ---
+      duration_ms: 3.070312
+      type: 'test'
+      ...
+    # Subtest: 4-tier LOD & greedy AABB distance label collision suppression scale across 1, 10, 25, 50, and 100 nodes
+    ok 4 - 4-tier LOD & greedy AABB distance label collision suppression scale across 1, 10, 25, 50, and 100 nodes
+      ---
+      duration_ms: 30.58352
+      type: 'test'
+      ...
+    # Subtest: PacketOrchestrator computes exact slot timing descriptors, active lookup sets, and explicit releaseSlot
+    ok 5 - PacketOrchestrator computes exact slot timing descriptors, active lookup sets, and explicit releaseSlot
+      ---
+      duration_ms: 4.096016
+      type: 'test'
+      ...
+    # Subtest: enforces validation, 3-key dedup, stale drop, >24 phase-aware eviction with lossless telemetry, and rapid-repeat stagger/coalescing
+    ok 6 - enforces validation, 3-key dedup, stale drop, >24 phase-aware eviction with lossless telemetry, and rapid-repeat stagger/coalescing
+      ---
+      duration_ms: 10.657042
+      type: 'test'
+      ...
+    # Subtest: handles surgical tab-visibility resume (expired vs surviving split) and map-switch clearSlots
+    ok 7 - handles surgical tab-visibility resume (expired vs surviving split) and map-switch clearSlots
+      ---
+      duration_ms: 1.736806
+      type: 'test'
+      ...
+    1..7
+ok 13 - Spatial Visualization Shared Core: Tokens, Geometry, LOD & PacketOrchestrator
+  ---
+  duration_ms: 71.54288
+  type: 'suite'
+  ...
+# Subtest: Spatial Visualization Deterministic Fixtures (1..100 Nodes & Packet Streams)
+    # Subtest: produces valid non-overlapping zones and 1600x960 light/dark floorplan SVGs
+    ok 1 - produces valid non-overlapping zones and 1600x960 light/dark floorplan SVGs
+      ---
+      duration_ms: 14.913659
+      type: 'test'
+      ...
+    # Subtest: buildDeterministicTopology is 100% deterministic and valid across all 5 density tiers (1, 10, 25, 50, 100)
+    ok 2 - buildDeterministicTopology is 100% deterministic and valid across all 5 density tiers (1, 10, 25, 50, 100)
+      ---
+      duration_ms: 88.088946
+      type: 'test'
+      ...
+    # Subtest: packet generators are deterministic and exercise MAX=24 animation cap with 100% lossless telemetry
+    ok 3 - packet generators are deterministic and exercise MAX=24 animation cap with 100% lossless telemetry
+      ---
+      duration_ms: 9.892338
+      type: 'test'
+      ...
+    1..3
+ok 14 - Spatial Visualization Deterministic Fixtures (1..100 Nodes & Packet Streams)
+  ---
+  duration_ms: 115.934454
+  type: 'suite'
+  ...
+# Subtest: ADMIN RF Test Mode API & Helpers (\#491)
+    # Subtest: 1. API Client Endpoints & Error Handling
+        # Subtest: startTestMode sends POST /api/v1/admin/test-mode/start with Bearer token and nodes payload
+        ok 1 - startTestMode sends POST /api/v1/admin/test-mode/start with Bearer token and nodes payload
+          ---
+          duration_ms: 84.447531
+          type: 'test'
+          ...
+        # Subtest: getTestModeStatus calls GET /api/v1/admin/test-mode/status
+        ok 2 - getTestModeStatus calls GET /api/v1/admin/test-mode/status
+          ---
+          duration_ms: 2.220908
+          type: 'test'
+          ...
+        # Subtest: stopTestMode sends POST /api/v1/admin/test-mode/stop with Bearer token, no body, and AbortSignal passthrough
+        ok 3 - stopTestMode sends POST /api/v1/admin/test-mode/stop with Bearer token, no body, and AbortSignal passthrough
+          ---
+          duration_ms: 2.491109
+          type: 'test'
+          ...
+        # Subtest: stopTestMode propagates 401, 403, and 409 via ApiClientError
+        ok 4 - stopTestMode propagates 401, 403, and 409 via ApiClientError
+          ---
+          duration_ms: 8.242033
+          type: 'test'
+          ...
+        # Subtest: propagates 401, 403, 409, and 503 via ApiClientError
+        ok 5 - propagates 401, 403, 409, and 503 via ApiClientError
+          ---
+          duration_ms: 10.903342
+          type: 'test'
+          ...
+        1..5
+    ok 1 - 1. API Client Endpoints & Error Handling
+      ---
+      duration_ms: 111.536837
+      type: 'suite'
+      ...
+    # Subtest: 2. Pure UI Helpers
+        # Subtest: computeTestDurationSeconds returns fixed 500s for >= 1 node and 0 otherwise
+        ok 1 - computeTestDurationSeconds returns fixed 500s for >= 1 node and 0 otherwise
+          ---
+          duration_ms: 1.543007
+          type: 'test'
+          ...
+        # Subtest: filterTestNodes filters by node_id, name, and gateway_id
+        ok 2 - filterTestNodes filters by node_id, name, and gateway_id
+          ---
+          duration_ms: 1.060105
+          type: 'test'
+          ...
+        # Subtest: formatSignal formats average RSSI/SNR or returns em-dash when absent
+        ok 3 - formatSignal formats average RSSI/SNR or returns em-dash when absent
+          ---
+          duration_ms: 0.762803
+          type: 'test'
+          ...
+        # Subtest: formatCompletionRate hides rate while RUNNING and displays percentage + received/100 when COMPLETED
+        ok 4 - formatCompletionRate hides rate while RUNNING and displays percentage + received/100 when COMPLETED
+          ---
+          duration_ms: 0.636403
+          type: 'test'
+          ...
+        1..4
+    ok 2 - 2. Pure UI Helpers
+      ---
+      duration_ms: 5.24202
+      type: 'suite'
+      ...
+    # Subtest: 3. RFC 4180 CSV Escaping & Formula Injection Neutralization
+        # Subtest: escapeCsvCell neutralizes leading =, +, -, @, tab, CR, and leading-whitespace bypasses
+        ok 1 - escapeCsvCell neutralizes leading =, +, -, @, tab, CR, and leading-whitespace bypasses
+          ---
+          duration_ms: 0.820103
+          type: 'test'
+          ...
+        # Subtest: buildTestResultsCsv formats header and rows safely for RUNNING and COMPLETED
+        ok 2 - buildTestResultsCsv formats header and rows safely for RUNNING and COMPLETED
+          ---
+          duration_ms: 0.832503
+          type: 'test'
+          ...
+        1..2
+    ok 3 - 3. RFC 4180 CSV Escaping & Formula Injection Neutralization
+      ---
+      duration_ms: 1.955307
+      type: 'suite'
+      ...
+    # Subtest: 4. Source-level ADMIN RBAC Gate Verification
+        # Subtest: Sidebar.tsx gates the Test navigation tab strictly under role === ADMIN
+        ok 1 - Sidebar.tsx gates the Test navigation tab strictly under role === ADMIN
+          ---
+          duration_ms: 0.857403
+          type: 'test'
+          ...
+        # Subtest: src/app/test/page.tsx gates non-ADMIN users with 403 view and avoids API calls
+        ok 2 - src/app/test/page.tsx gates non-ADMIN users with 403 view and avoids API calls
+          ---
+          duration_ms: 2.61241
+          type: 'test'
+          ...
+        # Subtest: src/app/test/page.tsx uses clock-skew-safe local deadline anchor and stable polling deps
+        ok 3 - src/app/test/page.tsx uses clock-skew-safe local deadline anchor and stable polling deps
+          ---
+          duration_ms: 0.704503
+          type: 'test'
+          ...
+        # Subtest: src/app/test/page.tsx guards status polling with monotonic sequence, in-flight lock, forced final sync, and error clearing
+        ok 4 - src/app/test/page.tsx guards status polling with monotonic sequence, in-flight lock, forced final sync, and error clearing
+          ---
+          duration_ms: 0.963004
+          type: 'test'
+          ...
+        # Subtest: src/app/test/page.tsx header describes fixed 5s x 100 packets = 500s duration instead of N x 5s
+        ok 5 - src/app/test/page.tsx header describes fixed 5s x 100 packets = 500s duration instead of N x 5s
+          ---
+          duration_ms: 0.800603
+          type: 'test'
+          ...
+        # Subtest: src/app/test/page.tsx supports early stop with loading guard, stale-sync invalidation, and 409 resync
+        ok 6 - src/app/test/page.tsx supports early stop with loading guard, stale-sync invalidation, and 409 resync
+          ---
+          duration_ms: 1.583806
+          type: 'test'
+          ...
+        1..6
+    ok 4 - 4. Source-level ADMIN RBAC Gate Verification
+      ---
+      duration_ms: 8.099731
+      type: 'suite'
+      ...
+    1..4
+ok 15 - ADMIN RF Test Mode API & Helpers (\#491)
+  ---
+  duration_ms: 129.200407
+  type: 'suite'
+  ...
+# Subtest: TimeSeriesChart Math, Proportional X-Axis, Adaptive Ticks & Min-Max Downsampling (\#531)
+    # Subtest: 1. Timestamp parsing & chronological sorting
+        # Subtest: toTimestampMs parses ISO strings, Date objects, and epoch ms safely
+        ok 1 - toTimestampMs parses ISO strings, Date objects, and epoch ms safely
+          ---
+          duration_ms: 1.723007
+          type: 'test'
+          ...
+        # Subtest: sortTimeSeriesPoints sorts ascending, preserves stability on ties, and places invalid timestamps safely
+        ok 2 - sortTimeSeriesPoints sorts ascending, preserves stability on ties, and places invalid timestamps safely
+          ---
+          duration_ms: 1.614306
+          type: 'test'
+          ...
+        1..2
+    ok 1 - 1. Timestamp parsing & chronological sorting
+      ---
+      duration_ms: 5.006019
+      type: 'suite'
+      ...
+    # Subtest: 2. Proportional timestamp X mapping
+        # Subtest: maps timestamps proportionally across uneven gaps instead of uniform index spacing
+        ok 1 - maps timestamps proportionally across uneven gaps instead of uniform index spacing
+          ---
+          duration_ms: 0.662203
+          type: 'test'
+          ...
+        # Subtest: falls back to plot center for single point, identical timestamps, or non-finite inputs
+        ok 2 - falls back to plot center for single point, identical timestamps, or non-finite inputs
+          ---
+          duration_ms: 0.519202
+          type: 'test'
+          ...
+        1..2
+    ok 2 - 2. Proportional timestamp X mapping
+      ---
+      duration_ms: 1.650107
+      type: 'suite'
+      ...
+    # Subtest: 3. Adaptive X-axis format & evenly-spaced ticks
+        # Subtest: shouldUseMultiDayFormat switches strictly above 24 hours
+        ok 1 - shouldUseMultiDayFormat switches strictly above 24 hours
+          ---
+          duration_ms: 0.609303
+          type: 'test'
+          ...
+        # Subtest: formatXAxisTickLabel formats HH:mm:ss for <=24h and dd/MM HH:mm for >24h deterministically
+        ok 2 - formatXAxisTickLabel formats HH:mm:ss for <=24h and dd/MM HH:mm for >24h deterministically
+          ---
+          duration_ms: 34.322634
+          type: 'test'
+          ...
+        # Subtest: buildXAxisTicks creates evenly-spaced ticks with appropriate format and single-point fallback
+        ok 3 - buildXAxisTicks creates evenly-spaced ticks with appropriate format and single-point fallback
+          ---
+          duration_ms: 2.978712
+          type: 'test'
+          ...
+        1..3
+    ok 3 - 3. Adaptive X-axis format & evenly-spaced ticks
+      ---
+      duration_ms: 40.345058
+      type: 'suite'
+      ...
+    # Subtest: 4. Envelope-preserving min-max bucket downsampling
+        # Subtest: returns dataset untouched when length <= DENSE_SERIES_THRESHOLD (60)
+        ok 1 - returns dataset untouched when length <= DENSE_SERIES_THRESHOLD (60)
+          ---
+          duration_ms: 1.304605
+          type: 'test'
+          ...
+        # Subtest: downsamples 255 and 2000 points to <= 60 while preserving chronology, endpoints, global peak, and global valley
+        ok 2 - downsamples 255 and 2000 points to <= 60 while preserving chronology, endpoints, global peak, and global valley
+          ---
+          duration_ms: 6.163524
+          type: 'test'
+          ...
+        # Subtest: falls back to index buckets when all timestamps are identical
+        ok 3 - falls back to index buckets when all timestamps are identical
+          ---
+          duration_ms: 2.52181
+          type: 'test'
+          ...
+        1..3
+    ok 4 - 4. Envelope-preserving min-max bucket downsampling
+      ---
+      duration_ms: 10.549741
+      type: 'suite'
+      ...
+    # Subtest: 5. Full-dataset stats & nearest-point hover lookup
+        # Subtest: computeTimeSeriesStats returns safe defaults on empty array and exact stats on full dataset
+        ok 1 - computeTimeSeriesStats returns safe defaults on empty array and exact stats on full dataset
+          ---
+          duration_ms: 0.960504
+          type: 'test'
+          ...
+        # Subtest: findNearestPointByX locates closest point and handles empty/invalid input
+        ok 2 - findNearestPointByX locates closest point and handles empty/invalid input
+          ---
+          duration_ms: 0.373802
+          type: 'test'
+          ...
+        1..2
+    ok 5 - 5. Full-dataset stats & nearest-point hover lookup
+      ---
+      duration_ms: 1.543106
+      type: 'suite'
+      ...
+    1..5
+ok 16 - TimeSeriesChart Math, Proportional X-Axis, Adaptive Ticks & Min-Max Downsampling (\#531)
+  ---
+  duration_ms: 60.669637
+  type: 'suite'
+  ...
+1..16
+# tests 119
+# suites 36
+# pass 119
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 954.317844
+EXIT_CODE: 0
+
+=== npm run lint ===
+CMD: npm run lint
+npm notice run iiot-lora-web-dashboard@0.1.0 lint
+npm notice run eslint .
+EXIT_CODE: 0
+
+=== tsc --noEmit ===
+CMD: ./node_modules/.bin/tsc --noEmit
+EXIT_CODE: 0
+
+=== npm run build ===
+CMD: npm run build
+npm notice run iiot-lora-web-dashboard@0.1.0 build
+npm notice run next build
+▲ Next.js 16.4.5 (Turbopack)
+✓ Running next.config.ts took 41ms
+
+  Creating an optimized production build ...
+✓ Compiled successfully in 2.6s
+  Running TypeScript ...
+  Finished TypeScript in 19.5s ...
+  Collecting page data using 11 workers ...
+  Generating static pages using 11 workers (0/12) ...
+  Generating static pages using 11 workers (3/12) 
+  Generating static pages using 11 workers (6/12) 
+  Generating static pages using 11 workers (9/12) 
+✓ Generating static pages using 11 workers (12/12) in 1183ms
+  Finalizing page optimization ...
+
+Route (app)
+┌ ○ /
+├ ○ /_not-found
+├ ○ /dev/network-visualization-preview
+├ ○ /gateways
+├ ƒ /gateways/[id]
+├ ○ /login
+├ ○ /monitoring
+├ ○ /network-map
+├ ○ /nodes
+├ ƒ /nodes/[id]
+├ ○ /settings
+├ ○ /test
+├ ○ /users
+└ ƒ /users/[id]
+
+
+○  (Static)   prerendered as static content
+ƒ  (Dynamic)  server-rendered on demand
+
+EXIT_CODE: 0
+
+=== CDP Production Cutover & Cách A Verification ===
+{
+  "partA_production_3108": {
+    "unauthenticatedPreviewRedirect": "/login",
+    "authenticatedPreviewNotFound": {
+      "pathname": "/dev/network-visualization-preview",
+      "hasWorkbench": false,
+      "hasStage": false,
+      "has404Text": true,
+      "title": "IIoT LoRa Network Dashboard"
+    },
+    "idleDom": {
+      "gwCount": 1,
+      "gwHasHexPolygon": true,
+      "gwTexts": [
+        "gw-a · ACT"
+      ],
+      "gwPlateBg": "rgb(255, 255, 255)",
+      "nodeCount": 1,
+      "nodeReticleArcCounts": [
+        5
+      ],
+      "nodePlateBg": "rgb(255, 255, 255)",
+      "nodeDataAttrs": [
+        {
+          "testid": "marker-node-gw-a-1",
+          "status": "OFFLINE",
+          "xNorm": "0.722575",
+          "yNorm": "0.276405"
+        }
+      ],
+      "linkLineCount": 1,
+      "linkTags": [
+        "g"
+      ],
+      "linkHavePureLineChild": true,
+      "linksLayerCircles": 0,
+      "linksLayerPolygons": 0,
+      "linksLayerPaths": 0,
+      "linksLayerMarkerEnds": 0,
+      "distanceLabelTexts": [
+        "526.8 m"
+      ],
+      "signalLayerIdlePresent": false,
+      "rfPillCountIdle": 0
+    },
+    "hoverRfCheck": {
+      "pillFound": true,
+      "pillText": "— · —",
+      "pillAboveNodeCenter": true,
+      "nodeTop": 603.734375,
+      "pillBottom": 610.234375
+    },
+    "activeWaveDom": {
+      "waveCountAttr": "1",
+      "reducedMotionAttr": "false",
+      "waveTestIds": [
+        "signal-wave-gw-a-1"
+      ],
+      "activePaths": [
+        {
+          "d": "M 1180.05 236.10 L 820.17 404.46",
+          "opacity": "0.62"
+        }
+      ],
+      "beamPaths": [
+        {
+          "d": "M 1180.05 236.10 L 820.17 404.46",
+          "opacity": "0.6685",
+          "strokeDasharray": "111.25 508.57",
+          "strokeDashoffset": ""
+        }
+      ],
+      "circleDataParts": [
+        "src-outer",
+        "src-inner"
+      ],
+      "polygonDataParts": [
+        "dest-hex"
+      ],
+      "hasReducedMotionStaticRing": false
+    },
+    "networkRequestsCaptured": 38,
+    "authWsTicketPostsCount": 3,
+    "mutatingDataApiCallsCount": 0,
+    "pageErrors": 0,
+    "consoleErrors": 0,
+    "screenshots": [
+      "/home/khanh/projects/iot/LoRa-P2P-Hybrid-TDMA-MVP/.worktrees/wt-542-viz-redesign/docs/network-visualization-redesign/evidence/concept-c/production_network_map_concept_c_idle_light.png",
+      "/home/khanh/projects/iot/LoRa-P2P-Hybrid-TDMA-MVP/.worktrees/wt-542-viz-redesign/docs/network-visualization-redesign/evidence/concept-c/production_network_map_concept_c_idle_dark.png",
+      "/home/khanh/projects/iot/LoRa-P2P-Hybrid-TDMA-MVP/.worktrees/wt-542-viz-redesign/docs/network-visualization-redesign/evidence/concept-c/production_network_map_concept_c_active_demo.png"
+    ]
+  },
+  "partB_dev_3109": {
+    "activeGroupCount": 6,
+    "visibleParticleCount": 0,
+    "activeStraightBeams": 6,
+    "arrowMarkers": 0,
+    "staticLinks": 45,
+    "stagePathsInStaticLayer": 0,
+    "pageErrors": 0,
+    "consoleErrors": 0,
+    "screenshot": "/home/khanh/projects/iot/LoRa-P2P-Hybrid-TDMA-MVP/.worktrees/wt-542-viz-redesign/docs/network-visualization-redesign/evidence/concept-c/dev_preview_concept_c_pure_line_v4.png"
+  }
+}
+CDP_EXIT_CODE=0
+PORTS_3108_3109_CLEAN
