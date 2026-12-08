@@ -2,9 +2,10 @@
 
 import React, { useState, useEffect, use, useMemo, useRef, useCallback, Suspense } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { AppShell } from "@/components/layout/AppShell";
 import { getNode, deleteNode } from "@/lib/api/nodes";
+import { parseGatewayIdQuery } from "@/lib/spatial/navigation";
 import {
   getAlerts,
   getAllAlerts,
@@ -77,6 +78,8 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
   const unwrappedParams = use(params);
   const rawId = decodeURIComponent(unwrappedParams.id || "N-012");
   const router = useRouter();
+  const searchParams = useSearchParams();
+  const queryGatewayId = parseGatewayIdQuery(searchParams.get("gateway_id"));
   const { role } = useAuth();
   const { subscribe, connectionState } = useRealtime();
 
@@ -86,7 +89,7 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
 
   const initialNode: NodeDetailView = {
     node_id: parseInt(rawId.replace(/\D/g, "") || "1", 10),
-    gateway_id: "--",
+    gateway_id: queryGatewayId || "--",
     name: `Node ${rawId}`,
     area: "Khu vực cảm biến",
     connected: false,
@@ -115,6 +118,16 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
   useEffect(() => {
     nodeRef.current = node;
   }, [node]);
+
+  // Synchronize node identity immediately when ?gateway_id= changes on the same [id] route
+  useEffect(() => {
+    const nextGw = queryGatewayId || "--";
+    if (queryGatewayId && nodeRef.current.gateway_id !== nextGw) {
+      const updated = { ...nodeRef.current, gateway_id: nextGw };
+      nodeRef.current = updated;
+      setNode(updated);
+    }
+  }, [queryGatewayId]);
 
   const selectedTimeRangeRef = useRef<AlertTimeRange>("all");
   const prevTimeRangeRef = useRef<AlertTimeRange>("all");
@@ -260,7 +273,7 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
       const ac = new AbortController();
       abortControllerRef.current = ac;
 
-      const currentGwId = nodeRef.current.gateway_id;
+      const currentGwId = queryGatewayId || nodeRef.current.gateway_id;
       const effectiveGwId = currentGwId && currentGwId !== "--" ? currentGwId.trim() : undefined;
 
       try {
@@ -322,7 +335,7 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
         }
       }
     },
-    [rawId, loadNodeAlerts]
+    [rawId, queryGatewayId, loadNodeAlerts]
   );
 
   // Initial load and bounded 30s polling when page is visible
@@ -366,10 +379,10 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
       return;
     }
     prevTimeRangeRef.current = selectedTimeRange;
-    const currentGwId = nodeRef.current.gateway_id;
+    const currentGwId = queryGatewayId || nodeRef.current.gateway_id;
     const effectiveGwId = currentGwId && currentGwId !== "--" ? currentGwId.trim() : undefined;
     loadNodeAlerts(effectiveGwId, selectedTimeRange, { silent: false });
-  }, [selectedTimeRange, loadNodeAlerts]);
+  }, [selectedTimeRange, queryGatewayId, loadNodeAlerts]);
 
   // Reconnect reconciliation: when WebSocket reconnects, refresh node metrics and alerts
   const prevConnStateRef = useRef<string>(connectionState);
@@ -547,7 +560,9 @@ function NodeDetailContent({ params }: { params: Promise<{ id: string }> }) {
     if (role !== "ADMIN") return;
     try {
       setIsDeleting(true);
-      await deleteNode(node.node_id);
+      const effectiveGwId =
+        queryGatewayId || (node.gateway_id && node.gateway_id !== "--" ? node.gateway_id : undefined);
+      await deleteNode(node.node_id, effectiveGwId);
       setToastMessage(`Đã xóa thành công Node [${rawId}]. Đang chuyển hướng...`);
       setShowDeleteModal(false);
       setTimeout(() => {

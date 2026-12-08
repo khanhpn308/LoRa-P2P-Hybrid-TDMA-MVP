@@ -5,7 +5,10 @@ import { useSearchParams, useRouter } from "next/navigation";
 import { AppShell } from "@/components/layout/AppShell";
 import { NavItemKey } from "@/components/layout/Sidebar";
 import { getNodes, getDeviceJoinRequests, approveDeviceJoinRequest, rejectDeviceJoinRequest, deleteNode } from "@/lib/api/nodes";
+import { listMaps, listSpatialPlacements } from "@/lib/api/spatial";
+import { buildNodeDetailHref } from "@/lib/spatial/navigation";
 import { ProvisionDeviceModal } from "@/components/nodes/ProvisionDeviceModal";
+import type { GatewayPlacement, SpatialMap } from "@/types/spatial";
 import {
   WAITING_POLL_INTERVAL_MS,
   normalizeNodeStatus,
@@ -97,6 +100,10 @@ function NodesContent() {
   const [rejectingNode, setRejectingNode] = useState<NewNodeRequest | null>(null);
   const [approveFormName, setApproveFormName] = useState<string>("");
   const [approveFormArea, setApproveFormArea] = useState<string>("Khu A - Phân xưởng Ép");
+  const [approveFormMapId, setApproveFormMapId] = useState<string>("");
+  const [bulkApproveMapId, setBulkApproveMapId] = useState<string>("");
+  const [activeMaps, setActiveMaps] = useState<SpatialMap[]>([]);
+  const [gatewayPlacements, setGatewayPlacements] = useState<GatewayPlacement[]>([]);
   const [deletingNode, setDeletingNode] = useState<ConnectedNodeItem | null>(null);
   const [isDeletingNode, setIsDeletingNode] = useState<boolean>(false);
   const [isProvisionModalOpen, setIsProvisionModalOpen] = useState<boolean>(false);
@@ -120,12 +127,28 @@ function NodesContent() {
     if (!deletingNode) return;
     try {
       setIsDeletingNode(true);
-      await deleteNode(deletingNode.node_id);
+      await deleteNode(deletingNode.node_id, deletingNode.gateway);
       showToast(`Đã xóa thành công Node [${deletingNode.id}].`);
       setDeletingNode(null);
       await loadNodes();
     } catch (err) {
       showToast(`Lỗi khi xóa Node: ${err instanceof Error ? err.message : "Thất bại"}`);
+      try {
+        const [mapsResp, placementsResp] = await Promise.all([
+          listMaps({ status: "ACTIVE" }),
+          listSpatialPlacements(),
+        ]);
+        if (isMountedRef.current) {
+          setActiveMaps(Array.isArray(mapsResp?.items) ? mapsResp.items : []);
+          setGatewayPlacements(
+            Array.isArray(placementsResp?.gateway_placements)
+              ? placementsResp.gateway_placements
+              : []
+          );
+        }
+      } catch {
+        // Optional spatial metadata: never blocks join approval (DEC-R0-03)
+      }
     } finally {
       setIsDeletingNode(false);
     }
@@ -197,6 +220,22 @@ function NodesContent() {
         }
       } catch {
         // Graceful fallback
+      }
+      try {
+        const [mapsResp, placementsResp] = await Promise.all([
+          listMaps({ status: "ACTIVE" }),
+          listSpatialPlacements(),
+        ]);
+        if (isMountedRef.current) {
+          setActiveMaps(Array.isArray(mapsResp?.items) ? mapsResp.items : []);
+          setGatewayPlacements(
+            Array.isArray(placementsResp?.gateway_placements)
+              ? placementsResp.gateway_placements
+              : []
+          );
+        }
+      } catch {
+        // Optional spatial metadata: never blocks join approval (DEC-R0-03)
       }
     } finally {
       isLoadingNodesRef.current = false;
@@ -284,8 +323,25 @@ function NodesContent() {
     setActiveRoute(route);
     if (route === "overview") router.push("/");
     else if (route === "monitoring") router.push("/monitoring");
+    else if (route === "network-map") router.push("/network-map");
     else if (route === "gateways") router.push("/gateways");
   };
+
+  const gatewayMapById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const gp of gatewayPlacements) {
+      map.set(gp.gateway_id, gp.map_id);
+    }
+    return map;
+  }, [gatewayPlacements]);
+
+  const activeMapById = useMemo(() => {
+    const map = new Map<string, SpatialMap>();
+    for (const m of activeMaps) {
+      map.set(m.map_id, m);
+    }
+    return map;
+  }, [activeMaps]);
 
   // Filtered Connected Nodes
   const filteredConnectedNodes = useMemo(() => {
@@ -340,7 +396,7 @@ function NodesContent() {
   // Row navigation: DESIGN.md §7 mandates:
   // "Entire row navigates to the relevant Node detail page, not to an incident modal."
   const handleRowClick = (node: ConnectedNodeItem) => {
-    router.push(`/nodes/${node.id}`);
+    router.push(buildNodeDetailHref(node.gateway, node.node_id));
   };
 
   // Modal actions
@@ -352,6 +408,12 @@ function NodesContent() {
     setApprovingNode(node);
     setApproveFormName(`Cảm biến ${node.area.includes("Ép") ? "Nhiệt độ" : "Tốc độ"} - ${node.id}`);
     setApproveFormArea(node.area);
+    const parentGwMapId = gatewayMapById.get(node.gateway);
+    if (parentGwMapId && activeMapById.has(parentGwMapId)) {
+      setApproveFormMapId(parentGwMapId);
+    } else {
+      setApproveFormMapId("");
+    }
   };
 
   const handleConfirmApproval = async () => {
@@ -362,15 +424,28 @@ function NodesContent() {
     }
 
     try {
-      const res = await approveDeviceJoinRequest(approvingNode.rawId);
+      const res = await approveDeviceJoinRequest(approvingNode.rawId, {
+        mapId: approveFormMapId || null,
+      });
       setApprovingNode(null);
-      showToast(
-        `Đã phê duyệt Node [${approvingNode.device_mac}] thành công! Cấp Node ID #${res.assigned_node_id}.`
-      );
+      if (res.map_assignment_warning) {
+        showToast(
+          `Đã phê duyệt Node #${res.assigned_node_id} (${approvingNode.device_mac}), lưu ý gán bản đồ: ${res.map_assignment_warning}`
+        );
+      } else if (res.map_id) {
+        const assignedMap = activeMapById.get(res.map_id);
+        showToast(
+          `Đã phê duyệt Node #${res.assigned_node_id} (${approvingNode.device_mac}) và đưa vào Khay chờ bản đồ [${assignedMap?.name || res.map_id}].`
+        );
+      } else {
+        showToast(
+          `Đã phê duyệt Node [${approvingNode.device_mac}] thành công! Cấp Node ID #${res.assigned_node_id}.`
+        );
+      }
       await loadNodes();
     } catch (err) {
       if (err instanceof ApiClientError && err.status === 403) {
-        showToast("Lỗi 403: Bạn không có quyền ADMIN để cấp phát thiết bị.");
+        showToast("Lỗi 403: Bạn không có quyền phê duyệt thiết bị.");
       } else {
         showToast(`Lỗi khi phê duyệt thiết bị: ${(err as Error).message}`);
       }
@@ -398,17 +473,29 @@ function NodesContent() {
   };
 
   const handleApproveAll = async () => {
-    if (newNodes.length === 0) return;
+    if (role === "VIEWER" || newNodes.length === 0) return;
     let count = 0;
+    let warningCount = 0;
     for (const n of newNodes) {
       try {
-        await approveDeviceJoinRequest(n.rawId);
+        const res = await approveDeviceJoinRequest(n.rawId, {
+          mapId: bulkApproveMapId || null,
+        });
         count++;
+        if (res.map_assignment_warning) {
+          warningCount++;
+        }
       } catch {
         // Continue with others
       }
     }
-    showToast(`Đã phê duyệt thành công ${count}/${newNodes.length} Node mới vào mạng!`);
+    if (warningCount > 0) {
+      showToast(
+        `Đã phê duyệt ${count}/${newNodes.length} Node mới (${warningCount} lưu ý không gán được bản đồ do khác Bản đồ Gateway).`
+      );
+    } else {
+      showToast(`Đã phê duyệt thành công ${count}/${newNodes.length} Node mới vào mạng!`);
+    }
     await loadNodes();
   };
 
@@ -878,15 +965,37 @@ function NodesContent() {
                   <RotateCw className="w-3.5 h-3.5" />
                   <span>Làm mới</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={handleApproveAll}
-                  disabled={newNodes.length === 0}
-                  className="h-10 px-4 bg-interactive hover:bg-interactive-hover disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer shadow-none"
-                >
-                  <CheckCheck className="w-4 h-4" />
-                  <span>Chấp thuận tất cả</span>
-                </button>
+                {role !== "VIEWER" && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative">
+                      <select
+                        data-testid="bulk-approve-map-select"
+                        aria-label="Bản đồ gán khi chấp thuận hàng loạt"
+                        value={bulkApproveMapId}
+                        onChange={(e) => setBulkApproveMapId(e.target.value)}
+                        className="h-10 pl-3 pr-8 bg-surface text-text-primary border border-border rounded-lg text-xs font-medium appearance-none focus:outline-none focus:border-interactive focus:ring-1 focus:ring-interactive cursor-pointer"
+                      >
+                        <option value="">Chưa đưa lên bản đồ</option>
+                        {activeMaps.map((m) => (
+                          <option key={m.map_id} value={m.map_id}>
+                            Bản đồ: {m.name}
+                          </option>
+                        ))}
+                      </select>
+                      <ChevronDown className="w-3.5 h-3.5 text-text-secondary absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="bulk-approve-all-btn"
+                      onClick={handleApproveAll}
+                      disabled={newNodes.length === 0}
+                      className="h-10 px-4 bg-interactive hover:bg-interactive-hover disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer shadow-none"
+                    >
+                      <CheckCheck className="w-4 h-4" />
+                      <span>Chấp thuận tất cả</span>
+                    </button>
+                  </div>
+                )}
               </div>
             </section>
 
@@ -1006,25 +1115,30 @@ function NodesContent() {
 
                           {/* 6. Thao tác */}
                           <td className="py-3 pr-6 pl-4 text-right">
-                            <div className="flex items-center justify-end gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => handleOpenApproveModal(item)}
-                                className="h-8 px-2.5 rounded-md bg-interactive hover:bg-interactive-hover text-white text-xs font-medium inline-flex items-center gap-1 transition-colors cursor-pointer"
-                                title="Chấp thuận Node này"
-                              >
-                                <Check className="w-3.5 h-3.5" />
-                                <span>Chấp thuận</span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleOpenRejectModal(item)}
-                                className="h-8 px-2 rounded-md bg-canvas hover:bg-red-50 dark:hover:bg-red-950/40 text-text-secondary hover:text-state-critical border border-border transition-colors cursor-pointer"
-                                title="Từ chối yêu cầu gia nhập"
-                              >
-                                <X className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
+                            {role === "VIEWER" ? (
+                              <span className="text-xs text-text-secondary">Chỉ xem</span>
+                            ) : (
+                              <div className="flex items-center justify-end gap-1.5">
+                                <button
+                                  type="button"
+                                  data-testid={`approve-request-${item.rawId}`}
+                                  onClick={() => handleOpenApproveModal(item)}
+                                  className="h-8 px-2.5 rounded-md bg-interactive hover:bg-interactive-hover text-white text-xs font-medium inline-flex items-center gap-1 transition-colors cursor-pointer"
+                                  title="Chấp thuận Node này"
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                  <span>Chấp thuận</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenRejectModal(item)}
+                                  className="h-8 px-2 rounded-md bg-canvas hover:bg-red-50 dark:hover:bg-red-950/40 text-text-secondary hover:text-state-critical border border-border transition-colors cursor-pointer"
+                                  title="Từ chối yêu cầu gia nhập"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            )}
                           </td>
                         </tr>
                       ))
@@ -1147,6 +1261,63 @@ function NodesContent() {
                       <ChevronDown className="w-4 h-4 text-text-secondary absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                     </div>
                   </div>
+
+                  {/* Co-Map Optional Spatial Map Selector (DEC-R0-03) */}
+                  {(() => {
+                    const parentGwMapId = gatewayMapById.get(approvingNode.gateway) ?? null;
+                    const parentGwMap = parentGwMapId ? activeMapById.get(parentGwMapId) ?? null : null;
+                    const operatorUnmapped = !parentGwMapId && role !== "ADMIN";
+
+                    return (
+                      <div className="flex flex-col gap-1">
+                        <label
+                          htmlFor="approve-node-map-select"
+                          className="text-xs font-medium text-text-primary"
+                        >
+                          Bản đồ mạng (Tùy chọn)
+                        </label>
+                        <div className="relative">
+                          <select
+                            id="approve-node-map-select"
+                            data-testid="approve-node-map-select"
+                            value={operatorUnmapped ? "" : approveFormMapId}
+                            disabled={operatorUnmapped}
+                            onChange={(e) => setApproveFormMapId(e.target.value)}
+                            className="w-full h-10 pl-3 pr-8 bg-surface text-text-primary border border-border rounded-lg text-sm appearance-none focus:outline-none focus:border-interactive focus:ring-1 focus:ring-interactive cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                          >
+                            {operatorUnmapped ? (
+                              <option value="">
+                                Chưa đưa lên bản đồ (Gateway chưa được Admin gán Bản đồ)
+                              </option>
+                            ) : (
+                              <>
+                                <option value="">Chưa đưa lên bản đồ</option>
+                                {parentGwMap ? (
+                                  <option value={parentGwMap.map_id}>
+                                    {parentGwMap.name} (Bản đồ của Gateway {approvingNode.gateway})
+                                  </option>
+                                ) : (
+                                  activeMaps.map((m) => (
+                                    <option key={m.map_id} value={m.map_id}>
+                                      {m.name}
+                                    </option>
+                                  ))
+                                )}
+                              </>
+                            )}
+                          </select>
+                          <ChevronDown className="w-4 h-4 text-text-secondary absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        </div>
+                        <p className="text-[11px] text-text-secondary">
+                          {parentGwMap
+                            ? `Node phải thuộc cùng Bản đồ với Gateway chủ quản (${approvingNode.gateway}).`
+                            : operatorUnmapped
+                            ? "Vẫn phê duyệt Node bình thường; Admin có thể gán Gateway & Node lên Bản đồ sau."
+                            : `Chọn Bản đồ ACTIVE để đưa Node vào Khay chờ (UNPLACED); nếu Gateway ${approvingNode.gateway} chưa gán Bản đồ, hệ thống sẽ tự đồng bộ gán cùng Bản đồ.`}
+                        </p>
+                      </div>
+                    );
+                  })()}
                 </div>
               </div>
 

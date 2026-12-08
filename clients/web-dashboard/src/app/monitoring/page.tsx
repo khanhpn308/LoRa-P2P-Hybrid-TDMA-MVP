@@ -20,6 +20,7 @@ import { getAlerts, acknowledgeAlert as apiAcknowledgeAlert } from "@/lib/api/al
 import { useAuth } from "@/lib/auth/AuthContext";
 import { useRealtime } from "@/lib/realtime/RealtimeContext";
 import { ApiClientError } from "@/lib/api/client";
+import { buildNodeDetailHref } from "@/lib/spatial/navigation";
 import { TimeSeriesChart, TimeSeriesPoint } from "@/components/charts/TimeSeriesChart";
 
 export interface FaultEvent {
@@ -267,7 +268,7 @@ function MonitoringContent() {
   // Row navigation: DESIGN.md §7 mandates:
   // "Entire row navigates to the relevant Node detail page, not to an incident modal."
   const handleRowClick = (event: FaultEvent) => {
-    router.push(`/nodes/${encodeURIComponent(event.node)}`);
+    router.push(buildNodeDetailHref(event.gateway, event.node_id));
   };
 
   const monitoringChartData: TimeSeriesPoint[] = useMemo(() => {
@@ -574,7 +575,7 @@ function MonitoringContent() {
                       {/* 4. Node (Pill badge) */}
                       <td className="px-3 py-2 whitespace-nowrap">
                         <Link
-                          href={`/nodes/${encodeURIComponent(ev.node)}`}
+                          href={buildNodeDetailHref(ev.gateway, ev.node_id)}
                           onClick={(e) => e.stopPropagation()}
                           title={`Xem thông tin chi tiết Node ${ev.node}`}
                           className="inline-flex items-center px-2 py-0.5 rounded text-[13px] font-mono font-medium tabular-nums text-interactive bg-blue-50 dark:bg-blue-950/70 border border-blue-200 dark:border-blue-800/80 hover:bg-interactive hover:text-white dark:hover:bg-interactive dark:hover:text-white transition-colors cursor-pointer"

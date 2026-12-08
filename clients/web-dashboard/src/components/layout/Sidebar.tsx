@@ -5,6 +5,7 @@ import { usePathname, useRouter } from "next/navigation";
 import {
   LayoutDashboard,
   Activity,
+  Map as MapIcon,
   Sliders,
   Router,
   Cpu,
@@ -20,6 +21,7 @@ import { useAuth } from "@/lib/auth/AuthContext";
 export type NavItemKey =
   | "overview"
   | "monitoring"
+  | "network-map"
   | "gateways"
   | "nodes"
   | "users"
@@ -48,9 +50,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
     currentRoute ||
     (pathname === "/monitoring"
       ? "monitoring"
-      : pathname === "/gateways"
+      : pathname === "/network-map" || pathname.startsWith("/network-map/")
+      ? "network-map"
+      : pathname === "/gateways" || pathname.startsWith("/gateways/")
       ? "gateways"
-      : pathname === "/nodes"
+      : pathname === "/nodes" || pathname.startsWith("/nodes/")
       ? "nodes"
       : pathname === "/users"
       ? "users"
@@ -112,7 +116,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
           {!collapsed && <span className="truncate">Theo dõi</span>}
         </button>
 
-        {/* 3. Quản lý - Expandable with Gateway, Node, Người dùng */}
+        {/* 3. Bản đồ mạng - Direct navigation to 7-layer Spatial Network Monitoring (all roles, NO submenu) */}
+        <button
+          type="button"
+          data-testid="sidebar-nav-network-map"
+          onClick={() => handleNavigate("network-map", "/network-map")}
+          title={collapsed ? "Bản đồ mạng" : undefined}
+          className={`w-full h-10 px-3 rounded-lg flex items-center gap-3 text-sm font-medium transition-colors ${
+            activeRoute === "network-map"
+              ? "bg-sidebar-selected text-interactive font-semibold"
+              : "text-text-secondary hover:text-text-primary hover:bg-canvas"
+          } ${collapsed ? "justify-center px-0" : ""}`}
+        >
+          <MapIcon className="w-5 h-5 shrink-0" />
+          {!collapsed && <span className="truncate">Bản đồ mạng</span>}
+        </button>
+
+        {/* 4. Quản lý - Expandable with Gateway, Node, Người dùng */}
         <div className="flex flex-col">
           <button
             type="button"
