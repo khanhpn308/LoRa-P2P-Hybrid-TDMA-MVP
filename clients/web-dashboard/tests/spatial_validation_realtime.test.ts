@@ -12,9 +12,20 @@ import {
   stepDemoSimulation,
 } from "../src/lib/spatial/demoSimulation.ts";
 import {
+  clearLayerConfig,
   createDefaultLayerConfig,
+  loadLayerConfig,
+  NETWORK_MAP_LAYERS_STORAGE_KEY,
+  NETWORK_MAP_LAYERS_STORAGE_VERSION,
+  parseLayerConfig,
+  sanitizeLayerConfig,
+  saveLayerConfig,
+  serializeLayerConfig,
+  setAllLayersVisible,
   setLayerOpacity,
+  SPATIAL_LAYER_META,
   toggleLayerVisibility,
+  type LayerStorageLike,
 } from "../src/lib/spatial/layerState.ts";
 import { fetchAuthenticatedBlobUrl, ApiClientError } from "../src/lib/api/client.ts";
 import {
@@ -309,5 +320,201 @@ describe("Spatial Image Validation, Authenticated Blob, Realtime Queue & Demo Is
       () => upsertGatewayPlacement("GW-01", { map_id: "2", x_norm: 0.5, y_norm: 0.5 }),
       (err: unknown) => isSpatialConflictError(err, "GATEWAY_HAS_BOUND_NODES_CONFIRM_REQUIRED")
     );
+  });
+
+  test("layerState persistence round-trips visibility, opacity, and toggle-all cleanly", () => {
+    const store = new Map<string, string>();
+    const memoryStorage: LayerStorageLike = {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        store.set(key, value);
+      },
+      removeItem: (key: string) => {
+        store.delete(key);
+      },
+    };
+
+    let state = createDefaultLayerConfig();
+    state = toggleLayerVisibility(state, "L02");
+    state = setLayerOpacity(state, "L01", 0.65);
+    state = setLayerOpacity(state, "L03", 0.25);
+
+    const raw = serializeLayerConfig(state);
+    const parsedPayload = JSON.parse(raw) as { version: number; layers: Record<string, unknown> };
+    assert.strictEqual(parsedPayload.version, NETWORK_MAP_LAYERS_STORAGE_VERSION);
+    assert.deepStrictEqual(parseLayerConfig(raw), state);
+
+    assert.strictEqual(saveLayerConfig(state, memoryStorage), true);
+    assert.ok(store.has(NETWORK_MAP_LAYERS_STORAGE_KEY));
+    assert.deepStrictEqual(loadLayerConfig(memoryStorage), state);
+
+    const allHidden = setAllLayersVisible(state, false);
+    assert.strictEqual(saveLayerConfig(allHidden, memoryStorage), true);
+    const restoredAllHidden = loadLayerConfig(memoryStorage);
+    assert.deepStrictEqual(restoredAllHidden, allHidden);
+    assert.strictEqual(restoredAllHidden.L01.visible, false);
+    assert.strictEqual(restoredAllHidden.L01.opacity, 0.65);
+    assert.strictEqual(restoredAllHidden.L07.visible, false);
+
+    assert.strictEqual(clearLayerConfig(memoryStorage), true);
+    assert.strictEqual(store.has(NETWORK_MAP_LAYERS_STORAGE_KEY), false);
+    assert.deepStrictEqual(loadLayerConfig(memoryStorage), createDefaultLayerConfig());
+  });
+
+  test("layerState sanitization merges partial payloads, clamps L01..L03, forces L04..L07 opacity to 1.0, and rejects corrupt inputs", () => {
+    const defaults = createDefaultLayerConfig();
+
+    // Partial versioned payload merges with defaults
+    const partialVersioned = parseLayerConfig(
+      JSON.stringify({
+        version: NETWORK_MAP_LAYERS_STORAGE_VERSION,
+        layers: {
+          L02: { visible: false },
+          L03: { opacity: 0.3 },
+        },
+      })
+    );
+    assert.strictEqual(partialVersioned.L02.visible, false);
+    assert.strictEqual(partialVersioned.L02.opacity, defaults.L02.opacity);
+    assert.strictEqual(partialVersioned.L03.visible, true);
+    assert.strictEqual(partialVersioned.L03.opacity, 0.3);
+    assert.deepStrictEqual(partialVersioned.L01, defaults.L01);
+    assert.deepStrictEqual(partialVersioned.L07, defaults.L07);
+
+    // Partial plain record payload (unversioned) also merges cleanly
+    const partialPlain = sanitizeLayerConfig({
+      L01: { visible: false, opacity: 0.5 },
+    });
+    assert.strictEqual(partialPlain.L01.visible, false);
+    assert.strictEqual(partialPlain.L01.opacity, 0.5);
+    assert.deepStrictEqual(partialPlain.L02, defaults.L02);
+
+    // Out-of-range opacity clamping for L01..L03 and forced 1.0 for L04..L07
+    const clampedAndForced = parseLayerConfig(
+      JSON.stringify({
+        version: NETWORK_MAP_LAYERS_STORAGE_VERSION,
+        layers: {
+          L01: { visible: true, opacity: -0.5 },
+          L02: { visible: true, opacity: 99 },
+          L03: { visible: true, opacity: 0.01 },
+          L04: { visible: false, opacity: 0.25 },
+          L05: { visible: true, opacity: 0.1 },
+          L06: { visible: false, opacity: 0.5 },
+          L07: { visible: true, opacity: 0.0 },
+        },
+      })
+    );
+    assert.strictEqual(clampedAndForced.L01.opacity, SPATIAL_LAYER_META.L01.minOpacity);
+    assert.strictEqual(clampedAndForced.L02.opacity, SPATIAL_LAYER_META.L02.maxOpacity);
+    assert.strictEqual(clampedAndForced.L03.opacity, SPATIAL_LAYER_META.L03.minOpacity);
+    assert.strictEqual(clampedAndForced.L04.visible, false);
+    assert.strictEqual(clampedAndForced.L04.opacity, 1.0);
+    assert.strictEqual(clampedAndForced.L05.opacity, 1.0);
+    assert.strictEqual(clampedAndForced.L06.visible, false);
+    assert.strictEqual(clampedAndForced.L06.opacity, 1.0);
+    assert.strictEqual(clampedAndForced.L07.opacity, 1.0);
+
+    // Corrupt JSON, non-object JSON, wrong version, and invalid field types fall back safely
+    assert.deepStrictEqual(parseLayerConfig(null), defaults);
+    assert.deepStrictEqual(parseLayerConfig(undefined), defaults);
+    assert.deepStrictEqual(parseLayerConfig(""), defaults);
+    assert.deepStrictEqual(parseLayerConfig("{bad"), defaults);
+    assert.deepStrictEqual(parseLayerConfig("null"), defaults);
+    assert.deepStrictEqual(parseLayerConfig("[]"), defaults);
+    assert.deepStrictEqual(
+      parseLayerConfig(JSON.stringify({ version: 2, layers: { L01: { visible: false, opacity: 0.5 } } })),
+      defaults
+    );
+    assert.deepStrictEqual(
+      parseLayerConfig(JSON.stringify({ version: 1, layers: null })),
+      defaults
+    );
+
+    const invalidTypes = sanitizeLayerConfig({
+      version: NETWORK_MAP_LAYERS_STORAGE_VERSION,
+      layers: {
+        L01: { visible: "false", opacity: "0.5" },
+        L02: { visible: 0, opacity: Number.NaN },
+        L03: { visible: null, opacity: Number.POSITIVE_INFINITY },
+        L04: "invalid-entry",
+      },
+    });
+    assert.deepStrictEqual(invalidTypes, defaults);
+  });
+
+  test("layerState persistence handles storage exceptions and SSR without throwing", () => {
+    const defaults = createDefaultLayerConfig();
+    const customState = toggleLayerVisibility(defaults, "L02");
+
+    // Explicit null storage (SSR / unavailable)
+    assert.deepStrictEqual(loadLayerConfig(null), defaults);
+    assert.strictEqual(saveLayerConfig(customState, null), false);
+    assert.strictEqual(clearLayerConfig(null), false);
+
+    // Storage throwing SecurityError / QuotaExceededError
+    const throwingStorage: LayerStorageLike = {
+      getItem: () => {
+        throw new Error("SecurityError: storage denied");
+      },
+      setItem: () => {
+        throw new Error("QuotaExceededError: storage full");
+      },
+      removeItem: () => {
+        throw new Error("SecurityError: remove denied");
+      },
+    };
+    assert.deepStrictEqual(loadLayerConfig(throwingStorage), defaults);
+    assert.strictEqual(saveLayerConfig(customState, throwingStorage), false);
+    assert.strictEqual(clearLayerConfig(throwingStorage), false);
+
+    // Global window SSR and window.localStorage getter SecurityError checks (restored in finally)
+    const g = globalThis as unknown as Record<string, unknown>;
+    const hadWindow = Object.prototype.hasOwnProperty.call(g, "window");
+    const origWindowDesc = Object.getOwnPropertyDescriptor(g, "window");
+    try {
+      // Simulate SSR (window === undefined)
+      delete g.window;
+      assert.strictEqual(typeof window, "undefined");
+      assert.deepStrictEqual(loadLayerConfig(), defaults);
+      assert.strictEqual(saveLayerConfig(customState), false);
+      assert.strictEqual(clearLayerConfig(), false);
+
+      // Simulate browser with window.localStorage getter throwing SecurityError
+      const restrictedWindow: Record<string, unknown> = {};
+      Object.defineProperty(restrictedWindow, "localStorage", {
+        configurable: true,
+        get() {
+          throw new Error("SecurityError: localStorage disabled");
+        },
+      });
+      g.window = restrictedWindow;
+      assert.deepStrictEqual(loadLayerConfig(), defaults);
+      assert.strictEqual(saveLayerConfig(customState), false);
+      assert.strictEqual(clearLayerConfig(), false);
+
+      // Simulate browser with working window.localStorage
+      const browserMap = new Map<string, string>();
+      g.window = {
+        localStorage: {
+          getItem: (key: string) => browserMap.get(key) ?? null,
+          setItem: (key: string, value: string) => {
+            browserMap.set(key, value);
+          },
+          removeItem: (key: string) => {
+            browserMap.delete(key);
+          },
+        },
+      };
+      assert.strictEqual(saveLayerConfig(customState), true);
+      assert.deepStrictEqual(loadLayerConfig(), customState);
+      assert.strictEqual(clearLayerConfig(), true);
+      assert.deepStrictEqual(loadLayerConfig(), defaults);
+    } finally {
+      if (hadWindow && origWindowDesc) {
+        Object.defineProperty(g, "window", origWindowDesc);
+      } else {
+        delete g.window;
+      }
+    }
   });
 });
