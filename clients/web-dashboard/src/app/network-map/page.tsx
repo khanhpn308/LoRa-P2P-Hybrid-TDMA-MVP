@@ -11,6 +11,8 @@ import {
   Crosshair,
   Ruler,
   Focus,
+  Presentation,
+  FlaskConical,
   AlertTriangle,
   CheckCircle2,
   RefreshCw,
@@ -18,6 +20,7 @@ import {
 } from "lucide-react";
 import { AppShell } from "@/components/layout/AppShell";
 import { useAuth } from "@/lib/auth/AuthContext";
+import { useRealtime } from "@/lib/realtime/RealtimeContext";
 import { getGateways } from "@/lib/api/gateways";
 import { getNodes } from "@/lib/api/nodes";
 import {
@@ -40,9 +43,13 @@ import { ApiClientError } from "@/lib/api/client";
 import type { GatewayItem, NodeSummary } from "@/types/api";
 import type {
   AuthenticatedBlobResult,
+  DemoScenarioId,
+  DemoSimulationState,
   GatewayPlacement,
   LayerConfigState,
+  NodePlacement,
   NormalizedPoint,
+  RealtimeWaveItem,
   SpatialLayerId,
   SpatialMap,
   SpatialMapWorkspace,
@@ -63,17 +70,24 @@ import {
   formatNodeCode,
 } from "@/lib/spatial/navigation";
 import {
-  computeNodeGatewayDistance2dM,
-  formatDistanceMeters,
-} from "@/lib/spatial/calibration";
-import {
   GEOMETRY_EPSILON,
   makeRectangleVertices,
 } from "@/lib/spatial/geometry";
 import {
   computePolygonBounds,
   focusNormalizedBox,
+  focusNormalizedPoint,
 } from "@/lib/spatial/viewport";
+import {
+  extractGatewayStatusChangedPayload,
+  RF_REFRESH_DEBOUNCE_MS,
+  SpatialRealtimeQueue,
+} from "@/lib/spatial/realtimeQueue";
+import {
+  createDemoSimulationState,
+  generateDemoFloorplanSvgDataUri,
+  stepDemoSimulation,
+} from "@/lib/spatial/demoSimulation";
 import { SpatialViewport } from "@/components/spatial/SpatialViewport";
 import { BaseMapLayer } from "@/components/spatial/BaseMapLayer";
 import {
@@ -85,6 +99,14 @@ import { ZonePolygonLayer } from "@/components/spatial/ZonePolygonLayer";
 import { ZoneEditorModal } from "@/components/spatial/ZoneEditorModal";
 import { NetworkLinksLayer } from "@/components/spatial/NetworkLinksLayer";
 import { DeviceMarkersLayer } from "@/components/spatial/DeviceMarkersLayer";
+import { SignalAlertLayer } from "@/components/spatial/SignalAlertLayer";
+import { RfQualityOverlayLayer } from "@/components/spatial/RfQualityOverlayLayer";
+import { NetworkNodeListPanel } from "@/components/spatial/NetworkNodeListPanel";
+import {
+  PresentationOverlay,
+  type PresentationModeKind,
+} from "@/components/spatial/PresentationOverlay";
+import { RfAnalyticsPanel } from "@/components/spatial/RfAnalyticsPanel";
 import { LayerManagerPopover } from "@/components/spatial/LayerManagerPopover";
 import { MapManagementModal } from "@/components/spatial/MapManagementModal";
 import { UnplacedDevicesTray } from "@/components/spatial/UnplacedDevicesTray";
@@ -93,8 +115,7 @@ import {
   type GatewayRelocateRequest,
 } from "@/components/spatial/GatewayRelocateConfirmModal";
 import {
-  getNodeStatusPresentation,
-  normalizeNodeStatus,
+  parseNodeStatusChangedPayload,
 } from "@/components/nodes/nodeStatus";
 
 const INITIAL_FRAME: ViewportFrame = {
@@ -112,6 +133,7 @@ const INITIAL_FRAME: ViewportFrame = {
 export default function NetworkMapPage() {
   const router = useRouter();
   const { role } = useAuth();
+  const { subscribe, connectionState } = useRealtime();
   const canEditSpatial = role === "ADMIN" || role === "OPERATOR";
 
   // Spatial data state
@@ -161,6 +183,20 @@ export default function NetworkMapPage() {
   const [draftZoneKind, setDraftZoneKind] = useState<SpatialZoneKind>("RECTANGLE");
   const [draftZoneVertices, setDraftZoneVertices] = useState<NormalizedPoint[]>([]);
   const [draftZoneColor, setDraftZoneColor] = useState<string>("#2563EB");
+
+  // Layer 06 Realtime Queue & Debounced RF Refresh state (WU-09)
+  const realtimeQueueRef = useRef<SpatialRealtimeQueue>(new SpatialRealtimeQueue());
+  const rfDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const rfRefreshAbortRef = useRef<AbortController | null>(null);
+  const [activeWaves, setActiveWaves] = useState<RealtimeWaveItem[]>([]);
+  const [activeRxNodeKeys, setActiveRxNodeKeys] = useState<Set<string>>(() => new Set());
+
+  // Presentation & Isolated Client-Side Demo Mode state (WU-09)
+  const [presentationOpen, setPresentationOpen] = useState<boolean>(false);
+  const [presentationMode, setPresentationMode] = useState<PresentationModeKind>("LIVE");
+  const [demoState, setDemoState] = useState<DemoSimulationState | null>(null);
+  const demoFloorplanUri = useMemo(() => generateDemoFloorplanSvgDataUri(), []);
+  const isDemoActive = presentationOpen && presentationMode === "DEMO";
 
   // Modals & Notifications
   const [mapModalOpen, setMapModalOpen] = useState<boolean>(false);
@@ -321,6 +357,15 @@ export default function NetworkMapPage() {
     setRulerPointB(null);
     setEditingZone(null);
     setDraftZoneVertices([]);
+    // Purge Layer 06 waves, RX flags, and pending RF refresh timers on map switch (REQ-RT-01)
+    realtimeQueueRef.current.reset();
+    setActiveWaves([]);
+    setActiveRxNodeKeys(new Set());
+    if (rfDebounceTimerRef.current) {
+      clearTimeout(rfDebounceTimerRef.current);
+      rfDebounceTimerRef.current = null;
+    }
+    rfRefreshAbortRef.current?.abort();
 
     (async () => {
       setIsLoadingWorkspace(true);
@@ -396,6 +441,138 @@ export default function NetworkMapPage() {
       revokePrevious();
     };
   }, [activeImageKey, activeMap]);
+
+  // Debounced 400ms GET /api/v1/nodes RF refresh triggered by ALERT_TRIGGERED (WU-09, GAP-INT-08)
+  const scheduleDebouncedNodesRfRefresh = useCallback(() => {
+    if (rfDebounceTimerRef.current) {
+      clearTimeout(rfDebounceTimerRef.current);
+    }
+    rfDebounceTimerRef.current = setTimeout(() => {
+      rfDebounceTimerRef.current = null;
+      rfRefreshAbortRef.current?.abort();
+      const ac = new AbortController();
+      rfRefreshAbortRef.current = ac;
+      getNodes({ limit: 254 }, { signal: ac.signal })
+        .then((resp) => {
+          if (ac.signal.aborted || !Array.isArray(resp?.items)) return;
+          setNodes(resp.items);
+        })
+        .catch(() => {
+          // Keep last known RF snapshot on transient failure
+        });
+    }, RF_REFRESH_DEBOUNCE_MS);
+  }, []);
+
+  // Cleanup debounced RF timer & in-flight request on unmount
+  useEffect(() => {
+    const queue = realtimeQueueRef.current;
+    return () => {
+      if (rfDebounceTimerRef.current) {
+        clearTimeout(rfDebounceTimerRef.current);
+      }
+      rfRefreshAbortRef.current?.abort();
+      queue.reset();
+    };
+  }, []);
+
+  // Unmodified WebSocket subscription (DEC-R0-06, REQ-RT-01/02)
+  useEffect(() => {
+    if (isDemoActive) {
+      return;
+    }
+    const unsubscribe = subscribe((envelope) => {
+      if (envelope.type === "ALERT_TRIGGERED") {
+        const nowMs = Date.now();
+        const res = realtimeQueueRef.current.ingestEnvelope(envelope, nowMs);
+        if (res.enqueuedWave) {
+          setActiveWaves(realtimeQueueRef.current.getActiveWaves(nowMs));
+          setActiveRxNodeKeys(realtimeQueueRef.current.getActiveRxNodeKeys(nowMs));
+        }
+        if (res.shouldScheduleRfRefresh) {
+          scheduleDebouncedNodesRfRefresh();
+        }
+        // Contract-honest invariant (REQ-RT-02): NEVER mutate persistent node.status to ONLINE here!
+      } else if (envelope.type === "NODE_STATUS_CHANGED") {
+        const payload = parseNodeStatusChangedPayload(envelope.payload);
+        if (!payload) return;
+        setNodes((prev) =>
+          prev.map((n) =>
+            n.gateway_id === payload.gateway_id && n.node_id === payload.node_id
+              ? {
+                  ...n,
+                  status: payload.status,
+                  last_seen_at:
+                    payload.status === "ONLINE" && payload.updated_at !== null
+                      ? payload.updated_at
+                      : n.last_seen_at,
+                }
+              : n
+          )
+        );
+      } else if (envelope.type === "GATEWAY_STATUS_CHANGED") {
+        const payload = extractGatewayStatusChangedPayload(envelope.payload);
+        if (!payload) return;
+        const isOnline = payload.mode !== "OFFLINE";
+        const isOperating = payload.mode === "ACTIVE" || payload.mode === "AUTONOMOUS";
+        setGateways((prev) =>
+          prev.map((gw) =>
+            gw.gateway_id === payload.gateway_id
+              ? {
+                  ...gw,
+                  mode: payload.mode,
+                  online: isOnline,
+                  operating: isOperating,
+                  last_seen_at: payload.last_seen_at ?? gw.last_seen_at,
+                }
+              : gw
+          )
+        );
+      }
+    });
+
+    return () => {
+      unsubscribe();
+    };
+  }, [isDemoActive, scheduleDebouncedNodesRfRefresh, subscribe]);
+
+  // Prune expired Layer 06 animations & RX flags cleanly
+  useEffect(() => {
+    if (activeWaves.length === 0 && activeRxNodeKeys.size === 0) {
+      return;
+    }
+    const timer = setInterval(() => {
+      const nowMs = Date.now();
+      if (realtimeQueueRef.current.pruneExpired(nowMs)) {
+        setActiveWaves(realtimeQueueRef.current.getActiveWaves(nowMs));
+        setActiveRxNodeKeys(realtimeQueueRef.current.getActiveRxNodeKeys(nowMs));
+      }
+    }, 500);
+    return () => clearInterval(timer);
+  }, [activeWaves.length, activeRxNodeKeys.size]);
+
+  // Reconnect reconciliation: full REST refresh on RECONNECTING -> CONNECTED
+  const prevConnRef = useRef<string>(connectionState);
+  useEffect(() => {
+    if (
+      !isDemoActive &&
+      prevConnRef.current !== "CONNECTED" &&
+      connectionState === "CONNECTED"
+    ) {
+      void refreshAll(selectedMapId || undefined);
+    }
+    prevConnRef.current = connectionState;
+  }, [connectionState, isDemoActive, refreshAll, selectedMapId]);
+
+  // Isolated Client-Side Demo Simulation loop (zero network requests!)
+  useEffect(() => {
+    if (!isDemoActive || !demoState?.running) {
+      return;
+    }
+    const timer = setInterval(() => {
+      setDemoState((prev) => (prev ? stepDemoSimulation(prev, Date.now()) : prev));
+    }, 750);
+    return () => clearInterval(timer);
+  }, [isDemoActive, demoState?.running]);
 
   // Node & Gateway Placement Upsert with optimistic CAS + Co-Map 409 handling
   const commitNodePlacement = useCallback(
@@ -845,34 +1022,102 @@ export default function NetworkMapPage() {
       : `${armedPlacement.gatewayId} · ${formatNodeCode(armedPlacement.nodeId ?? 0)}`
     : null;
 
-  // Compact right-hand Node List preview for WU-07/WU-08 (replaced by full NetworkNodeListPanel in WU-09)
-  const placedNodesOnActiveMap = useMemo(() => {
-    if (!workspace) return [];
-    return workspace.node_placements.filter((np) => {
-      if (selectedGatewayFilter !== "ALL" && np.gateway_id !== selectedGatewayFilter) {
-        return false;
-      }
-      if (selectedZoneFilter === "__UNZONED__" && np.zone_id !== null) {
-        return false;
-      }
-      if (
-        selectedZoneFilter !== "ALL" &&
-        selectedZoneFilter !== "__UNZONED__" &&
-        np.zone_id !== selectedZoneFilter
-      ) {
-        return false;
-      }
-      return true;
-    });
-  }, [workspace, selectedGatewayFilter, selectedZoneFilter]);
+  // Focus / Center viewport onto a specific Node marker from NetworkNodeListPanel
+  const handleFocusNode = useCallback(
+    (np: NodePlacement) => {
+      if (np.x_norm === null || np.y_norm === null) return;
+      const focused = focusNormalizedPoint(
+        viewportFrame,
+        { x_norm: np.x_norm, y_norm: np.y_norm },
+        2.0
+      );
+      setFrameOverride((prev) => ({
+        scale: focused.scale,
+        panX: focused.panX,
+        panY: focused.panY,
+        version: (prev?.version ?? 0) + 1,
+      }));
+      setHoveredNodeKey(`${np.gateway_id}:${np.node_id}`);
+    },
+    [viewportFrame]
+  );
 
-  const gwPlacementMap = useMemo(() => {
-    const m = new Map<string, GatewayPlacement>();
-    if (workspace) {
-      for (const gp of workspace.gateway_placements) m.set(gp.gateway_id, gp);
+  // Zones currently hosting an active Layer 06 alert wave (for Zone border highlight)
+  const liveAlertZoneIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!workspace || activeWaves.length === 0) return ids;
+    const waveKeys = new Set(activeWaves.map((w) => `${w.gatewayId}:${w.nodeId}`));
+    for (const np of workspace.node_placements) {
+      if (np.zone_id && waveKeys.has(`${np.gateway_id}:${np.node_id}`)) {
+        ids.add(np.zone_id);
+      }
+    }
+    return ids;
+  }, [activeWaves, workspace]);
+
+  // Presentation / Demo Mode launch & switching (zero backend writes in Demo!)
+  const openPresentation = useCallback(
+    (mode: PresentationModeKind) => {
+      setPresentationMode(mode);
+      if (mode === "DEMO") {
+        setDemoState(createDemoSimulationState("SPARSE_ALERTS", workspace, Date.now()));
+      }
+      setPresentationOpen(true);
+    },
+    [workspace]
+  );
+
+  const handleChangePresentationMode = useCallback(
+    (mode: PresentationModeKind) => {
+      setPresentationMode(mode);
+      if (mode === "DEMO") {
+        setDemoState((prev) =>
+          prev ?? createDemoSimulationState("SPARSE_ALERTS", workspace, Date.now())
+        );
+      }
+    },
+    [workspace]
+  );
+
+  const demoNodesByKey = useMemo(() => {
+    const m = new Map<string, NodeSummary>();
+    if (!demoState) return m;
+    for (const dn of demoState.nodes) {
+      m.set(`${dn.gateway_id}:${dn.node_id}`, {
+        node_id: dn.node_id,
+        gateway_id: dn.gateway_id,
+        name: dn.name,
+        status: dn.status,
+        last_rssi_dbm: dn.last_rssi_dbm,
+        last_snr_db: dn.last_snr_db,
+        rf_source: dn.rf_source,
+        rf_stale: dn.rf_stale,
+        last_seen_at: dn.last_seen_at,
+        battery_mv: 3300,
+      });
     }
     return m;
-  }, [workspace]);
+  }, [demoState]);
+
+  const demoRxNodeKeys = useMemo(() => {
+    const s = new Set<string>();
+    if (!demoState) return s;
+    for (const w of demoState.active_waves) {
+      s.add(`${w.gatewayId}:${w.nodeId}`);
+    }
+    return s;
+  }, [demoState]);
+
+  const demoAlertZoneIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!demoState) return ids;
+    for (const np of demoState.node_placements) {
+      if (np.zone_id && demoRxNodeKeys.has(`${np.gateway_id}:${np.node_id}`)) {
+        ids.add(np.zone_id);
+      }
+    }
+    return ids;
+  }, [demoRxNodeKeys, demoState]);
 
   return (
     <AppShell activeRoute="network-map" fullWidth>
@@ -895,6 +1140,26 @@ export default function NetworkMapPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {activeMap && (
+              <button
+                type="button"
+                data-testid="open-presentation-live-btn"
+                onClick={() => openPresentation("LIVE")}
+                className="h-10 px-3.5 rounded-lg bg-surface border border-border hover:bg-canvas text-xs font-medium text-text-primary inline-flex items-center gap-2 cursor-pointer"
+              >
+                <Presentation className="w-4 h-4 text-interactive" />
+                <span>Trình chiếu</span>
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="open-presentation-demo-btn"
+              onClick={() => openPresentation("DEMO")}
+              className="h-10 px-3.5 rounded-lg bg-surface border border-border hover:bg-canvas text-xs font-medium text-text-primary inline-flex items-center gap-2 cursor-pointer"
+            >
+              <FlaskConical className="w-4 h-4 text-state-warning" />
+              <span>Mô phỏng Demo</span>
+            </button>
             <button
               type="button"
               data-testid="open-map-management-btn"
@@ -1297,6 +1562,7 @@ export default function NetworkMapPage() {
                       draftVertices={draftZoneVertices}
                       draftColor={draftZoneColor}
                       cursorNormalized={cursorNormalized}
+                      alertZoneIds={liveAlertZoneIds}
                       onSelectZoneForEdit={(zone) => {
                         if (!canEditSpatial) return;
                         setEditingZone(zone);
@@ -1332,6 +1598,7 @@ export default function NetworkMapPage() {
                       gatewaysById={gatewaysById}
                       nodesByKey={nodesByKey}
                       hoveredNodeKey={hoveredNodeKey}
+                      activeRxNodeKeys={activeRxNodeKeys}
                       selectedGatewayFilter={selectedGatewayFilter}
                       selectedZoneFilter={selectedZoneFilter}
                       onHoverNode={setHoveredNodeKey}
@@ -1345,73 +1612,247 @@ export default function NetworkMapPage() {
                       }}
                     />
                   }
+                  layer06={
+                    <SignalAlertLayer
+                      map={activeMap}
+                      visible={layers.L06.visible}
+                      viewportScale={viewportFrame.scale}
+                      gatewayPlacements={workspace?.gateway_placements ?? []}
+                      nodePlacements={workspace?.node_placements ?? []}
+                      activeWaves={activeWaves}
+                    />
+                  }
+                  layer07={
+                    <RfQualityOverlayLayer
+                      mapId={activeMap.map_id}
+                      frame={viewportFrame}
+                      visible={layers.L07.visible}
+                      nodePlacements={workspace?.node_placements ?? []}
+                      nodesByKey={nodesByKey}
+                      selectedGatewayFilter={selectedGatewayFilter}
+                      selectedZoneFilter={selectedZoneFilter}
+                    />
+                  }
                 />
               </div>
 
-              {/* Right-Hand Network Node List Slot (360px @ 1280px / 400px @ 1440px) */}
-              <aside
-                aria-label="Danh sách Node trên bản đồ"
-                data-testid="network-node-list-panel"
-                className="w-full lg:w-[360px] xl:w-[400px] shrink-0 card-zero-shadow flex flex-col overflow-hidden max-h-[616px]"
-              >
-                <div className="px-4 py-3 border-b border-border bg-canvas/50 flex items-center justify-between">
-                  <span className="text-sm font-semibold text-text-primary">
-                    Thiết bị trên bản đồ
-                  </span>
-                  <span className="text-xs font-mono tabular-nums text-text-secondary">
-                    {placedNodesOnActiveMap.length} Node
-                  </span>
-                </div>
-                <div className="divide-y divide-border overflow-y-auto flex-1">
-                  {placedNodesOnActiveMap.length === 0 ? (
-                    <div className="p-6 text-center text-xs text-text-secondary">
-                      Chưa có Node nào được gán lên bản đồ này.
-                    </div>
-                  ) : (
-                    placedNodesOnActiveMap.map((np) => {
-                      const compositeKey = `${np.gateway_id}:${np.node_id}`;
-                      const summary = nodesByKey.get(compositeKey);
-                      const status = normalizeNodeStatus(summary?.status ?? "UNKNOWN");
-                      const pres = getNodeStatusPresentation(status);
-                      const distM = computeNodeGatewayDistance2dM(
-                        activeMap,
-                        np,
-                        gwPlacementMap.get(np.gateway_id)
-                      );
-                      return (
-                        <div
-                          key={compositeKey}
-                          data-testid={`node-list-row-${np.gateway_id}-${np.node_id}`}
-                          onMouseEnter={() => setHoveredNodeKey(compositeKey)}
-                          onMouseLeave={() => setHoveredNodeKey(null)}
-                          onClick={() => handleNodeNavigate(np.gateway_id, np.node_id)}
-                          className={`px-3.5 py-2.5 text-xs cursor-pointer transition-colors ${
-                            hoveredNodeKey === compositeKey ? "bg-canvas" : "hover:bg-canvas/60"
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-mono font-semibold text-text-primary truncate">
-                              {np.gateway_id} · {formatNodeCode(np.node_id)}
-                            </span>
-                            <span className="font-mono tabular-nums text-text-secondary shrink-0">
-                              {formatDistanceMeters(distM, 1)}
-                            </span>
-                          </div>
-                          <div className="flex items-center justify-between gap-2 mt-1 text-[11px] text-text-secondary">
-                            <span className="truncate">
-                              {np.zone_name || "Chưa thuộc Zone"} · {np.placement_state}
-                            </span>
-                            <span className="shrink-0 font-medium">{pres.connectionLabel}</span>
-                          </div>
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
-              </aside>
+              {/* Right-Hand 2-Line Network Node List Panel (360px @ 1280px / 400px @ 1440px) */}
+              <NetworkNodeListPanel
+                map={activeMap}
+                gatewayPlacements={workspace?.gateway_placements ?? []}
+                nodePlacements={workspace?.node_placements ?? []}
+                nodesByKey={nodesByKey}
+                selectedGatewayFilter={selectedGatewayFilter}
+                selectedZoneFilter={selectedZoneFilter}
+                hoveredNodeKey={hoveredNodeKey}
+                activeRxNodeKeys={activeRxNodeKeys}
+                onHoverNode={setHoveredNodeKey}
+                onFocusNode={handleFocusNode}
+                onNodeClick={handleNodeNavigate}
+              />
             </div>
+
+            {/* Collapsible Pure-SVG RF Analytics & Provenance Export Card (WU-09) */}
+            <RfAnalyticsPanel
+              map={activeMap}
+              zones={workspace?.zones ?? []}
+              gatewayPlacements={workspace?.gateway_placements ?? []}
+              nodePlacements={workspace?.node_placements ?? []}
+              nodes={nodes}
+              selectedGatewayFilter={selectedGatewayFilter}
+              selectedZoneFilter={selectedZoneFilter}
+              isDemoMode={false}
+              onNodeClick={handleNodeNavigate}
+            />
           </>
         )}
+
+        {/* Fullscreen Live Presentation & Isolated Client-Side Demo Overlay (WU-09) */}
+        {(() => {
+          const presMap = isDemoActive && demoState ? demoState.map : activeMap;
+          if (!presentationOpen || !presMap) return null;
+          const presZones = isDemoActive && demoState ? demoState.zones : workspace?.zones ?? [];
+          const presGws =
+            isDemoActive && demoState
+              ? demoState.gateway_placements
+              : workspace?.gateway_placements ?? [];
+          const presNodePlacements =
+            isDemoActive && demoState
+              ? demoState.node_placements
+              : workspace?.node_placements ?? [];
+          const presNodesByKey = isDemoActive ? demoNodesByKey : nodesByKey;
+          const presWaves = isDemoActive && demoState ? demoState.active_waves : activeWaves;
+          const presRxKeys = isDemoActive ? demoRxNodeKeys : activeRxNodeKeys;
+          const presAlertZones = isDemoActive ? demoAlertZoneIds : liveAlertZoneIds;
+          const presImgUrl =
+            isDemoActive && (!imageObjectUrl || presMap.map_id === "demo-map-1")
+              ? demoFloorplanUri
+              : imageObjectUrl;
+
+          return (
+            <PresentationOverlay
+              isOpen={presentationOpen}
+              mode={presentationMode}
+              mapName={presMap.name}
+              connectionState={connectionState}
+              demoScenario={demoState?.scenario ?? "SPARSE_ALERTS"}
+              demoRunning={demoState?.running ?? false}
+              onChangeMode={handleChangePresentationMode}
+              onChangeDemoScenario={(scenario: DemoScenarioId) =>
+                setDemoState(createDemoSimulationState(scenario, workspace, Date.now()))
+              }
+              onToggleDemoRunning={() =>
+                setDemoState((prev) => (prev ? { ...prev, running: !prev.running } : prev))
+              }
+              onClose={() => {
+                setPresentationOpen(false);
+                if (typeof document !== "undefined" && document.fullscreenElement) {
+                  void document.exitFullscreen?.().catch(() => {});
+                }
+              }}
+              viewportNode={
+                <SpatialViewport
+                  imageWidthPx={presMap.image_width_px}
+                  imageHeightPx={presMap.image_height_px}
+                  toolMode="PRESENTATION"
+                  frameOverride={frameOverride}
+                  onFrameChange={setViewportFrame}
+                  heightClassName="h-full min-h-[480px]"
+                  hudBottomLeft={<ScaleBarHud frame={viewportFrame} map={presMap} />}
+                  layer01={
+                    <BaseMapLayer
+                      imageObjectUrl={presImgUrl}
+                      mapName={presMap.name}
+                      visible={layers.L01.visible}
+                      opacity={layers.L01.opacity}
+                    />
+                  }
+                  layer02={
+                    <GridCalibrationLayer
+                      map={presMap}
+                      visible={layers.L02.visible}
+                      opacity={layers.L02.opacity}
+                      viewportScale={viewportFrame.scale}
+                      isCalibrating={false}
+                      calibPointA={null}
+                      calibPointB={null}
+                      isMeasuring={false}
+                      rulerPointA={null}
+                      rulerPointB={null}
+                      cursorNormalized={null}
+                    />
+                  }
+                  layer03={
+                    <ZonePolygonLayer
+                      map={presMap}
+                      zones={presZones}
+                      nodePlacements={presNodePlacements}
+                      visible={layers.L03.visible}
+                      opacity={layers.L03.opacity}
+                      viewportScale={viewportFrame.scale}
+                      toolMode="PRESENTATION"
+                      selectedZoneFilter="ALL"
+                      editingZoneId={null}
+                      draftKind="RECTANGLE"
+                      draftVertices={[]}
+                      draftColor="#2563EB"
+                      cursorNormalized={null}
+                      alertZoneIds={presAlertZones}
+                    />
+                  }
+                  layer04={
+                    <NetworkLinksLayer
+                      map={presMap}
+                      gatewayPlacements={presGws}
+                      nodePlacements={presNodePlacements}
+                      visible={layers.L04.visible}
+                      viewportScale={viewportFrame.scale}
+                      hoveredNodeKey={hoveredNodeKey}
+                    />
+                  }
+                  layer05={
+                    <DeviceMarkersLayer
+                      mapId={presMap.map_id}
+                      frame={viewportFrame}
+                      toolMode="PRESENTATION"
+                      role={role}
+                      isDemoMode={isDemoActive}
+                      visible={layers.L05.visible}
+                      gatewayPlacements={presGws}
+                      nodePlacements={presNodePlacements}
+                      gatewaysById={gatewaysById}
+                      nodesByKey={presNodesByKey}
+                      hoveredNodeKey={hoveredNodeKey}
+                      activeRxNodeKeys={presRxKeys}
+                      onHoverNode={setHoveredNodeKey}
+                      onNodeClick={(gwId, nodeId) => {
+                        if (isDemoActive) {
+                          notify(
+                            `[Demo] Node ${gwId} · ${formatNodeCode(nodeId)} (chế độ mô phỏng chỉ đọc)`
+                          );
+                          return;
+                        }
+                        setPresentationOpen(false);
+                        handleNodeNavigate(gwId, nodeId);
+                      }}
+                      onGatewayClick={(gwId) => {
+                        if (isDemoActive) return;
+                        setPresentationOpen(false);
+                        handleGatewayNavigate(gwId);
+                      }}
+                      onCommitNodeDrag={() => {}}
+                      onCommitGatewayDrag={() => {}}
+                    />
+                  }
+                  layer06={
+                    <SignalAlertLayer
+                      map={presMap}
+                      visible={layers.L06.visible}
+                      viewportScale={viewportFrame.scale}
+                      gatewayPlacements={presGws}
+                      nodePlacements={presNodePlacements}
+                      activeWaves={presWaves}
+                    />
+                  }
+                  layer07={
+                    <RfQualityOverlayLayer
+                      mapId={presMap.map_id}
+                      frame={viewportFrame}
+                      visible={layers.L07.visible}
+                      nodePlacements={presNodePlacements}
+                      nodesByKey={presNodesByKey}
+                    />
+                  }
+                />
+              }
+              nodeListNode={
+                <NetworkNodeListPanel
+                  map={presMap}
+                  gatewayPlacements={presGws}
+                  nodePlacements={presNodePlacements}
+                  nodesByKey={presNodesByKey}
+                  selectedGatewayFilter="ALL"
+                  selectedZoneFilter="ALL"
+                  hoveredNodeKey={hoveredNodeKey}
+                  activeRxNodeKeys={presRxKeys}
+                  onHoverNode={setHoveredNodeKey}
+                  onFocusNode={handleFocusNode}
+                  maxHeightClassName="h-full"
+                  onNodeClick={(gwId, nodeId) => {
+                    if (isDemoActive) {
+                      notify(
+                        `[Demo] Node ${gwId} · ${formatNodeCode(nodeId)} (chế độ mô phỏng chỉ đọc)`
+                      );
+                      return;
+                    }
+                    setPresentationOpen(false);
+                    handleNodeNavigate(gwId, nodeId);
+                  }}
+                />
+              }
+            />
+          );
+        })()}
 
         {/* Modals */}
         <MapManagementModal
