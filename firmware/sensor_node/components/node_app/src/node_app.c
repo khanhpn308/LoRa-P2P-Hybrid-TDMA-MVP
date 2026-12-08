@@ -104,13 +104,14 @@ static void node_handle_revoke_and_sleep(button_driver_t *btn_driver)
 /**
  * @brief Hold SX1276 in Continuous RX awaiting lab-only RF trigger DOWN_TEST_MODE (0x53).
  *
- * Precondition: Caller MUST zeroize stack key material (join_cfg.k_join and mac_cfg)
- * before invoking this helper.
+ * Precondition: Caller MUST extract public node_id and zeroize stack key material
+ * (join_cfg.k_join and mac_cfg) before invoking this helper.
  * Context: Task-context only; serializes all radio operations via Single SX1276 Radio Owner.
  *
  * @param[in,out] radio_initialized Non-NULL flag tracking whether sx1276_init() succeeded.
+ * @param[in]     node_id           Assigned 1-byte network Node ID for initial phase offset.
  */
-static void node_test_mode_wait_rf_trigger_and_sleep(bool *radio_initialized)
+static void node_test_mode_wait_rf_trigger_and_sleep(bool *radio_initialized, uint8_t node_id)
 {
     (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
     (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT0);
@@ -181,7 +182,14 @@ static void node_test_mode_wait_rf_trigger_and_sleep(bool *radio_initialized)
                 (void)sx1276_standby();
 
                 uint32_t next_timer_ms = 0U;
-                esp_err_t start_err = node_test_mode_start(&s_test_state, &s_event_fifo, esp_random(), &next_timer_ms);
+                uint32_t timer_rand = esp_random();
+                uint32_t jitter_rand = esp_random();
+                esp_err_t start_err = node_test_mode_start_with_phase_offset(&s_test_state,
+                                                                             &s_event_fifo,
+                                                                             node_id,
+                                                                             timer_rand,
+                                                                             jitter_rand,
+                                                                             &next_timer_ms);
                 if (start_err != ESP_OK) {
                     ESP_LOGE(TAG, "[TEST MODE] Failed to start test mode after RF trigger: %s",
                              esp_err_to_name(start_err));
@@ -199,8 +207,8 @@ static void node_test_mode_wait_rf_trigger_and_sleep(bool *radio_initialized)
                     return;
                 }
 
-                ESP_LOGI(TAG, "[TEST MODE] Started 100-event test via RF trigger. First timer wakeup in %" PRIu32 " ms.",
-                         next_timer_ms);
+                ESP_LOGI(TAG, "[TEST MODE] Started 100-event test via RF trigger (Node #%u). First timer wakeup in %" PRIu32 " ms.",
+                         (unsigned int)node_id, next_timer_ms);
                 esp_deep_sleep_start();
                 vTaskSuspend(NULL);
                 return;
@@ -498,11 +506,12 @@ void node_app_run(void)
                 lora_mac_crypto_zeroize(&verify_ctx.session_keys, sizeof(verify_ctx.session_keys));
 
 #if defined(CONFIG_NODE_TEST_MODE) && CONFIG_NODE_TEST_MODE
+                uint8_t public_node_id = mac_cfg.node_id;
                 lora_mac_crypto_zeroize(join_cfg.k_join, sizeof(join_cfg.k_join));
                 lora_mac_crypto_zeroize(&mac_cfg, sizeof(mac_cfg));
                 (void)node_test_mode_reset_idle(&s_test_state);
                 ESP_LOGI(TAG, "[TEST MODE] Node is JOINED. Entering Continuous RX IDLE for RF DOWN_TEST_MODE (0x53)...");
-                node_test_mode_wait_rf_trigger_and_sleep(&radio_initialized);
+                node_test_mode_wait_rf_trigger_and_sleep(&radio_initialized, public_node_id);
                 return;
 #else
                 lora_mac_crypto_zeroize(join_cfg.k_join, sizeof(join_cfg.k_join));
@@ -560,6 +569,7 @@ void node_app_run(void)
      * JOINED FLOW (Node has active session in INSTALLED_INACTIVE)
      * ========================================================================= */
 #if defined(CONFIG_NODE_TEST_MODE) && CONFIG_NODE_TEST_MODE
+    const uint8_t public_node_id = mac_cfg.node_id;
     switch (wake_cause) {
         case BUTTON_CAUSE_EXT0_BUTTON: {
             lora_mac_crypto_zeroize(join_cfg.k_join, sizeof(join_cfg.k_join));
@@ -589,7 +599,7 @@ void node_app_run(void)
 
             ESP_LOGW(TAG, "[TEST MODE] EXT0 button wakeup on GPIO %d ignored while JOINED & IDLE; entering Continuous RX for RF DOWN_TEST_MODE (0x53).",
                      CONFIG_NODE_BUTTON_GPIO);
-            node_test_mode_wait_rf_trigger_and_sleep(&radio_initialized);
+            node_test_mode_wait_rf_trigger_and_sleep(&radio_initialized, public_node_id);
             return;
         }
         case BUTTON_CAUSE_TIMER: {
@@ -603,7 +613,7 @@ void node_app_run(void)
                 lora_mac_crypto_zeroize(join_cfg.k_join, sizeof(join_cfg.k_join));
                 lora_mac_crypto_zeroize(&mac_cfg, sizeof(mac_cfg));
                 (void)node_test_mode_reset_idle(&s_test_state);
-                node_test_mode_wait_rf_trigger_and_sleep(&radio_initialized);
+                node_test_mode_wait_rf_trigger_and_sleep(&radio_initialized, public_node_id);
                 return;
             }
 
@@ -681,7 +691,7 @@ void node_app_run(void)
                 }
                 node_test_mode_log_summary(&s_test_state);
                 ESP_LOGI(TAG, "[TEST MODE] End test complete. Returning to Continuous RX IDLE for next RF DOWN_TEST_MODE (0x53).");
-                node_test_mode_wait_rf_trigger_and_sleep(&radio_initialized);
+                node_test_mode_wait_rf_trigger_and_sleep(&radio_initialized, public_node_id);
                 return;
             } else if (action.enable_timer_wakeup) {
                 if (radio_initialized) {
@@ -711,7 +721,7 @@ void node_app_run(void)
             } else {
                 (void)node_test_mode_reset_idle(&s_test_state);
                 ESP_LOGW(TAG, "[TEST MODE] Unexpected next action state; returning to Continuous RX IDLE.");
-                node_test_mode_wait_rf_trigger_and_sleep(&radio_initialized);
+                node_test_mode_wait_rf_trigger_and_sleep(&radio_initialized, public_node_id);
                 return;
             }
         }
@@ -721,7 +731,7 @@ void node_app_run(void)
             (void)node_test_mode_reset_idle(&s_test_state);
             lora_mac_crypto_zeroize(join_cfg.k_join, sizeof(join_cfg.k_join));
             lora_mac_crypto_zeroize(&mac_cfg, sizeof(mac_cfg));
-            node_test_mode_wait_rf_trigger_and_sleep(&radio_initialized);
+            node_test_mode_wait_rf_trigger_and_sleep(&radio_initialized, public_node_id);
             return;
         }
     }

@@ -22,6 +22,13 @@ uint32_t node_test_mode_calculate_next_timer_ms(uint32_t random_value)
     return NODE_TEST_MODE_TIMER_MIN_MS + (step * NODE_TEST_MODE_TIMER_STEP_MS);
 }
 
+uint32_t node_test_mode_calculate_initial_phase_offset_ms(uint8_t node_id, uint32_t jitter_random)
+{
+    uint32_t base_offset_ms = ((uint32_t)node_id * NODE_TEST_MODE_PHASE_STRIDE_MS) % NODE_TEST_MODE_TIMER_STEP_MS;
+    uint32_t jitter_ms = jitter_random % (NODE_TEST_MODE_INITIAL_JITTER_MAX_MS + 1U);
+    return base_offset_ms + jitter_ms;
+}
+
 esp_err_t node_test_mode_reset_idle(node_test_mode_state_t *state)
 {
     if (state == NULL) {
@@ -56,6 +63,22 @@ esp_err_t node_test_mode_start(node_test_mode_state_t *state,
     }
 
     *out_timer_ms = node_test_mode_calculate_next_timer_ms(random_value);
+    return ESP_OK;
+}
+
+esp_err_t node_test_mode_start_with_phase_offset(node_test_mode_state_t *state,
+                                                 node_event_fifo_t *fifo,
+                                                 uint8_t node_id,
+                                                 uint32_t timer_random,
+                                                 uint32_t jitter_random,
+                                                 uint32_t *out_timer_ms)
+{
+    esp_err_t err = node_test_mode_start(state, fifo, timer_random, out_timer_ms);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    *out_timer_ms += node_test_mode_calculate_initial_phase_offset_ms(node_id, jitter_random);
     return ESP_OK;
 }
 

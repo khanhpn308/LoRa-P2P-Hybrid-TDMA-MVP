@@ -170,18 +170,22 @@ esp_err_t node_cad_event_tx_and_ack_ex(const node_mac_config_t *cfg,
         }
 
         if (!channel_clear) {
-            ESP_LOGE(TAG, "[CAD] Channel persistently busy after %u retries (activity detected); aborting TX session",
-                     (unsigned int)NODE_CAD_MAX_RETRIES);
-            out_result->outcome = NODE_EVENT_TX_OUTCOME_CAD_EXHAUSTED;
-            if (discard_head_on_failure) {
-                (void)node_event_fifo_discard_head(fifo);
-                ESP_LOGW(TAG, "Event Ref #%" PRIu32 " discarded from FIFO after CAD exhaustion", event_item.event_ref);
-            } else {
-                (void)node_event_fifo_record_retry(fifo, event_item.event_ref);
-                ESP_LOGW(TAG, "Event Ref #%" PRIu32 " preserved in FIFO for retry", event_item.event_ref);
+            tx_retries++;
+            if (node_arq_should_retry(tx_retries, tx_max)) {
+                uint32_t cad_arq_backoff_ms = node_calculate_arq_backoff_retry_ms(tx_retries);
+                ESP_LOGW(TAG, "[CAD] Channel busy across %u CAD probes (ARQ #%u/%u); backing off %" PRIu32 " ms before retry...",
+                         (unsigned int)NODE_CAD_MAX_RETRIES,
+                         (unsigned int)tx_retries,
+                         (unsigned int)tx_max,
+                         cad_arq_backoff_ms);
+                (void)node_smart_backoff(cad_arq_backoff_ms);
+                continue;
             }
-            (void)sx1276_sleep();
-            return ESP_ERR_TIMEOUT;
+            ESP_LOGE(TAG, "[CAD] Channel persistently busy across %u CAD probes on final ARQ attempt #%u/%u",
+                     (unsigned int)NODE_CAD_MAX_RETRIES,
+                     (unsigned int)tx_retries,
+                     (unsigned int)tx_max);
+            break;
         }
 
         /* 2b. Transmit UP_EVENT */
@@ -194,89 +198,136 @@ esp_err_t node_cad_event_tx_and_ack_ex(const node_mac_config_t *cfg,
             tx_retries++;
             if (node_arq_should_retry(tx_retries, tx_max)) {
                 (void)node_reset_sx1276_fifo_tx_ptr();
-                uint32_t retry_backoff = node_calculate_arq_backoff_ms();
+                uint32_t retry_backoff = node_calculate_arq_backoff_retry_ms(tx_retries);
                 (void)node_smart_backoff(retry_backoff);
                 continue;
             } else {
                 break;
             }
         }
-        ESP_LOGI(TAG, "[EVENT TX] Transmitted UP_EVENT successfully. Listening for DOWN_EVENT_ACK...");
 
-        /* 2c. Open RX window to wait for DOWN_EVENT_ACK (timeout: 800 ms) */
-        (void)node_radio_hal_rx_single(800);
-        uint8_t ack_buf[CONFIG_SX1276_HOST_RX_BUFFER_SIZE];
-        size_t ack_len = 0U;
-        esp_err_t ack_rx_err = node_radio_hal_read_frame(ack_buf, &ack_len, 800);
-        (void)sx1276_standby();
-
+        /* 2c. Open RX window immediately upon TxDone (no UART log gap before entering RX) */
         bool ack_valid = false;
-        if (ack_rx_err == ESP_OK && ack_len <= sizeof(ack_buf) && ack_len == LORA_MAC_V2_LEN_DOWN_EVENT_ACK) {
-            lora_mac_v2_header_t ack_hdr;
-            if (lora_mac_v2_header_parse(ack_buf, ack_len, &ack_hdr) == ESP_OK &&
-                ack_hdr.node_id == cfg->node_id) {
+        bool revoke_verified = false;
+        uint32_t ignored_frames = 0U;
+        uint32_t auth_fail_frames = 0U;
+        esp_err_t last_rx_err = ESP_ERR_TIMEOUT;
+
+        esp_err_t rx_open_err = node_radio_hal_rx_single(NODE_EVENT_ACK_RX_WINDOW_MS);
+        if (rx_open_err != ESP_OK) {
+            last_rx_err = rx_open_err;
+            (void)sx1276_standby();
+        } else {
+            const uint32_t rx_start_ms = node_radio_hal_get_time_ms();
+            uint8_t ack_buf[CONFIG_SX1276_HOST_RX_BUFFER_SIZE];
+
+            while (ignored_frames < NODE_EVENT_ACK_MAX_IGNORED_FRAMES) {
+                uint32_t elapsed_ms = node_radio_hal_get_time_ms() - rx_start_ms;
+                if (elapsed_ms >= NODE_EVENT_ACK_RX_WINDOW_MS) {
+                    last_rx_err = ESP_ERR_TIMEOUT;
+                    break;
+                }
+
+                uint32_t remaining_ms = NODE_EVENT_ACK_RX_WINDOW_MS - elapsed_ms;
+                size_t ack_len = 0U;
+                esp_err_t ack_rx_err = node_radio_hal_read_frame(ack_buf, &ack_len, remaining_ms);
+                last_rx_err = ack_rx_err;
+
+                if (ack_rx_err == ESP_ERR_INVALID_SIZE) {
+                    ignored_frames++;
+                    continue;
+                }
+                if (ack_rx_err != ESP_OK) {
+                    break;
+                }
+
+                if (ack_len > sizeof(ack_buf) || ack_len != LORA_MAC_V2_LEN_DOWN_EVENT_ACK) {
+                    ignored_frames++;
+                    continue;
+                }
+
+                lora_mac_v2_header_t ack_hdr;
+                if (lora_mac_v2_header_parse(ack_buf, ack_len, &ack_hdr) != ESP_OK ||
+                    ack_hdr.node_id != cfg->node_id) {
+                    ignored_frames++;
+                    continue;
+                }
 
                 uint8_t dl_nonce[13];
                 if (lora_mac_v2_build_nonce(cfg->session_nonce_prefix,
                                             LORA_MAC_V2_DIR_DOWNLINK,
                                             ack_hdr.frame_counter,
-                                            dl_nonce) == ESP_OK) {
-                    if (ack_hdr.ver_type == LORA_MAC_V2_TYPE_DOWN_REVOKE) {
-                        if (ack_only_downlink) {
-                            ESP_LOGW(TAG, "ACK-only mode: dropping DOWN_REVOKE downlink");
-                        } else {
-                            uint8_t dl_pt[4];
-                            if (lora_mac_crypto_decrypt_down_revoke(cfg->k_session_down,
-                                                                    dl_nonce,
-                                                                    ack_buf, 7U,
-                                                                    &ack_buf[7], 4U,
-                                                                    &ack_buf[11],
-                                                                    dl_pt) == ESP_OK) {
-                                lora_mac_crypto_zeroize(dl_pt, sizeof(dl_pt));
-                                ESP_LOGI(TAG, "DOWN_REVOKE received during event ACK window");
-                                out_result->outcome = NODE_EVENT_TX_OUTCOME_REVOKED;
-                                return ESP_ERR_INVALID_STATE;
-                            } else {
-                                ESP_LOGW(TAG, "DOWN_REVOKE decryption/MIC check failed");
-                            }
-                        }
-                    } else if (ack_hdr.ver_type == LORA_MAC_V2_TYPE_DOWN_EVENT_ACK) {
-                        uint8_t dl_pt[4];
-                        if (lora_mac_crypto_decrypt_down_ack(cfg->k_session_down,
-                                                             dl_nonce,
-                                                             ack_buf, 7U,
-                                                             &ack_buf[7], 4U,
-                                                             &ack_buf[11],
-                                                             dl_pt) == ESP_OK) {
-                            lora_mac_v2_down_event_ack_t ack_payload = {0};
-                            if (lora_mac_v2_down_event_ack_deserialize(dl_pt, 4U, &ack_payload) == ESP_OK &&
-                                ack_payload.event_ref == event_item.event_ref) {
-                                ack_valid = true;
-                                ESP_LOGI(TAG, "==================================================");
-                                ESP_LOGI(TAG, ">>> DOWN_EVENT_ACK RECEIVED & VERIFIED! <<< (Ref: %" PRIu32 ")",
-                                         ack_payload.event_ref);
-                                ESP_LOGI(TAG, "==================================================");
-                            } else {
-                                ESP_LOGW(TAG, "ACK event_ref mismatch (received %" PRIu32 ", expected %" PRIu32 ")",
-                                         ack_payload.event_ref, event_item.event_ref);
-                            }
-                            lora_mac_crypto_zeroize(dl_pt, sizeof(dl_pt));
-                        } else {
-                            ESP_LOGW(TAG, "DOWN_EVENT_ACK decryption/MIC check failed");
-                        }
-                    } else {
-                        ESP_LOGW(TAG, "Unexpected downlink message type: 0x%02X", (unsigned int)ack_hdr.ver_type);
-                    }
+                                            dl_nonce) != ESP_OK) {
+                    ignored_frames++;
+                    continue;
                 }
-            } else {
-                ESP_LOGW(TAG, "Corrupted ACK header received");
+
+                if (ack_hdr.ver_type == LORA_MAC_V2_TYPE_DOWN_REVOKE) {
+                    if (ack_only_downlink) {
+                        ignored_frames++;
+                        continue;
+                    }
+                    uint8_t dl_pt[4];
+                    esp_err_t rev_err = lora_mac_crypto_decrypt_down_revoke(cfg->k_session_down,
+                                                                            dl_nonce,
+                                                                            ack_buf, 7U,
+                                                                            &ack_buf[7], 4U,
+                                                                            &ack_buf[11],
+                                                                            dl_pt);
+                    lora_mac_crypto_zeroize(dl_pt, sizeof(dl_pt));
+                    if (rev_err == ESP_OK) {
+                        revoke_verified = true;
+                        break;
+                    }
+                    auth_fail_frames++;
+                    ignored_frames++;
+                    continue;
+                } else if (ack_hdr.ver_type == LORA_MAC_V2_TYPE_DOWN_EVENT_ACK) {
+                    uint8_t dl_pt[4];
+                    esp_err_t dec_err = lora_mac_crypto_decrypt_down_ack(cfg->k_session_down,
+                                                                         dl_nonce,
+                                                                         ack_buf, 7U,
+                                                                         &ack_buf[7], 4U,
+                                                                         &ack_buf[11],
+                                                                         dl_pt);
+                    if (dec_err != ESP_OK) {
+                        lora_mac_crypto_zeroize(dl_pt, sizeof(dl_pt));
+                        auth_fail_frames++;
+                        ignored_frames++;
+                        continue;
+                    }
+
+                    lora_mac_v2_down_event_ack_t ack_payload = {0};
+                    esp_err_t deser_err = lora_mac_v2_down_event_ack_deserialize(dl_pt, 4U, &ack_payload);
+                    lora_mac_crypto_zeroize(dl_pt, sizeof(dl_pt));
+                    if (deser_err == ESP_OK && ack_payload.event_ref == event_item.event_ref) {
+                        ack_valid = true;
+                        break;
+                    }
+                    ignored_frames++;
+                    continue;
+                } else {
+                    ignored_frames++;
+                    continue;
+                }
             }
-        } else {
-            ESP_LOGW(TAG, "ACK timeout or missing (err: %s, len: %zu)", esp_err_to_name(ack_rx_err), ack_len);
+
+            (void)sx1276_standby();
+        }
+
+        if (revoke_verified) {
+            ESP_LOGI(TAG, "DOWN_REVOKE received during event ACK window");
+            out_result->outcome = NODE_EVENT_TX_OUTCOME_REVOKED;
+            return ESP_ERR_INVALID_STATE;
         }
 
         /* 2d. Evaluate ACK */
         if (ack_valid) {
+            ESP_LOGI(TAG, "==================================================");
+            ESP_LOGI(TAG, ">>> DOWN_EVENT_ACK RECEIVED & VERIFIED! <<< (Ref: %" PRIu32 ", ignored_foreign: %" PRIu32 ")",
+                     event_item.event_ref, ignored_frames);
+            ESP_LOGI(TAG, "==================================================");
+
             esp_err_t fifo_ack_err = node_event_fifo_ack(fifo, event_item.event_ref);
             if (fifo_ack_err != ESP_OK) {
                 ESP_LOGE(TAG, "Failed to dequeue ACKed event Ref #%" PRIu32 " from FIFO: %s",
@@ -292,13 +343,18 @@ esp_err_t node_cad_event_tx_and_ack_ex(const node_mac_config_t *cfg,
             return ESP_OK;
         }
 
+        (void)last_rx_err;
+        (void)auth_fail_frames;
+        ESP_LOGW(TAG, "ACK window ended without valid ACK (last_err: %s, ignored_frames: %" PRIu32 ", auth_failures: %" PRIu32 ")",
+                 esp_err_to_name(last_rx_err), ignored_frames, auth_fail_frames);
+
         /* 2e. Prepare for ARQ retransmission */
         tx_retries++;
         if (node_arq_should_retry(tx_retries, tx_max)) {
             ESP_LOGW(TAG, "[ARQ] Retrying transmission: tx_retries=%u < tx_max=%u. Resetting FIFO pointer & backing off...",
                      (unsigned int)tx_retries, (unsigned int)tx_max);
             (void)node_reset_sx1276_fifo_tx_ptr();
-            uint32_t arq_backoff_ms = node_calculate_arq_backoff_ms();
+            uint32_t arq_backoff_ms = node_calculate_arq_backoff_retry_ms(tx_retries);
             ESP_LOGI(TAG, "[ARQ] Smart backoff %" PRIu32 " ms before next CAD & TX attempt", arq_backoff_ms);
             (void)node_smart_backoff(arq_backoff_ms);
         } else {
@@ -307,7 +363,20 @@ esp_err_t node_cad_event_tx_and_ack_ex(const node_mac_config_t *cfg,
         }
     }
 
-    /* 3. Retries exhausted without valid ACK: discard or record retry per options */
+    /* 3. Retries exhausted without valid ACK: classify CAD_EXHAUSTED vs TX_EXHAUSTED and update FIFO */
+    if (out_result->tx_attempts == 0U) {
+        out_result->outcome = NODE_EVENT_TX_OUTCOME_CAD_EXHAUSTED;
+        if (discard_head_on_failure) {
+            (void)node_event_fifo_discard_head(fifo);
+            ESP_LOGW(TAG, "Event Ref #%" PRIu32 " discarded from FIFO after CAD exhaustion", event_item.event_ref);
+        } else {
+            (void)node_event_fifo_record_retry(fifo, event_item.event_ref);
+            ESP_LOGW(TAG, "Event Ref #%" PRIu32 " preserved in FIFO for retry", event_item.event_ref);
+        }
+        (void)sx1276_sleep();
+        return ESP_ERR_TIMEOUT;
+    }
+
     out_result->outcome = NODE_EVENT_TX_OUTCOME_TX_EXHAUSTED;
     if (discard_head_on_failure) {
         (void)node_event_fifo_discard_head(fifo);
