@@ -190,6 +190,10 @@ export default function NetworkMapPage() {
   const rfRefreshAbortRef = useRef<AbortController | null>(null);
   const [activeWaves, setActiveWaves] = useState<RealtimeWaveItem[]>([]);
   const [activeRxNodeKeys, setActiveRxNodeKeys] = useState<Set<string>>(() => new Set());
+  const [dragPreview, setDragPreview] = useState<{
+    key: string;
+    point: NormalizedPoint;
+  } | null>(null);
 
   // Presentation & Isolated Client-Side Demo Mode state (WU-09)
   const [presentationOpen, setPresentationOpen] = useState<boolean>(false);
@@ -1042,6 +1046,16 @@ export default function NetworkMapPage() {
     [viewportFrame]
   );
 
+  // Active link & gateway lookup sets derived from Layer 06 waves
+  const liveActiveLinkKeys = useMemo(
+    () => new Set(activeWaves.map((w) => `${w.gatewayId}:${w.nodeId}`)),
+    [activeWaves]
+  );
+  const liveActiveGatewayIds = useMemo(
+    () => new Set(activeWaves.map((w) => w.gatewayId)),
+    [activeWaves]
+  );
+
   // Zones currently hosting an active Layer 06 alert wave (for Zone border highlight)
   const liveAlertZoneIds = useMemo(() => {
     const ids = new Set<string>();
@@ -1580,6 +1594,11 @@ export default function NetworkMapPage() {
                       nodePlacements={workspace?.node_placements ?? []}
                       visible={layers.L04.visible}
                       viewportScale={viewportFrame.scale}
+                      frame={viewportFrame}
+                      nodesByKey={nodesByKey}
+                      showRfOverlay={layers.L07.visible}
+                      activeLinkKeys={liveActiveLinkKeys}
+                      dragPreview={dragPreview}
                       hoveredNodeKey={hoveredNodeKey}
                       selectedGatewayFilter={selectedGatewayFilter}
                       selectedZoneFilter={selectedZoneFilter}
@@ -1599,9 +1618,11 @@ export default function NetworkMapPage() {
                       nodesByKey={nodesByKey}
                       hoveredNodeKey={hoveredNodeKey}
                       activeRxNodeKeys={activeRxNodeKeys}
+                      activeGatewayIds={liveActiveGatewayIds}
                       selectedGatewayFilter={selectedGatewayFilter}
                       selectedZoneFilter={selectedZoneFilter}
                       onHoverNode={setHoveredNodeKey}
+                      onDragPreviewChange={setDragPreview}
                       onNodeClick={handleNodeNavigate}
                       onGatewayClick={handleGatewayNavigate}
                       onCommitNodeDrag={(gwId, nodeId, pt, rev) => {
@@ -1617,9 +1638,11 @@ export default function NetworkMapPage() {
                       map={activeMap}
                       visible={layers.L06.visible}
                       viewportScale={viewportFrame.scale}
+                      frame={viewportFrame}
                       gatewayPlacements={workspace?.gateway_placements ?? []}
                       nodePlacements={workspace?.node_placements ?? []}
                       activeWaves={activeWaves}
+                      dragPreview={dragPreview}
                     />
                   }
                   layer07={
@@ -1629,6 +1652,8 @@ export default function NetworkMapPage() {
                       visible={layers.L07.visible}
                       nodePlacements={workspace?.node_placements ?? []}
                       nodesByKey={nodesByKey}
+                      hoveredNodeKey={hoveredNodeKey}
+                      dragPreview={dragPreview}
                       selectedGatewayFilter={selectedGatewayFilter}
                       selectedZoneFilter={selectedZoneFilter}
                     />
@@ -1683,6 +1708,10 @@ export default function NetworkMapPage() {
           const presNodesByKey = isDemoActive ? demoNodesByKey : nodesByKey;
           const presWaves = isDemoActive && demoState ? demoState.active_waves : activeWaves;
           const presRxKeys = isDemoActive ? demoRxNodeKeys : activeRxNodeKeys;
+          const presActiveLinkKeys = new Set(
+            presWaves.map((w) => `${w.gatewayId}:${w.nodeId}`)
+          );
+          const presActiveGatewayIds = new Set(presWaves.map((w) => w.gatewayId));
           const presAlertZones = isDemoActive ? demoAlertZoneIds : liveAlertZoneIds;
           const presImgUrl =
             isDemoActive && (!imageObjectUrl || presMap.map_id === "demo-map-1")
@@ -1767,6 +1796,10 @@ export default function NetworkMapPage() {
                       nodePlacements={presNodePlacements}
                       visible={layers.L04.visible}
                       viewportScale={viewportFrame.scale}
+                      frame={viewportFrame}
+                      nodesByKey={presNodesByKey}
+                      showRfOverlay={layers.L07.visible}
+                      activeLinkKeys={presActiveLinkKeys}
                       hoveredNodeKey={hoveredNodeKey}
                     />
                   }
@@ -1784,6 +1817,7 @@ export default function NetworkMapPage() {
                       nodesByKey={presNodesByKey}
                       hoveredNodeKey={hoveredNodeKey}
                       activeRxNodeKeys={presRxKeys}
+                      activeGatewayIds={presActiveGatewayIds}
                       onHoverNode={setHoveredNodeKey}
                       onNodeClick={(gwId, nodeId) => {
                         if (isDemoActive) {
@@ -1809,6 +1843,7 @@ export default function NetworkMapPage() {
                       map={presMap}
                       visible={layers.L06.visible}
                       viewportScale={viewportFrame.scale}
+                      frame={viewportFrame}
                       gatewayPlacements={presGws}
                       nodePlacements={presNodePlacements}
                       activeWaves={presWaves}
@@ -1821,6 +1856,7 @@ export default function NetworkMapPage() {
                       visible={layers.L07.visible}
                       nodePlacements={presNodePlacements}
                       nodesByKey={presNodesByKey}
+                      hoveredNodeKey={hoveredNodeKey}
                     />
                   }
                 />
