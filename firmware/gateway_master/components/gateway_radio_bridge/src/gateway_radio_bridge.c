@@ -124,9 +124,6 @@ static esp_err_t send_down_event_ack(uint8_t node_id,
         return ESP_ERR_INVALID_STATE;
     }
 
-    /* Small turnaround delay before sending ACK */
-    vTaskDelay(pdMS_TO_TICKS(20));
-
     uint8_t ack_packet[LORA_MAC_V2_LEN_DOWN_EVENT_ACK];
     lora_mac_v2_header_t ack_hdr = {
         .ver_type = LORA_MAC_V2_TYPE_DOWN_EVENT_ACK,
@@ -174,14 +171,12 @@ static esp_err_t send_down_event_ack(uint8_t node_id,
         return enc_err;
     }
 
-    ESP_LOGI(TAG, "[EVENT ACK TX] Sending DOWN_EVENT_ACK (19B) for Ref=%" PRIu32 " to Node #%u...",
-             event_ref, node_id);
+    /* Fast-SIFS turnaround delay before transmitting DOWN_EVENT_ACK (no UART logging in critical path) */
+#if (GATEWAY_EVENT_ACK_SIFS_MS > 0)
+    vTaskDelay(pdMS_TO_TICKS((uint32_t)GATEWAY_EVENT_ACK_SIFS_MS));
+#endif
+
     esp_err_t tx_ack_err = sx1276_tx(ack_packet, (uint8_t)sizeof(ack_packet), pdMS_TO_TICKS(600));
-    if (tx_ack_err == ESP_OK) {
-        ESP_LOGI(TAG, "[EVENT ACK TX] DOWN_EVENT_ACK transmitted successfully");
-    } else {
-        ESP_LOGE(TAG, "[EVENT ACK TX] Failed to transmit ACK: %s", esp_err_to_name(tx_ack_err));
-    }
     return tx_ack_err;
 }
 
@@ -565,34 +560,24 @@ esp_err_t process_radio_frame(const sx1276_rx_frame_t *frame)
                     if (hdr.frame_counter > slot->last_frame_counter) {
                         slot->last_frame_counter = hdr.frame_counter;
                     }
+                    esp_err_t ack_err = send_down_event_ack(hdr.node_id, hdr.session_sel, up_ev.event_ref, k_session_dl, nonce_prefix);
+                    (void)sx1276_start_rx_continuous();
                     ESP_LOGI(TAG,
-                             "[EVENT RX] Duplicate UP_EVENT ARQ retry from Node #%u (session=%u, fc=%" PRIu32 ", ref=%" PRIu32 ", reacks=%u, total_reacks=%" PRIu32 "); suppressing WAL/MQTT and re-sending DOWN_EVENT_ACK",
+                             "[EVENT RX] Duplicate UP_EVENT ARQ retry from Node #%u (session=%u, fc=%" PRIu32 ", ref=%" PRIu32 ", reacks=%u, total_reacks=%" PRIu32 "); suppressing WAL/MQTT and re-sent DOWN_EVENT_ACK (%s)",
                              hdr.node_id, hdr.session_sel, hdr.frame_counter, up_ev.event_ref,
-                             (unsigned int)slot->reack_count, s_up_event_dedup_reack_total);
-                    return send_down_event_ack(hdr.node_id, hdr.session_sel, up_ev.event_ref, k_session_dl, nonce_prefix);
+                             (unsigned int)slot->reack_count, s_up_event_dedup_reack_total,
+                             esp_err_to_name(ack_err));
+                    if (ack_err != ESP_OK) {
+                        ESP_LOGE(TAG, "[EVENT ACK TX] Failed to transmit ARQ retry ACK for Node #%u Ref=%" PRIu32 ": %s",
+                                 hdr.node_id, up_ev.event_ref, esp_err_to_name(ack_err));
+                    }
+                    return ack_err;
                 }
 
-                gateway_up_event_dedup_record(hdr.node_id, hdr.session_sel, hdr.frame_counter, up_ev.event_ref);
+                /* 1. Allocate O(1) monotonic measurement sequence before durable WAL commit */
+                uint64_t sample_seq = gateway_rf_metrics_next_seq();
 
-                ESP_LOGI(TAG, "==================================================");
-                ESP_LOGI(TAG, ">>> VALID UP_EVENT RECEIVED! <<< Node #%u: Ref=%" PRIu32 ", Code=%u, Val=%d | RSSI=%d dBm, SNR=%.1f dB",
-                         hdr.node_id, up_ev.event_ref, up_ev.event_code, up_ev.event_value, rssi, (double)snr_f);
-                ESP_LOGI(TAG, "==================================================");
-
-                /* Record and publish RF metrics for validated UP_EVENT (MIC verified) */
-                uint64_t sample_seq = 0;
-                (void)gateway_rf_metrics_record_and_publish_node(
-                    hdr.node_id,
-                    channel_idx,
-                    rssi,
-                    snr,
-                    rx_monotonic_us,
-                    "UP_EVENT",
-                    true,
-                    &sample_seq
-                );
-
-                /* Commit to WAL with RF measurement identity */
+                /* 2. Commit to WAL before ACK (ADR-0004 §2.3); fail closed on WAL push failure */
                 if (s_wal_ptr != NULL) {
                     gateway_wal_event_t wal_ev = {
                         .node_id = hdr.node_id,
@@ -609,8 +594,32 @@ esp_err_t process_radio_frame(const sx1276_rx_frame_t *frame)
                         .rx_monotonic_us = rx_monotonic_us,
                         .sample_seq = sample_seq,
                     };
-                    (void)gateway_wal_push(s_wal_ptr, &wal_ev);
+                    esp_err_t wal_err = gateway_wal_push(s_wal_ptr, &wal_ev);
+                    if (wal_err != ESP_OK) {
+                        ESP_LOGE(TAG, "[EVENT RX] WAL push failed for Node #%u Ref=%" PRIu32 ": %s; fail-closed (no ACK/dedup/MQTT)",
+                                 hdr.node_id, up_ev.event_ref, esp_err_to_name(wal_err));
+                        return wal_err;
+                    }
                 }
+
+                /* 3. Record dedup state only after durable WAL commit */
+                gateway_up_event_dedup_record(hdr.node_id, hdr.session_sel, hdr.frame_counter, up_ev.event_ref);
+
+                /* 4. Transmit DOWN_EVENT_ACK with Fast-SIFS turnaround and immediately restore RXCONT */
+                esp_err_t ack_err = send_down_event_ack(hdr.node_id, hdr.session_sel, up_ev.event_ref, k_session_dl, nonce_prefix);
+                (void)sx1276_start_rx_continuous();
+
+                /* 5. Defer RF metrics JSON formatting, MQTT enqueue, and UART logging until radio is back in RXCONT */
+                (void)gateway_rf_metrics_record_and_publish_node_with_seq(
+                    hdr.node_id,
+                    channel_idx,
+                    rssi,
+                    snr,
+                    rx_monotonic_us,
+                    "UP_EVENT",
+                    true,
+                    sample_seq
+                );
 
                 /* Format optional 'rf' block for alert JSON (Issue #392 / #400) */
                 char rf_block[160] = "";
@@ -664,7 +673,15 @@ esp_err_t process_radio_frame(const sx1276_rx_frame_t *frame)
                     ESP_LOGE(TAG, "[EVENT TX] Alert payload format error or truncation: len=%d", alert_len);
                 }
 
-                return send_down_event_ack(hdr.node_id, hdr.session_sel, up_ev.event_ref, k_session_dl, nonce_prefix);
+                ESP_LOGI(TAG,
+                         "[EVENT RX] Valid UP_EVENT Node #%u: Ref=%" PRIu32 ", Code=%u, Val=%d | RSSI=%d dBm, SNR=%.1f dB | ACK=%s",
+                         hdr.node_id, up_ev.event_ref, up_ev.event_code, up_ev.event_value,
+                         rssi, (double)snr_f, esp_err_to_name(ack_err));
+                if (ack_err != ESP_OK) {
+                    ESP_LOGE(TAG, "[EVENT ACK TX] Failed to transmit DOWN_EVENT_ACK for Node #%u Ref=%" PRIu32 ": %s",
+                             hdr.node_id, up_ev.event_ref, esp_err_to_name(ack_err));
+                }
+                return ack_err;
             }
             break;
         }
@@ -735,10 +752,10 @@ void gateway_radio_rx_task(void *pvParameters)
         sx1276_rx_frame_t rx_frame;
         esp_err_t rx_err = sx1276_read_frame(&rx_frame, pdMS_TO_TICKS(20));
         if (rx_err == ESP_OK && rx_frame.length > 0) {
-            ESP_LOGI(TAG, "[RF RX] Frame received: len=%u B, Type=0x%02X, RSSI=%d dBm, SNR=%.1f dB | Freq=920.250 MHz (CH0)",
-                     rx_frame.length, rx_frame.payload[0], rx_frame.rssi_dbm, (float)rx_frame.snr_db_quarter / 4.0f);
             (void)process_radio_frame(&rx_frame);
             (void)sx1276_start_rx_continuous();
+            ESP_LOGI(TAG, "[RF RX] Frame received: len=%u B, Type=0x%02X, RSSI=%d dBm, SNR=%.1f dB | Freq=920.250 MHz (CH0)",
+                     rx_frame.length, rx_frame.payload[0], rx_frame.rssi_dbm, (double)((float)rx_frame.snr_db_quarter / 4.0f));
         }
 
         /* Periodic channel RSSI sampling (every 30 seconds, matching heartbeat cadence) */

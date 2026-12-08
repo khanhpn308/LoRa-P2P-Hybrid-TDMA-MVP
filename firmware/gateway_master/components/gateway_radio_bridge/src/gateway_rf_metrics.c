@@ -114,26 +114,21 @@ uint64_t gateway_rf_metrics_next_seq(void)
     return seq;
 }
 
-esp_err_t gateway_rf_metrics_record_and_publish_node(uint8_t node_id,
-                                                    uint8_t channel_idx,
-                                                    int16_t rssi_dbm,
-                                                    int8_t snr_db_quarter,
-                                                    uint64_t rx_monotonic_us,
-                                                    const char *source,
-                                                    bool is_mic_verified,
-                                                    uint64_t *out_sample_seq)
+esp_err_t gateway_rf_metrics_record_and_publish_node_with_seq(uint8_t node_id,
+                                                              uint8_t channel_idx,
+                                                              int16_t rssi_dbm,
+                                                              int8_t snr_db_quarter,
+                                                              uint64_t rx_monotonic_us,
+                                                              const char *source,
+                                                              bool is_mic_verified,
+                                                              uint64_t sample_seq)
 {
-    if (source == NULL || channel_idx >= GATEWAY_RF_METRICS_MAX_CHANNELS) {
+    if (source == NULL || channel_idx >= GATEWAY_RF_METRICS_MAX_CHANNELS || sample_seq == 0U) {
         return ESP_ERR_INVALID_ARG;
     }
     if (s_gateway_epoch[0] == '\0') {
         ESP_LOGE(TAG, "RF Metrics not initialized with valid epoch");
         return ESP_ERR_INVALID_STATE;
-    }
-
-    uint64_t seq = gateway_rf_metrics_next_seq();
-    if (out_sample_seq != NULL) {
-        *out_sample_seq = seq;
     }
 
     const char *validation_str = is_mic_verified ? "VERIFIED" : "UNVERIFIED";
@@ -149,7 +144,7 @@ esp_err_t gateway_rf_metrics_record_and_publish_node(uint8_t node_id,
         entry->channel_idx = channel_idx;
         entry->rssi_dbm = rssi_dbm;
         entry->snr_db_quarter = snr_db_quarter;
-        entry->sample_seq = seq;
+        entry->sample_seq = sample_seq;
         entry->rx_monotonic_us = rx_monotonic_us;
         strncpy(entry->source, source, sizeof(entry->source) - 1);
         entry->source[sizeof(entry->source) - 1] = '\0';
@@ -186,7 +181,7 @@ esp_err_t gateway_rf_metrics_record_and_publish_node(uint8_t node_id,
         "\"auth_provenance\":\"%s\"}",
         s_gateway_id,
         s_gateway_epoch,
-        seq,
+        sample_seq,
         rx_monotonic_us,
         age_ms,
         channel_idx,
@@ -211,6 +206,38 @@ esp_err_t gateway_rf_metrics_record_and_publish_node(uint8_t node_id,
     ESP_LOGD(TAG, "[RF METRICS] Published NODE_UPLINK: Node=%u RSSI=%d dBm SNR=%.2f dB (%s)",
              node_id, rssi_dbm, (double)snr_db, auth_prov_str);
     return ESP_OK;
+}
+
+esp_err_t gateway_rf_metrics_record_and_publish_node(uint8_t node_id,
+                                                    uint8_t channel_idx,
+                                                    int16_t rssi_dbm,
+                                                    int8_t snr_db_quarter,
+                                                    uint64_t rx_monotonic_us,
+                                                    const char *source,
+                                                    bool is_mic_verified,
+                                                    uint64_t *out_sample_seq)
+{
+    if (source == NULL || channel_idx >= GATEWAY_RF_METRICS_MAX_CHANNELS) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (s_gateway_epoch[0] == '\0') {
+        ESP_LOGE(TAG, "RF Metrics not initialized with valid epoch");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    uint64_t seq = gateway_rf_metrics_next_seq();
+    if (out_sample_seq != NULL) {
+        *out_sample_seq = seq;
+    }
+
+    return gateway_rf_metrics_record_and_publish_node_with_seq(node_id,
+                                                               channel_idx,
+                                                               rssi_dbm,
+                                                               snr_db_quarter,
+                                                               rx_monotonic_us,
+                                                               source,
+                                                               is_mic_verified,
+                                                               seq);
 }
 
 esp_err_t gateway_rf_metrics_format_alert_block(char *buf,

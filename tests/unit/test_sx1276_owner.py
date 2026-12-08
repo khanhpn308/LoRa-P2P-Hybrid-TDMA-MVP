@@ -54,6 +54,11 @@ typedef void (*TaskFunction_t)(void *);
 #pragma once
 #include "freertos/FreeRTOS.h"
 
+typedef enum {
+    eNoAction = 0,
+    eSetBits,
+} eNotifyAction;
+
 BaseType_t xTaskCreatePinnedToCore(TaskFunction_t pvTaskCode,
                                    const char *pcName,
                                    uint32_t usStackDepth,
@@ -63,9 +68,19 @@ BaseType_t xTaskCreatePinnedToCore(TaskFunction_t pvTaskCode,
                                    BaseType_t xCoreID);
 void vTaskDelete(TaskHandle_t xTaskToDelete);
 TaskHandle_t xTaskGetCurrentTaskHandle(void);
+TickType_t xTaskGetTickCount(void);
 BaseType_t xTaskNotifyGive(TaskHandle_t xTaskToNotify);
 void vTaskNotifyGiveFromISR(TaskHandle_t xTaskToNotify, BaseType_t *pxHigherPriorityTaskWoken);
 uint32_t ulTaskNotifyTake(BaseType_t xClearCountOnExit, TickType_t xTicksToWait);
+BaseType_t xTaskNotify(TaskHandle_t xTaskToNotify, uint32_t ulValue, eNotifyAction eAction);
+BaseType_t xTaskNotifyFromISR(TaskHandle_t xTaskToNotify,
+                              uint32_t ulValue,
+                              eNotifyAction eAction,
+                              BaseType_t *pxHigherPriorityTaskWoken);
+BaseType_t xTaskNotifyWait(uint32_t ulBitsToClearOnEntry,
+                           uint32_t ulBitsToClearOnExit,
+                           uint32_t *pulNotificationValue,
+                           TickType_t xTicksToWait);
 """,
     "freertos/queue.h": """\
 #pragma once
@@ -220,17 +235,22 @@ class TestSx1276OwnerUnit(unittest.TestCase):
                 "Running test_reinit_after_wake_serialized_in_owner_task ... PASSED",
                 "Running test_reinit_after_wake_failure_paths_fail_closed ... PASSED",
                 "Running test_apply_register_plan_spi_failure_from_rxcont_clears_mode_and_recovers_rx ... PASSED",
+                "Running test_tx_pre_rx_drain_captures_rxdone_packet_and_completes_tx ... PASSED",
+                "Running test_tx_pre_rx_drain_spi_read_failure_fails_closed_and_recovers_rx ... PASSED",
+                "Running test_tx_pre_rx_drain_rx_errors_and_full_queue_do_not_cancel_tx ... PASSED",
+                "Running test_event_driven_dio0_and_cmd_wakeups_zero_poll_latency ... PASSED",
+                "Running test_tx_concurrent_cmd_notify_does_not_abort_or_falsely_complete_tx ... PASSED",
             )
             for line in expected_lines:
                 self.assertIn(line, res.stdout)
             return res.stdout
 
     def test_compile_and_run_sx1276_owner_unit_tests(self):
-        """Compile and run all 10 sx1276_owner + sx1276_driver C unit test scenarios under strict C11."""
+        """Compile and run all 15 sx1276_owner + sx1276_driver C unit test scenarios under strict C11."""
         self._compile_and_run_owner_tests()
 
     def test_compile_and_run_sx1276_owner_unit_tests_ndebug(self):
-        """Verify all 10 C unit test scenarios compile and pass with -DNDEBUG (C-010)."""
+        """Verify all 15 C unit test scenarios compile and pass with -DNDEBUG (C-010)."""
         self._compile_and_run_owner_tests(extra_cflags=("-DNDEBUG",))
 
 

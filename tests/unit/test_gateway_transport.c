@@ -649,6 +649,124 @@ static void test_handshake_done_packet_and_heartbeat_publish(void)
     printf("  [PASS] test_handshake_done_packet_and_heartbeat_publish\n");
 }
 
+static void test_outbound_queue_capacity_and_priority_headroom_reservation(void)
+{
+    printf("  Testing outbound queue capacity (32) and high-priority headroom reservation (8)...\n");
+
+    assert(GATEWAY_TRANSPORT_QUEUE_CAPACITY == 32U);
+    assert(GATEWAY_TRANSPORT_HIGH_PRIO_RESERVE == 8U);
+
+    assert(gateway_transport_deinit() == ESP_OK);
+
+    gateway_transport_config_t cfg = {
+        .gateway_id = "gw-a",
+        .wifi_ssid = "test-ssid",
+        .wifi_password = "test-password",
+        .wifi_max_retry = 5,
+        .broker_uri = "mqtts://192.168.1.50:8883",
+        .broker_ca_cert = k_test_ca_pem,
+        .client_cert = k_test_client_cert_pem,
+        .client_key = k_test_client_key_pem,
+        .disable_auto_connect = true,
+    };
+    assert(gateway_transport_init(&cfg) == ESP_OK);
+    assert(gateway_transport_test_get_host_queue_depth() == 0U);
+    assert(gateway_transport_get_dropped_events() == 0U);
+
+    const uint8_t json_payload[] = "{\"k\":\"v\"}";
+    const size_t json_len = strlen((const char *)json_payload);
+
+    const gateway_heartbeat_pkt_t gw_hb = {
+        .type = HEARTBEAT_TYPE_GATEWAY,
+        .flags = 0x03U,
+        .wifi_rssi = -60,
+        .reserved = 0U,
+        .uptime_s = 123U,
+        .free_heap_bytes = 65536U,
+        .rx_events_count = 10U,
+    };
+    const gateway_nodes_bitmap_pkt_t nodes_hb = {
+        .type = HEARTBEAT_TYPE_NODES_BITMAP,
+        .node_count = 32U,
+        .bitmap = {0x01U, 0x00U, 0x00U, 0x00U},
+        .timestamp = 456U,
+    };
+    const gateway_handshake_done_pkt_t hs_done = {
+        .type = HEARTBEAT_TYPE_HANDSHAKE_DONE,
+        .node_id = 7U,
+    };
+    const uint8_t wrong_len_hs_done[3] = {HEARTBEAT_TYPE_HANDSHAKE_DONE, 7U, 0U};
+
+    /* Fill 25 slots with low-priority messages:
+     * At depth 0..24, free_slots is 32..8 (>= 8 reserve) -> all 25 accepted.
+     * After 25th enqueue, depth == 25 and free_slots == 7 (< 8 reserve). */
+    for (uint32_t i = 0U; i < 25U; i++) {
+        assert(gateway_transport_publish_rf_metrics(json_payload, json_len) == ESP_OK);
+    }
+    assert(gateway_transport_test_get_host_queue_depth() == 25U);
+    assert(gateway_transport_get_dropped_events() == 0U);
+
+    /* With free_slots == 7 (< 8), ALL low-priority types are shed early with ESP_ERR_NO_MEM */
+    uint32_t drops = gateway_transport_get_dropped_events();
+    assert(gateway_transport_publish_rf_metrics(json_payload, json_len) == ESP_ERR_NO_MEM);
+    assert(gateway_transport_get_dropped_events() == ++drops);
+
+    assert(gateway_transport_publish_heartbeat((const uint8_t *)&gw_hb, sizeof(gw_hb)) == ESP_ERR_NO_MEM);
+    assert(gateway_transport_get_dropped_events() == ++drops);
+
+    assert(gateway_transport_publish_heartbeat((const uint8_t *)&nodes_hb, sizeof(nodes_hb)) == ESP_ERR_NO_MEM);
+    assert(gateway_transport_get_dropped_events() == ++drops);
+
+    assert(gateway_transport_publish_schedule_ack(json_payload, json_len) == ESP_ERR_NO_MEM);
+    assert(gateway_transport_get_dropped_events() == ++drops);
+
+    /* Non-2-byte payload starting with 0x03 is NOT treated as high-priority handshake_done */
+    assert(gateway_transport_publish_heartbeat(wrong_len_hs_done, sizeof(wrong_len_hs_done)) == ESP_ERR_NO_MEM);
+    assert(gateway_transport_get_dropped_events() == ++drops);
+    assert(gateway_transport_test_get_host_queue_depth() == 25U);
+
+    /* High-priority types are accepted throughout the remaining 7 slots (depth 25 -> 32) */
+    assert(gateway_transport_publish_event(json_payload, json_len) == ESP_OK);            /* depth 26 */
+    assert(gateway_transport_publish_join_relay(json_payload, json_len) == ESP_OK);       /* depth 27 */
+    assert(gateway_transport_publish_session_key_ack(json_payload, json_len) == ESP_OK);  /* depth 28 */
+    assert(gateway_transport_publish_status(json_payload, json_len) == ESP_OK);           /* depth 29 */
+    assert(gateway_transport_publish_heartbeat((const uint8_t *)&hs_done, sizeof(hs_done)) == ESP_OK); /* depth 30 */
+    assert(gateway_transport_publish_event(json_payload, json_len) == ESP_OK);            /* depth 31 */
+    assert(gateway_transport_publish_event(json_payload, json_len) == ESP_OK);            /* depth 32 (full) */
+    assert(gateway_transport_test_get_host_queue_depth() == 32U);
+    assert(gateway_transport_get_dropped_events() == drops);
+
+    /* At capacity 32 (free_slots == 0), high-priority messages also fail with ESP_ERR_NO_MEM */
+    assert(gateway_transport_publish_event(json_payload, json_len) == ESP_ERR_NO_MEM);
+    assert(gateway_transport_get_dropped_events() == ++drops);
+    assert(gateway_transport_publish_heartbeat((const uint8_t *)&hs_done, sizeof(hs_done)) == ESP_ERR_NO_MEM);
+    assert(gateway_transport_get_dropped_events() == ++drops);
+    assert(gateway_transport_test_get_host_queue_depth() == 32U);
+
+    /* Drain 7 items -> depth == 25 (free_slots == 7 < 8): low-prio STILL shed, high-prio accepted */
+    assert(gateway_transport_test_drain_host_queue(7U) == 7U);
+    assert(gateway_transport_test_get_host_queue_depth() == 25U);
+    assert(gateway_transport_publish_rf_metrics(json_payload, json_len) == ESP_ERR_NO_MEM);
+    assert(gateway_transport_get_dropped_events() == ++drops);
+
+    /* Drain 1 more item -> depth == 24 (free_slots == 8 >= 8): low-prio acceptance resumes */
+    assert(gateway_transport_test_drain_host_queue(1U) == 1U);
+    assert(gateway_transport_test_get_host_queue_depth() == 24U);
+    assert(gateway_transport_publish_rf_metrics(json_payload, json_len) == ESP_OK);
+    assert(gateway_transport_test_get_host_queue_depth() == 25U);
+    assert(gateway_transport_get_dropped_events() == drops);
+
+    /* Drain 2 items -> depth == 23 (free_slots == 9): periodic heartbeat and schedule_ack succeed */
+    assert(gateway_transport_test_drain_host_queue(2U) == 2U);
+    assert(gateway_transport_publish_heartbeat((const uint8_t *)&gw_hb, sizeof(gw_hb)) == ESP_OK);
+    assert(gateway_transport_publish_schedule_ack(json_payload, json_len) == ESP_OK);
+    assert(gateway_transport_test_get_host_queue_depth() == 25U);
+
+    assert(gateway_transport_deinit() == ESP_OK);
+    assert(gateway_transport_test_get_host_queue_depth() == 0U);
+    printf("  [PASS] test_outbound_queue_capacity_and_priority_headroom_reservation\n");
+}
+
 int main(void)
 {
     printf("Running Gateway Transport Unit Tests (ESP-IDF v6.1 / WiFi Station & MQTT 5.0 mTLS)...\n");
@@ -665,6 +783,7 @@ int main(void)
     test_mqtt_mtls_fail_closed();
     test_nvs_tls_cert_loading();
     test_handshake_done_packet_and_heartbeat_publish();
+    test_outbound_queue_capacity_and_priority_headroom_reservation();
 
     printf("ALL Gateway Transport Unit Tests PASSED successfully.\n");
     return 0;
