@@ -109,18 +109,21 @@ menu "Sensor Node Configuration"
                 when ACK is lost or invalid before sleeping (default: 3).
 
         config NODE_ARQ_BACKOFF_MIN_MS
-            int "ARQ Minimum Random Backoff in ms"
-            default 50
-            range 10 1000
-            help
-                Minimum random backoff time in milliseconds before retransmission attempt.
-
-        config NODE_ARQ_BACKOFF_MAX_MS
-            int "ARQ Maximum Random Backoff in ms"
+            int "ARQ Minimum Exponential Backoff in ms"
             default 200
             range 10 5000
             help
-                Maximum random backoff time in milliseconds before retransmission attempt.
+                Minimum random backoff delay in milliseconds before an ARQ retransmission
+                attempt (default: 200 ms). Contention window span grows exponentially as
+                min(MAX - MIN, MIN * 2^(retry - 1)).
+
+        config NODE_ARQ_BACKOFF_MAX_MS
+            int "ARQ Maximum Exponential Backoff Ceiling in ms"
+            default 1600
+            range 10 10000
+            help
+                Maximum random backoff ceiling in milliseconds before an ARQ retransmission
+                attempt (default: 1600 ms).
     endmenu
 
     menu "OTA V2 Join Configuration"

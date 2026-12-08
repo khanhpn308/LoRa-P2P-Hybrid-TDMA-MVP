@@ -10,6 +10,12 @@
 extern "C" {
 #endif
 
+/** @brief Bounded ACK reception window duration in milliseconds after UP_EVENT TxDone. */
+#define NODE_EVENT_ACK_RX_WINDOW_MS       (800U)
+
+/** @brief Maximum foreign/invalid RF frames ignored within a single ACK RX window (ERR-002). */
+#define NODE_EVENT_ACK_MAX_IGNORED_FRAMES (16U)
+
 /**
  * @brief Node MAC Configuration structure for Pure CAD CSMA/CA.
  */

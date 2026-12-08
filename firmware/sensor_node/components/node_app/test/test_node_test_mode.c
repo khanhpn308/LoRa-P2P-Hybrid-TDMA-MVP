@@ -500,6 +500,111 @@ static int test_trigger_lifecycle_100_events_idle_and_retrigger(void)
     return 0;
 }
 
+static int test_initial_phase_offset_node_separation_and_bounds(void)
+{
+    ASSERT_EQUAL_U32(193U, NODE_TEST_MODE_PHASE_STRIDE_MS);
+    ASSERT_EQUAL_U32(47U, NODE_TEST_MODE_INITIAL_JITTER_MAX_MS);
+
+    /* Exact deterministic base offsets for nodes 1..5 when jitter_random == 0 */
+    const uint32_t expected_base_1_to_5[5] = { 193U, 386U, 79U, 272U, 465U };
+    for (uint8_t id = 1U; id <= 5U; id++) {
+        ASSERT_EQUAL_U32(expected_base_1_to_5[id - 1U],
+                         node_test_mode_calculate_initial_phase_offset_ms(id, 0U));
+    }
+
+    /* Even with arbitrary jitter in [0..47] ms, nodes 1..5 never collide on the same phase */
+    for (uint8_t a = 1U; a <= 5U; a++) {
+        for (uint8_t b = (uint8_t)(a + 1U); b <= 5U; b++) {
+            uint32_t min_a = node_test_mode_calculate_initial_phase_offset_ms(a, 0U);
+            uint32_t max_a = node_test_mode_calculate_initial_phase_offset_ms(a, 47U);
+            uint32_t min_b = node_test_mode_calculate_initial_phase_offset_ms(b, 0U);
+            uint32_t max_b = node_test_mode_calculate_initial_phase_offset_ms(b, 47U);
+            ASSERT_TRUE(max_a < min_b || max_b < min_a);
+        }
+    }
+
+    /* Because gcd(193, 500) == 1, all valid node_ids 1..254 get 254 unique base phases in [0..499] ms */
+    bool seen_phase[NODE_TEST_MODE_TIMER_STEP_MS];
+    memset(seen_phase, 0, sizeof(seen_phase));
+    for (uint32_t id = 1U; id <= 254U; id++) {
+        uint32_t base_phase = node_test_mode_calculate_initial_phase_offset_ms((uint8_t)id, 0U);
+        ASSERT_TRUE(base_phase < NODE_TEST_MODE_TIMER_STEP_MS);
+        ASSERT_TRUE(!seen_phase[base_phase]);
+        seen_phase[base_phase] = true;
+    }
+
+    /* Jitter boundary sweep and UINT32_MAX overflow safety */
+    for (uint32_t r = 0U; r <= 200U; r++) {
+        uint32_t off0 = node_test_mode_calculate_initial_phase_offset_ms(0U, r);
+        ASSERT_TRUE(off0 <= NODE_TEST_MODE_INITIAL_JITTER_MAX_MS);
+        ASSERT_EQUAL_U32(r % (NODE_TEST_MODE_INITIAL_JITTER_MAX_MS + 1U), off0);
+
+        uint32_t off254 = node_test_mode_calculate_initial_phase_offset_ms(254U, r);
+        ASSERT_TRUE(off254 <= (NODE_TEST_MODE_TIMER_STEP_MS - 1U + NODE_TEST_MODE_INITIAL_JITTER_MAX_MS));
+    }
+
+    uint32_t max_off = node_test_mode_calculate_initial_phase_offset_ms(255U, UINT32_MAX);
+    ASSERT_TRUE(max_off <= 546U);
+
+    return 0;
+}
+
+static int test_start_with_phase_offset_and_subsequent_500ms_grid(void)
+{
+    node_event_fifo_t fifo;
+    ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_init(&fifo, 2U, 10U));
+    uint32_t stale_ref = 0U;
+    ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_push(&fifo, 50U, 0x01U, 12, &stale_ref));
+
+    node_test_mode_state_t state;
+    uint32_t first_timer_ms = 0U;
+
+    /* NULL argument guards */
+    ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG,
+                     node_test_mode_start_with_phase_offset(NULL, &fifo, 1U, 0U, 0U, &first_timer_ms));
+    ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG,
+                     node_test_mode_start_with_phase_offset(&state, &fifo, 1U, 0U, 0U, NULL));
+
+    /* Start node_id=2 (base phase 386 ms), timer_random=2 (base 2000 ms), jitter_random=15 (+15 ms) => 2401 ms */
+    ASSERT_EQUAL_INT(ESP_OK,
+                     node_test_mode_start_with_phase_offset(&state, &fifo, 2U, 2U, 15U, &first_timer_ms));
+    ASSERT_EQUAL_U32(2000U + 386U + 15U, first_timer_ms);
+    ASSERT_TRUE(state.test_active);
+    ASSERT_TRUE(!state.test_finished);
+    ASSERT_EQUAL_INT(0, (int)node_event_fifo_get_pending_count(&fifo));
+    ASSERT_EQUAL_U32(2U, node_event_fifo_get_dropped_count(&fifo));
+    ASSERT_EQUAL_U32(11U, fifo.next_event_ref);
+
+    /* Verify all 100 events preserve the [1000..5000] ms step 500 ms interval after the staggered start */
+    node_test_mode_next_action_t action;
+    for (uint32_t i = 1U; i <= NODE_TEST_MODE_TARGET_EVENTS; i++) {
+        uint32_t ref = 0U;
+        ASSERT_EQUAL_INT(ESP_OK, node_test_mode_prepare_event(&state, &fifo, 4000U + i, &ref));
+        ASSERT_EQUAL_INT(ESP_OK, node_event_fifo_ack(&fifo, ref));
+        node_event_tx_result_t ack = {
+            .event_acked = true,
+            .outcome = NODE_EVENT_TX_OUTCOME_ACKED,
+            .tx_attempts = 1U,
+            .cad_attempts = 1U,
+        };
+        ASSERT_EQUAL_INT(ESP_OK, node_test_mode_complete_cycle(&state, &ack, i * 13U, &action));
+        if (i < NODE_TEST_MODE_TARGET_EVENTS) {
+            ASSERT_TRUE(!action.end_test);
+            ASSERT_TRUE(action.enable_timer_wakeup);
+            ASSERT_TRUE(action.next_timer_ms >= NODE_TEST_MODE_TIMER_MIN_MS &&
+                        action.next_timer_ms <= NODE_TEST_MODE_TIMER_MAX_MS);
+            ASSERT_EQUAL_U32(0U,
+                             (action.next_timer_ms - NODE_TEST_MODE_TIMER_MIN_MS) % NODE_TEST_MODE_TIMER_STEP_MS);
+        } else {
+            ASSERT_TRUE(action.end_test);
+            ASSERT_TRUE(!action.enable_timer_wakeup);
+            ASSERT_EQUAL_U32(0U, action.next_timer_ms);
+        }
+    }
+
+    return 0;
+}
+
 int main(void)
 {
     int failures = 0;
@@ -517,6 +622,8 @@ int main(void)
     TEST_RUN(test_trigger_frame_rejects_wrong_lengths);
     TEST_RUN(test_trigger_frame_exhaustive_single_byte_sweep);
     TEST_RUN(test_trigger_lifecycle_100_events_idle_and_retrigger);
+    TEST_RUN(test_initial_phase_offset_node_separation_and_bounds);
+    TEST_RUN(test_start_with_phase_offset_and_subsequent_500ms_grid);
 
     printf("\nTest summary: %s (%d failures)\n", failures == 0 ? "ALL PASSED" : "FAILED", failures);
     return failures;

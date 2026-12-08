@@ -22,9 +22,11 @@ extern "C" {
 #define NODE_TEST_MODE_TARGET_EVENTS    (100U)  /**< Total UP_EVENT transmissions per test run */
 #define NODE_TEST_MODE_TIMER_MIN_MS     (1000U) /**< Minimum inter-event Deep-Sleep timer (ms) */
 #define NODE_TEST_MODE_TIMER_MAX_MS     (5000U) /**< Maximum inter-event Deep-Sleep timer (ms) */
-#define NODE_TEST_MODE_TIMER_STEP_MS    (500U)  /**< Discrete timer step size (ms) */
-#define NODE_TEST_MODE_TIMER_STEP_COUNT (9U)    /**< 9 steps: 1000, 1500, ..., 5000 ms */
-#define NODE_TEST_MODE_EVENT_CODE       (0x01U) /**< UP_EVENT event_code for test mode */
+#define NODE_TEST_MODE_TIMER_STEP_MS          (500U)  /**< Discrete timer step size (ms) */
+#define NODE_TEST_MODE_TIMER_STEP_COUNT       (9U)    /**< 9 steps: 1000, 1500, ..., 5000 ms */
+#define NODE_TEST_MODE_PHASE_STRIDE_MS        (193U)  /**< Per-node phase stride coprime to 500 ms */
+#define NODE_TEST_MODE_INITIAL_JITTER_MAX_MS  (47U)   /**< Max random initial phase jitter (ms) */
+#define NODE_TEST_MODE_EVENT_CODE             (0x01U) /**< UP_EVENT event_code for test mode */
 
 /**
  * @brief Persistent RTC-resident state for automated 100-event lab test mode.
@@ -85,6 +87,21 @@ uint32_t node_test_mode_calculate_next_timer_ms(uint32_t random_value);
 esp_err_t node_test_mode_reset_idle(node_test_mode_state_t *state);
 
 /**
+ * @brief Compute deterministic per-node initial phase offset plus bounded random jitter in ms.
+ *
+ * Pure, stateless calculation (task-context safe, no I/O, no heap allocation).
+ * Computes (((uint32_t)node_id * NODE_TEST_MODE_PHASE_STRIDE_MS) % NODE_TEST_MODE_TIMER_STEP_MS)
+ * + (jitter_random % (NODE_TEST_MODE_INITIAL_JITTER_MAX_MS + 1U)).
+ * Because gcd(193, 500) == 1, every valid node_id in 1..254 receives a distinct base phase
+ * in [0..499] ms, breaking synchronous wake collisions after a broadcast 0x53 trigger.
+ *
+ * @param[in] node_id       Assigned 1-byte network Node ID (0..255).
+ * @param[in] jitter_random Caller-supplied 32-bit uniform random value for [0..47] ms jitter.
+ * @return uint32_t Initial phase offset in milliseconds within [0..546] ms.
+ */
+uint32_t node_test_mode_calculate_initial_phase_offset_ms(uint8_t node_id, uint32_t jitter_random);
+
+/**
  * @brief Start a fresh 100-event lab test run and compute the initial timer wakeup interval.
  *
  * Resets all counters, sets test_active = true and test_finished = false, clears stale
@@ -101,6 +118,29 @@ esp_err_t node_test_mode_start(node_test_mode_state_t *state,
                                node_event_fifo_t *fifo,
                                uint32_t random_value,
                                uint32_t *out_timer_ms);
+
+/**
+ * @brief Start a fresh 100-event lab test run with per-node initial phase de-synchronization.
+ *
+ * Performs the full initialization of node_test_mode_start() and adds
+ * node_test_mode_calculate_initial_phase_offset_ms(node_id, jitter_random) to the initial
+ * timer interval so multiple nodes triggered simultaneously by broadcast DOWN_TEST_MODE (0x53)
+ * wake on staggered sub-500 ms phases while subsequent cycles step by [1000..5000] ms (step 500 ms).
+ *
+ * @param[in,out] state         Pointer to test mode state (non-NULL).
+ * @param[in,out] fifo          Optional pointer to persistent event FIFO (may be NULL).
+ * @param[in]     node_id       Assigned 1-byte network Node ID.
+ * @param[in]     timer_random  32-bit random seed for base [1000..5000] ms step-500 timer.
+ * @param[in]     jitter_random 32-bit random seed for [0..47] ms initial phase jitter.
+ * @param[out]    out_timer_ms  Initial Deep-Sleep timer wakeup interval in ms ([1000..5546], non-NULL).
+ * @return ESP_OK on success, ESP_ERR_INVALID_ARG if state or out_timer_ms is NULL.
+ */
+esp_err_t node_test_mode_start_with_phase_offset(node_test_mode_state_t *state,
+                                                 node_event_fifo_t *fifo,
+                                                 uint8_t node_id,
+                                                 uint32_t timer_random,
+                                                 uint32_t jitter_random,
+                                                 uint32_t *out_timer_ms);
 
 /**
  * @brief Check whether another test-mode event cycle should execute.
