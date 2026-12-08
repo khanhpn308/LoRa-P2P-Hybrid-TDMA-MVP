@@ -23,6 +23,7 @@
 #include "gateway_downlink.h"
 #include "gateway_liveness.h"
 #include "gateway_radio_bridge.h"
+#include "power_led.h"
 
 static const char *TAG = "gateway_master";
 
@@ -72,9 +73,34 @@ const char *gateway_app_get_boot_epoch(void)
     return s_gateway_boot_epoch;
 }
 
+static void gateway_init_power_led(void)
+{
+    power_led_config_t led_cfg;
+    esp_err_t err = power_led_get_default_config(&led_cfg);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Power LED default config failed: %s (non-fatal)", esp_err_to_name(err));
+        return;
+    }
+
+    err = power_led_init(&led_cfg);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Power LED init failed on GPIO %d: %s (non-fatal)",
+                 (int)led_cfg.gpio_num, esp_err_to_name(err));
+        return;
+    }
+
+    err = power_led_on();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Power LED turn-on failed on GPIO %d: %s (non-fatal)",
+                 (int)led_cfg.gpio_num, esp_err_to_name(err));
+    }
+}
+
 esp_err_t gateway_app_init(void)
 {
     ESP_LOGI(TAG, "Starting Gateway Master (ESP-IDF v6.1 / SX1276 MVP Continuous RX)");
+
+    gateway_init_power_led();
 
     /* Initialize unique boot epoch UUID once at initialization */
     gateway_app_init_boot_epoch();

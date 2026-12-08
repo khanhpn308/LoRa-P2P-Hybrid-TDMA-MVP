@@ -15,4 +15,5 @@ idf_component_register(
         nvs_flash
         mbedtls
         node_ui
+        power_led
 )

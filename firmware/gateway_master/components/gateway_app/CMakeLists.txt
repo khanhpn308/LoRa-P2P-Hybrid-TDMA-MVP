@@ -16,6 +16,7 @@ idf_component_register(
         nvs_flash
         esp_timer
         mbedtls
+        power_led
 )
 
 set(_gw_secrets_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../secrets")

@@ -25,6 +25,7 @@
 #include "node_arq.h"
 #include "node_event_tx.h"
 #include "node_test_mode.h"
+#include "power_led.h"
 #include "sdkconfig.h"
 
 static const char *TAG = "sensor_node";
@@ -69,6 +70,61 @@ static bool is_all_zeros(const uint8_t *buf, size_t len)
     return true;
 }
 
+static void node_init_power_led(void)
+{
+    power_led_config_t led_cfg;
+    esp_err_t err = power_led_get_default_config(&led_cfg);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Power LED default config failed: %s (non-fatal)", esp_err_to_name(err));
+        return;
+    }
+
+    size_t idx = 0U;
+#ifdef CONFIG_NODE_BUTTON_GPIO
+    if (idx < POWER_LED_MAX_EXCLUDED_PINS) {
+        led_cfg.excluded_pins[idx++] = (gpio_num_t)CONFIG_NODE_BUTTON_GPIO;
+    }
+#endif
+#if defined(CONFIG_OLED_SSD1306_ENABLE) && CONFIG_OLED_SSD1306_ENABLE
+    if (idx < POWER_LED_MAX_EXCLUDED_PINS) {
+        led_cfg.excluded_pins[idx++] = (gpio_num_t)CONFIG_OLED_SSD1306_I2C_SDA_GPIO;
+    }
+    if (idx < POWER_LED_MAX_EXCLUDED_PINS) {
+        led_cfg.excluded_pins[idx++] = (gpio_num_t)CONFIG_OLED_SSD1306_I2C_SCL_GPIO;
+    }
+#endif
+#if defined(CONFIG_NODE_ACK_LED_ENABLE) && CONFIG_NODE_ACK_LED_ENABLE
+    if (idx < POWER_LED_MAX_EXCLUDED_PINS) {
+        led_cfg.excluded_pins[idx++] = (gpio_num_t)CONFIG_NODE_ACK_LED_GPIO;
+    }
+#endif
+    led_cfg.excluded_pin_count = idx;
+
+    err = power_led_init(&led_cfg);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Power LED init failed on GPIO %d: %s (non-fatal)",
+                 (int)led_cfg.gpio_num, esp_err_to_name(err));
+        return;
+    }
+
+    err = power_led_on();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Power LED turn-on failed on GPIO %d: %s (non-fatal)",
+                 (int)led_cfg.gpio_num, esp_err_to_name(err));
+    }
+}
+
+static void node_enter_deep_sleep(void)
+{
+    esp_err_t led_err = power_led_off();
+    if ((led_err != ESP_OK) && (led_err != ESP_ERR_INVALID_STATE)) {
+        ESP_LOGW(TAG, "Power LED turn-off failed before sleep: %s (non-fatal)",
+                 esp_err_to_name(led_err));
+    }
+    esp_deep_sleep_start();
+    vTaskSuspend(NULL);
+}
+
 #if !(defined(CONFIG_NODE_TEST_MODE) && CONFIG_NODE_TEST_MODE)
 static void node_handle_revoke_and_sleep(button_driver_t *btn_driver)
 {
@@ -97,8 +153,7 @@ static void node_handle_revoke_and_sleep(button_driver_t *btn_driver)
 
     ESP_LOGI(TAG, "Revoked: Entering Deep-Sleep mode. Press button on GPIO %d to request new join...",
              CONFIG_NODE_BUTTON_GPIO);
-    esp_deep_sleep_start();
-    vTaskSuspend(NULL);
+    node_enter_deep_sleep();
 }
 #else
 /**
@@ -209,8 +264,7 @@ static void node_test_mode_wait_rf_trigger_and_sleep(bool *radio_initialized, ui
 
                 ESP_LOGI(TAG, "[TEST MODE] Started 100-event test via RF trigger (Node #%u). First timer wakeup in %" PRIu32 " ms.",
                          (unsigned int)node_id, next_timer_ms);
-                esp_deep_sleep_start();
-                vTaskSuspend(NULL);
+                node_enter_deep_sleep();
                 return;
             }
 
@@ -245,6 +299,8 @@ void node_app_run(void)
     s_boot_count++;
     ESP_LOGI(TAG, "==================================================");
     ESP_LOGI(TAG, "Starting Sensor Node Boot #%" PRIu32 " (ESP-IDF v6.1 / HW-001 Pure CAD CSMA)", s_boot_count);
+
+    node_init_power_led();
 
     bool radio_initialized = false;
 
@@ -422,8 +478,7 @@ void node_app_run(void)
                 (void)button_driver_arm_sleep(&s_btn_driver);
             }
             (void)node_ui_show_unjoined();
-            esp_deep_sleep_start();
-            vTaskSuspend(NULL);
+            node_enter_deep_sleep();
             return;
         }
 
@@ -436,8 +491,7 @@ void node_app_run(void)
             if (s_btn_driver.is_initialized) {
                 (void)button_driver_arm_sleep(&s_btn_driver);
             }
-            esp_deep_sleep_start();
-            vTaskSuspend(NULL);
+            node_enter_deep_sleep();
             return;
         }
 
@@ -453,8 +507,7 @@ void node_app_run(void)
             if (s_btn_driver.is_initialized) {
                 (void)button_driver_arm_sleep(&s_btn_driver);
             }
-            esp_deep_sleep_start();
-            vTaskSuspend(NULL);
+            node_enter_deep_sleep();
             return;
         }
 #else
@@ -525,8 +578,7 @@ void node_app_run(void)
 #else
                 ESP_LOGI(TAG, "Node is JOINED. Entering Deep-Sleep mode. Press button on GPIO %d to wake up...", CONFIG_NODE_BUTTON_GPIO);
 #endif
-                esp_deep_sleep_start();
-                vTaskSuspend(NULL);
+                node_enter_deep_sleep();
                 return;
 #endif
             } else if (node_v2_join_is_rejected(&s_join_ctx)) {
@@ -543,8 +595,7 @@ void node_app_run(void)
                     (void)button_driver_arm_sleep(&s_btn_driver);
                 }
                 (void)node_ui_show_unjoined();
-                esp_deep_sleep_start();
-                vTaskSuspend(NULL);
+                node_enter_deep_sleep();
                 return;
             } else {
                 ESP_LOGW(TAG, "[JOIN ATTEMPT FAILED] %s (State: %s). Entering Deep-Sleep ready for next button press.",
@@ -558,8 +609,7 @@ void node_app_run(void)
                     (void)button_driver_arm_sleep(&s_btn_driver);
                 }
                 (void)node_ui_show_unjoined();
-                esp_deep_sleep_start();
-                vTaskSuspend(NULL);
+                node_enter_deep_sleep();
                 return;
             }
         }
@@ -592,8 +642,7 @@ void node_app_run(void)
                     vTaskSuspend(NULL);
                     return;
                 }
-                esp_deep_sleep_start();
-                vTaskSuspend(NULL);
+                node_enter_deep_sleep();
                 return;
             }
 
@@ -715,8 +764,7 @@ void node_app_run(void)
                     vTaskSuspend(NULL);
                     return;
                 }
-                esp_deep_sleep_start();
-                vTaskSuspend(NULL);
+                node_enter_deep_sleep();
                 return;
             } else {
                 (void)node_test_mode_reset_idle(&s_test_state);
@@ -878,6 +926,6 @@ void node_app_run(void)
     }
     ESP_LOGI(TAG, "==================================================");
 
-    esp_deep_sleep_start();
+    node_enter_deep_sleep();
 #endif
 }
