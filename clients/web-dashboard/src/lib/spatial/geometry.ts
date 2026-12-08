@@ -555,3 +555,62 @@ export function polygonCentroid(vertices: readonly NormalizedPoint[]): Normalize
     y_norm: sumY / vertices.length,
   };
 }
+
+function clamp01(value: number): number {
+  const clamped = Math.min(1, Math.max(0, value));
+  return clamped === 0 ? 0 : clamped;
+}
+
+/**
+ * Deterministically computes a top-left label anchor inside/on the zone polygon.
+ * Prefers the bounding-box top-left corner (minX, minY) whenever it lies inside
+ * or on the polygon boundary (e.g. rectangles and top-left-filled polygons);
+ * otherwise falls back to the vertex-order-independent top-left-most vertex.
+ */
+export function polygonTopLeftAnchor(
+  vertices: readonly NormalizedPoint[]
+): NormalizedPoint | null {
+  if (vertices.length === 0) return null;
+  const finiteVertices = vertices.filter(
+    (v) => Number.isFinite(v.x_norm) && Number.isFinite(v.y_norm)
+  );
+  if (finiteVertices.length === 0) return null;
+
+  let minX = finiteVertices[0].x_norm;
+  let minY = finiteVertices[0].y_norm;
+  for (let i = 1; i < finiteVertices.length; i += 1) {
+    const v = finiteVertices[i];
+    if (v.x_norm < minX) minX = v.x_norm;
+    if (v.y_norm < minY) minY = v.y_norm;
+  }
+
+  const bboxTopLeft: NormalizedPoint = { x_norm: minX, y_norm: minY };
+  if (
+    finiteVertices.length >= MIN_ZONE_VERTICES &&
+    pointInOrOnPolygon(bboxTopLeft, finiteVertices)
+  ) {
+    return {
+      x_norm: clamp01(minX),
+      y_norm: clamp01(minY),
+    };
+  }
+
+  let best: NormalizedPoint | null = null;
+  for (let i = 0; i < finiteVertices.length; i += 1) {
+    const v = finiteVertices[i];
+    if (v.y_norm > minY + GEOMETRY_EPSILON) continue;
+    if (
+      best === null ||
+      v.x_norm < best.x_norm ||
+      (v.x_norm === best.x_norm && v.y_norm < best.y_norm)
+    ) {
+      best = v;
+    }
+  }
+
+  const chosen = best ?? finiteVertices[0];
+  return {
+    x_norm: clamp01(chosen.x_norm),
+    y_norm: clamp01(chosen.y_norm),
+  };
+}

@@ -11,7 +11,7 @@ import type {
 } from "@/types/spatial";
 import {
   makeRectangleVertices,
-  polygonCentroid,
+  polygonTopLeftAnchor,
   polygonsOverlapPositiveArea,
   validateZonePolygon,
 } from "@/lib/spatial/geometry";
@@ -66,7 +66,7 @@ export const ZonePolygonLayer: React.FC<ZonePolygonLayerProps> = ({
   const h = map.image_height_px;
   const invScale = Math.max(0.25, 1 / Math.max(viewportScale, 0.5));
   const strokeUnit = Math.max(1.2, (w / 700) * 1.6 * invScale);
-  const fontSize = Math.max(10, (w / 700) * 12 * invScale);
+  const fontSize = Math.max(6.5, (w / 700) * 8 * invScale);
   const vertexR = Math.max(4, (w / 700) * 5.5 * invScale);
 
   const isZoneInteractive = toolMode === "ZONE_DRAW" || toolMode === "ZONE_EDIT";
@@ -130,7 +130,7 @@ export const ZonePolygonLayer: React.FC<ZonePolygonLayerProps> = ({
           selectedZoneFilter !== "__UNZONED__" &&
           zone.zone_id !== selectedZoneFilter;
         const isAlertActive = alertZoneIds?.has(zone.zone_id) ?? false;
-        const centroid = polygonCentroid(zone.vertices);
+        const anchor = polygonTopLeftAnchor(zone.vertices);
         const count = nodeCountByZone.get(zone.zone_id) ?? 0;
 
         return (
@@ -153,43 +153,49 @@ export const ZonePolygonLayer: React.FC<ZonePolygonLayerProps> = ({
               strokeOpacity={isFilteredOut ? 0.35 : 0.9}
               strokeWidth={isAlertActive ? strokeUnit * 2.2 : strokeUnit}
             />
-            {centroid && (
-              <g transform={`translate(${centroid.x_norm * w}, ${centroid.y_norm * h})`}>
-                {(() => {
-                  const label = `${zone.name} (${count})`;
-                  const pillW = Math.max(fontSize * 4, label.length * fontSize * 0.58 + fontSize);
-                  const pillH = fontSize * 1.75;
-                  return (
-                    <>
-                      <rect
-                        x={-pillW / 2}
-                        y={-pillH / 2}
-                        width={pillW}
-                        height={pillH}
-                        rx={fontSize * 0.3}
-                        fill="var(--color-surface)"
-                        fillOpacity={0.92}
-                        stroke={
-                          isAlertActive ? "var(--color-state-critical)" : zone.color || "#2563EB"
-                        }
-                        strokeWidth={strokeUnit * 0.7}
-                      />
-                      <text
-                        x={0}
-                        y={fontSize * 0.35}
-                        textAnchor="middle"
-                        fill="var(--color-text-primary)"
-                        fontSize={fontSize}
-                        fontWeight={600}
-                        fontFamily="Inter, Arial, sans-serif"
-                      >
-                        {label}
-                      </text>
-                    </>
-                  );
-                })()}
-              </g>
-            )}
+            {anchor &&
+              (() => {
+                const label = `${zone.name} (${count})`;
+                const pillPadX = fontSize * 0.45;
+                const pillW = Math.max(
+                  fontSize * 2.8,
+                  label.length * fontSize * 0.54 + pillPadX * 2
+                );
+                const pillH = fontSize * 1.42;
+                const labelInset = Math.max(strokeUnit * 1.6, fontSize * 0.35);
+                const maxPillX = Math.max(0, w - pillW - labelInset * 0.5);
+                const maxPillY = Math.max(0, h - pillH - labelInset * 0.5);
+                const pillX = Math.max(0, Math.min(anchor.x_norm * w + labelInset, maxPillX));
+                const pillY = Math.max(0, Math.min(anchor.y_norm * h + labelInset, maxPillY));
+                return (
+                  <g opacity={isFilteredOut ? 0.35 : 1}>
+                    <rect
+                      x={pillX}
+                      y={pillY}
+                      width={pillW}
+                      height={pillH}
+                      rx={fontSize * 0.24}
+                      fill="var(--color-surface)"
+                      fillOpacity={0.92}
+                      stroke={
+                        isAlertActive ? "var(--color-state-critical)" : zone.color || "#2563EB"
+                      }
+                      strokeWidth={isAlertActive ? strokeUnit * 0.8 : strokeUnit * 0.55}
+                    />
+                    <text
+                      x={pillX + pillPadX}
+                      y={pillY + pillH * 0.5 + fontSize * 0.34}
+                      textAnchor="start"
+                      fill="var(--color-text-primary)"
+                      fontSize={fontSize}
+                      fontWeight={600}
+                      fontFamily="Inter, Arial, sans-serif"
+                    >
+                      {label}
+                    </text>
+                  </g>
+                );
+              })()}
           </g>
         );
       })}
