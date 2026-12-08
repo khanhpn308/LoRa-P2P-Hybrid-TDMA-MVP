@@ -59,7 +59,10 @@ import type {
   ViewportFrame,
 } from "@/types/spatial";
 import {
+  clearLayerConfig,
   createDefaultLayerConfig,
+  loadLayerConfig,
+  saveLayerConfig,
   setAllLayersVisible,
   setLayerOpacity,
   toggleLayerVisibility,
@@ -154,6 +157,8 @@ export default function NetworkMapPage() {
 
   // UI & Viewport interaction state
   const [layers, setLayers] = useState<LayerConfigState>(() => createDefaultLayerConfig());
+  const layersRef = useRef<LayerConfigState>(createDefaultLayerConfig());
+  const userMutatedLayersRef = useRef<boolean>(false);
   const [toolMode, setToolMode] = useState<SpatialToolMode>("VIEW_NAVIGATE");
   const [viewportFrame, setViewportFrame] = useState<ViewportFrame>(INITIAL_FRAME);
   const [frameOverride, setFrameOverride] = useState<{
@@ -810,14 +815,48 @@ export default function NetworkMapPage() {
     [router]
   );
 
+  // Restore persisted 7-layer visibility & opacity preferences on client mount (SSR-safe, no writes on mount)
+  useEffect(() => {
+    if (userMutatedLayersRef.current) {
+      return;
+    }
+    const restored = loadLayerConfig();
+    layersRef.current = restored;
+    setLayers(restored);
+  }, []);
+
   // Layer handlers
-  const handleToggleLayer = (id: SpatialLayerId) =>
-    setLayers((prev) => toggleLayerVisibility(prev, id));
-  const handleOpacityChange = (id: SpatialLayerId, op: number) =>
-    setLayers((prev) => setLayerOpacity(prev, id, op));
-  const handleResetLayers = () => setLayers(createDefaultLayerConfig());
-  const handleToggleAllLayers = (visible: boolean) =>
-    setLayers((prev) => setAllLayersVisible(prev, visible));
+  const handleToggleLayer = useCallback((id: SpatialLayerId) => {
+    userMutatedLayersRef.current = true;
+    const next = toggleLayerVisibility(layersRef.current, id);
+    layersRef.current = next;
+    setLayers(next);
+    saveLayerConfig(next);
+  }, []);
+
+  const handleOpacityChange = useCallback((id: SpatialLayerId, op: number) => {
+    userMutatedLayersRef.current = true;
+    const next = setLayerOpacity(layersRef.current, id, op);
+    layersRef.current = next;
+    setLayers(next);
+    saveLayerConfig(next);
+  }, []);
+
+  const handleResetLayers = useCallback(() => {
+    userMutatedLayersRef.current = true;
+    const next = createDefaultLayerConfig();
+    layersRef.current = next;
+    setLayers(next);
+    clearLayerConfig();
+  }, []);
+
+  const handleToggleAllLayers = useCallback((visible: boolean) => {
+    userMutatedLayersRef.current = true;
+    const next = setAllLayersVisible(layersRef.current, visible);
+    layersRef.current = next;
+    setLayers(next);
+    saveLayerConfig(next);
+  }, []);
 
   // Focus / Zoom-to-Zone (WU-08)
   const handleFocusSelectedZone = useCallback(() => {

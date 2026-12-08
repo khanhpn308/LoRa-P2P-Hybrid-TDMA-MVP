@@ -155,6 +155,156 @@ export function setAllLayersVisible(
   return next;
 }
 
+export const NETWORK_MAP_LAYERS_STORAGE_KEY = "lora_network_map_layers_v1";
+export const NETWORK_MAP_LAYERS_STORAGE_VERSION = 1;
+
+export interface LayerStorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+export interface PersistedLayerConfigPayload {
+  version: typeof NETWORK_MAP_LAYERS_STORAGE_VERSION;
+  layers: LayerConfigState;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function getDefaultLayerStorage(): LayerStorageLike | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  try {
+    const storage = window.localStorage;
+    if (
+      !storage ||
+      typeof storage.getItem !== "function" ||
+      typeof storage.setItem !== "function" ||
+      typeof storage.removeItem !== "function"
+    ) {
+      return null;
+    }
+    return storage;
+  } catch {
+    return null;
+  }
+}
+
+function resolveLayerStorage(storage?: LayerStorageLike | null): LayerStorageLike | null {
+  return storage === undefined ? getDefaultLayerStorage() : storage;
+}
+
+export function sanitizeLayerConfig(input: unknown): LayerConfigState {
+  const defaults = createDefaultLayerConfig();
+  if (!isPlainRecord(input)) {
+    return defaults;
+  }
+
+  let source: Record<string, unknown>;
+  if (Object.prototype.hasOwnProperty.call(input, "version")) {
+    if (input.version !== NETWORK_MAP_LAYERS_STORAGE_VERSION) {
+      return defaults;
+    }
+    if (!isPlainRecord(input.layers)) {
+      return defaults;
+    }
+    source = input.layers;
+  } else {
+    source = input;
+  }
+
+  const sanitized = createDefaultLayerConfig();
+  for (const id of SPATIAL_LAYER_ORDER) {
+    if (!Object.prototype.hasOwnProperty.call(source, id)) {
+      continue;
+    }
+    const rawEntry = source[id];
+    if (!isPlainRecord(rawEntry)) {
+      continue;
+    }
+
+    const meta = SPATIAL_LAYER_META[id];
+    const visible =
+      typeof rawEntry.visible === "boolean" ? rawEntry.visible : defaults[id].visible;
+
+    let opacity = meta.defaultOpacity;
+    if (meta.supportsOpacity) {
+      if (typeof rawEntry.opacity === "number" && Number.isFinite(rawEntry.opacity)) {
+        opacity = Math.min(meta.maxOpacity, Math.max(meta.minOpacity, rawEntry.opacity));
+      }
+    }
+
+    sanitized[id] = { visible, opacity };
+  }
+
+  return sanitized;
+}
+
+export function serializeLayerConfig(state: LayerConfigState): string {
+  const payload: PersistedLayerConfigPayload = {
+    version: NETWORK_MAP_LAYERS_STORAGE_VERSION,
+    layers: sanitizeLayerConfig(state),
+  };
+  return JSON.stringify(payload);
+}
+
+export function parseLayerConfig(raw: string | null | undefined): LayerConfigState {
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    return createDefaultLayerConfig();
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return sanitizeLayerConfig(parsed);
+  } catch {
+    return createDefaultLayerConfig();
+  }
+}
+
+export function loadLayerConfig(storage?: LayerStorageLike | null): LayerConfigState {
+  const target = resolveLayerStorage(storage);
+  if (!target) {
+    return createDefaultLayerConfig();
+  }
+  try {
+    const raw = target.getItem(NETWORK_MAP_LAYERS_STORAGE_KEY);
+    return parseLayerConfig(raw);
+  } catch {
+    return createDefaultLayerConfig();
+  }
+}
+
+export function saveLayerConfig(
+  state: LayerConfigState,
+  storage?: LayerStorageLike | null
+): boolean {
+  const target = resolveLayerStorage(storage);
+  if (!target) {
+    return false;
+  }
+  try {
+    target.setItem(NETWORK_MAP_LAYERS_STORAGE_KEY, serializeLayerConfig(state));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function clearLayerConfig(storage?: LayerStorageLike | null): boolean {
+  const target = resolveLayerStorage(storage);
+  if (!target) {
+    return false;
+  }
+  try {
+    target.removeItem(NETWORK_MAP_LAYERS_STORAGE_KEY);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function countVisibleLayers(state: LayerConfigState): number {
   let count = 0;
   for (const id of SPATIAL_LAYER_ORDER) {
