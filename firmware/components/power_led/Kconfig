@@ -1,0 +1,49 @@
+menu "Power Indicator LED Configuration"
+
+    config POWER_LED_ENABLE
+        bool "Enable Power/Awake Indicator LED"
+        default y
+        help
+            Enable the local Power/Awake indicator LED driver on both Sensor Node
+            and Gateway Master. When disabled (n), power_led APIs operate as safe
+            no-ops returning ESP_OK without configuring or driving any GPIO.
+
+    config POWER_LED_GPIO
+        int "Power Indicator LED GPIO Pin"
+        default 12
+        range 0 33
+        depends on POWER_LED_ENABLE
+        help
+            ESP32 GPIO pin driving the Power/Awake indicator LED (default GPIO 12,
+            Owner Option A).
+            WARNING (GPIO 12 / MTDI strapping): On ESP32-WROOM-32E, GPIO 12 (MTDI)
+            selects the internal flash LDO voltage (VDD_SDIO) at boot: LOW selects
+            3.3V (required for standard 3.3V SPI flash), HIGH selects 1.8V and will
+            prevent boot or corrupt flash! Use Active-High wiring (LED + resistor
+            to GND) with no external pull-up on GPIO 12.
+            Prohibited pins: SPI flash (6-11), UART0 (1, 3), SX1276 HW-001
+            (5, 18, 19, 23, 26, 27), input-only (34-39), and strapping pins (0, 2, 15).
+
+    config POWER_LED_ACTIVE_LEVEL
+        int "Power Indicator LED Active Level (1=Active-High, 0=Active-Low)"
+        default 1
+        range 0 1
+        depends on POWER_LED_ENABLE
+        help
+            Logic level that illuminates the Power/Awake indicator LED:
+            1 = Active-High (GPIO HIGH = ON, GPIO LOW = OFF; recommended for GPIO 12).
+            0 = Active-Low (GPIO LOW = ON, GPIO HIGH = OFF).
+            WARNING: Do NOT use Active-Low wiring with a pull-up resistor to 3.3V
+            on GPIO 12 (MTDI), as pulling GPIO 12 HIGH at boot selects 1.8V VDD_SDIO
+            and causes boot failure on 3.3V ESP32-WROOM-32E modules.
+
+    config POWER_LED_ALLOW_STRAPPING_GPIO
+        bool "Allow Owner-Approved Strapping GPIO 12 (MTDI)"
+        default y
+        depends on POWER_LED_ENABLE
+        help
+            Allow GPIO 12 (MTDI strapping pin) when explicitly selected as the
+            Power/Awake indicator LED pin (Owner Option A). Other ESP32 strapping
+            pins (GPIO 0, GPIO 2, GPIO 15) remain strictly rejected in all builds.
+
+endmenu
