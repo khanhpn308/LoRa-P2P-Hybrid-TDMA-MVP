@@ -1103,7 +1103,7 @@ func (s *PostgresSpatialStorage) UpsertGatewayPlacement(ctx context.Context, par
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO gateways (gateway_id, name, location)
-		VALUES ($1, CONCAT('Trạm điều hành ', $1::text), 'Khu vực chung')
+		VALUES ($1, CONCAT('Trạm điều hành ', CAST($1 AS VARCHAR)), 'Khu vực chung')
 		ON CONFLICT (gateway_id) DO NOTHING;
 	`, params.GatewayID); err != nil {
 		return domain.GatewayPlacement{}, fmt.Errorf("ensure gateway row: %w", err)
@@ -1632,7 +1632,7 @@ func (s *PostgresSpatialStorage) AssignApprovedNodeToMap(ctx context.Context, ga
 		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO gateways (gateway_id, name, location)
-			VALUES ($1, CONCAT('Trạm điều hành ', $1::text), 'Khu vực chung')
+			VALUES ($1, CONCAT('Trạm điều hành ', CAST($1 AS VARCHAR)), 'Khu vực chung')
 			ON CONFLICT (gateway_id) DO NOTHING;
 		`, gatewayID); err != nil {
 			return fmt.Errorf("ensure gateway for admin auto-bind: %w", err)

@@ -349,7 +349,7 @@ func (s *PostgresEventStorage) RecordHealthUpdate(ctx context.Context, h *domain
 	const query = `
 		WITH ensure_gw AS (
 			INSERT INTO gateways (gateway_id, name, location)
-			VALUES ($1, CONCAT('Trạm điều hành ', $1::text), 'Khu vực chung')
+			VALUES ($1, CONCAT('Trạm điều hành ', CAST($1 AS VARCHAR)), 'Khu vực chung')
 			ON CONFLICT (gateway_id) DO NOTHING
 		)
 		INSERT INTO node_health (

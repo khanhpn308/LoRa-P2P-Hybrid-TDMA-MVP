@@ -430,13 +430,13 @@ export const SpatialViewport: React.FC<SpatialViewportProps> = ({
           transform: `translate3d(${frame.panX}px, ${frame.panY}px, 0) scale(${frame.scale})`,
         }}
       >
-        <div className="absolute inset-0 z-10">{layer01}</div>
-        <div className="absolute inset-0 z-20">{layer02}</div>
-        <div className="absolute inset-0 z-30">{layer03}</div>
-        <div className="absolute inset-0 z-40">{layer04}</div>
-        <div className="absolute inset-0 z-50">{layer05}</div>
-        <div className="absolute inset-0 z-[60]">{layer06}</div>
-        <div className="absolute inset-0 z-[70]">{layer07}</div>
+        <div className="absolute inset-0 z-10 pointer-events-none">{layer01}</div>
+        <div className="absolute inset-0 z-20 pointer-events-none">{layer02}</div>
+        <div className="absolute inset-0 z-30 pointer-events-none">{layer03}</div>
+        <div className="absolute inset-0 z-40 pointer-events-none">{layer04}</div>
+        <div className="absolute inset-0 z-50 pointer-events-none">{layer05}</div>
+        <div className="absolute inset-0 z-[60] pointer-events-none">{layer06}</div>
+        <div className="absolute inset-0 z-[70] pointer-events-none">{layer07}</div>
       </div>
 
       {/* Bottom-Left Viewport HUD Slot (Scale Bar) */}

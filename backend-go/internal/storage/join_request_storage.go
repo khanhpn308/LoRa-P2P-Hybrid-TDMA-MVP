@@ -287,7 +287,7 @@ func (s *PostgresJoinRequestStorage) ApproveRequest(ctx context.Context, id int6
 	// Ensure canonical gateways parent row exists before writing node_health (fk_node_health_gateway).
 	const ensureGateway = `
 		INSERT INTO gateways (gateway_id, name, location)
-		VALUES ($1, CONCAT('Trạm điều hành ', $1::text), 'Khu vực chung')
+		VALUES ($1, CONCAT('Trạm điều hành ', CAST($1 AS VARCHAR)), 'Khu vực chung')
 		ON CONFLICT (gateway_id) DO NOTHING;
 	`
 	if _, err := tx.ExecContext(ctx, ensureGateway, r.GatewayID); err != nil {

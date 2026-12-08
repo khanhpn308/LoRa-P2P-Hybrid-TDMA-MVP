@@ -246,7 +246,7 @@ export default function NetworkMapPage() {
       listMaps(undefined, { signal }),
       listSpatialPlacements(undefined, { signal }),
       getGateways(),
-      getNodes({ limit: 254 }, { signal }),
+      getNodes({ limit: 100 }, { signal }),
     ]);
 
     if (signal?.aborted) return null;
@@ -452,7 +452,7 @@ export default function NetworkMapPage() {
       rfRefreshAbortRef.current?.abort();
       const ac = new AbortController();
       rfRefreshAbortRef.current = ac;
-      getNodes({ limit: 254 }, { signal: ac.signal })
+      getNodes({ limit: 100 }, { signal: ac.signal })
         .then((resp) => {
           if (ac.signal.aborted || !Array.isArray(resp?.items)) return;
           setNodes(resp.items);

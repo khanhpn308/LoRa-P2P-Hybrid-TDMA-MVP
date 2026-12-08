@@ -94,8 +94,8 @@ const PureSvgScatterChart: React.FC<ScatterChartProps> = ({
 
   return (
     <div className="p-3 rounded-lg border border-border bg-canvas/40 space-y-2 min-w-0">
-      <div className="flex items-center justify-between gap-2 text-xs">
-        <span className="font-semibold text-text-primary">{title}</span>
+      <div className="flex items-center justify-between gap-2 text-xs min-h-[20px] whitespace-nowrap overflow-hidden">
+        <span className="font-semibold text-text-primary truncate">{title}</span>
         {hovered ? (
           <span className="font-mono tabular-nums text-[11px] text-interactive truncate">
             {hovered.gateway_id}·{formatNodeCode(hovered.node_id)} |{" "}
