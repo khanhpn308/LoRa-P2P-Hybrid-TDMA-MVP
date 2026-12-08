@@ -59,6 +59,41 @@ func BuildServeMuxWithTestMode(
 	jwtService *auth.JWTService,
 	authenticators ...Authenticator,
 ) *http.ServeMux {
+	return BuildServeMuxWithSpatial(
+		statusStore,
+		offlineThreshold,
+		wsHandler,
+		authHandler,
+		channelHandler,
+		alertHandler,
+		provisionHandler,
+		joinReqHandler,
+		presenceTracker,
+		nodeHandler,
+		testModeHandler,
+		nil,
+		jwtService,
+		authenticators...,
+	)
+}
+
+// BuildServeMuxWithSpatial wires all standard REST/WSS endpoints plus optional test-mode and spatial handlers.
+func BuildServeMuxWithSpatial(
+	statusStore storage.StatusStorage,
+	offlineThreshold time.Duration,
+	wsHandler *WebSocketHandler,
+	authHandler *auth.Handler,
+	channelHandler *ChannelHandler,
+	alertHandler *AlertHandler,
+	provisionHandler *ProvisionHandler,
+	joinReqHandler *JoinRequestHandler,
+	presenceTracker *presence.Tracker,
+	nodeHandler *NodeHandler,
+	testModeHandler *TestModeHandler,
+	spatialHandler *SpatialHandler,
+	jwtService *auth.JWTService,
+	authenticators ...Authenticator,
+) *http.ServeMux {
 	rootMux := http.NewServeMux()
 	apiMux := http.NewServeMux()
 
@@ -108,6 +143,11 @@ func BuildServeMuxWithTestMode(
 	if testModeHandler != nil {
 		testModeHandler.RegisterRoutes(apiMux)
 		log.Println("Admin test-mode REST API registered at /api/v1/admin/test-mode/{start,status}.")
+	}
+
+	if spatialHandler != nil {
+		spatialHandler.RegisterRoutes(apiMux)
+		log.Println("Spatial network monitoring REST API registered at /api/v1/maps & /api/v1/spatial.")
 	}
 
 	if jwtService == nil && len(authenticators) > 0 {

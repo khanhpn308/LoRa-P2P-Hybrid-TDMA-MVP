@@ -1,4 +1,8 @@
-import type { NodeSummary, PageResponse } from "@/types/api";
+import type {
+  DeviceJoinRequestDTO as CanonicalDeviceJoinRequestDTO,
+  NodeSummary,
+  PageResponse,
+} from "../../types/api.ts";
 import { apiFetch } from "./client.ts";
 
 export interface ListNodesParams {
@@ -7,16 +11,11 @@ export interface ListNodesParams {
   gateway_id?: string;
 }
 
-export interface DeviceJoinRequestDTO {
-  id: number;
-  device_mac: string;
-  gateway_id: string;
-  rssi: number;
-  snr: number;
-  status: "PENDING" | "APPROVED" | "REJECTED";
-  assigned_node_id?: number | null;
-  created_at: string;
-  updated_at: string;
+export type DeviceJoinRequestDTO = CanonicalDeviceJoinRequestDTO;
+
+export interface ApproveDeviceJoinOptions {
+  requestedNodeId?: number;
+  mapId?: string | null;
 }
 
 /**
@@ -140,14 +139,29 @@ export async function getDeviceJoinRequests(): Promise<DeviceJoinRequestDTO[]> {
 
 /**
  * Approves a node join request and assigns an ID via POST /api/v1/devices/requests/{id}/approve.
+ * Supports optional Co-Map map_id assignment (DEC-R0-03) while remaining backward-compatible.
  */
 export async function approveDeviceJoinRequest(
   id: number,
-  requestedNodeId?: number
+  optionsOrNodeId?: number | ApproveDeviceJoinOptions
 ): Promise<DeviceJoinRequestDTO> {
+  const payload: { node_id?: number; map_id?: string | null } = {};
+  if (typeof optionsOrNodeId === "number") {
+    if (optionsOrNodeId > 0) {
+      payload.node_id = optionsOrNodeId;
+    }
+  } else if (optionsOrNodeId) {
+    if (optionsOrNodeId.requestedNodeId && optionsOrNodeId.requestedNodeId > 0) {
+      payload.node_id = optionsOrNodeId.requestedNodeId;
+    }
+    if (typeof optionsOrNodeId.mapId === "string" && optionsOrNodeId.mapId.trim() !== "") {
+      payload.map_id = optionsOrNodeId.mapId.trim();
+    }
+  }
+
   return apiFetch<DeviceJoinRequestDTO>(`/api/v1/devices/requests/${id}/approve`, {
     method: "POST",
-    body: JSON.stringify(requestedNodeId ? { node_id: requestedNodeId } : {}),
+    body: JSON.stringify(payload),
   });
 }
 
@@ -161,12 +175,15 @@ export async function rejectDeviceJoinRequest(id: number): Promise<{ status: str
 }
 
 /**
- * Deletes / removes a node from topology, schedule slots, and health/device registry via DELETE /api/v1/nodes/{node_id}.
+ * Deletes / removes a node from topology, schedule slots, and health/device registry
+ * via DELETE /api/v1/nodes/{node_id}?gateway_id=<gw_id>.
  */
-export async function deleteNode(nodeId: number | string): Promise<void> {
+export async function deleteNode(nodeId: number | string, gatewayId?: string): Promise<void> {
   const cleanId = typeof nodeId === "number" ? nodeId : nodeId.trim();
+  const trimmedGw = gatewayId?.trim();
   await apiFetch<{ status: string; node_id: string | number }>(`/api/v1/nodes/${cleanId}`, {
     method: "DELETE",
+    params: trimmedGw && trimmedGw !== "--" ? { gateway_id: trimmedGw } : undefined,
   });
 }
 

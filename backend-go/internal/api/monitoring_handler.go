@@ -337,8 +337,7 @@ func (h *MonitoringHandler) handleListNodes(w http.ResponseWriter, r *http.Reque
 				rfView = h.rfTracker.GetNodeRFView(gwID, page.Items[i].NodeID)
 			} else if page.Items[i].GatewayID != "" {
 				rfView = h.rfTracker.GetNodeRFView(page.Items[i].GatewayID, page.Items[i].NodeID)
-			}
-			if rfView == nil {
+			} else {
 				rfView = h.rfTracker.GetLatestNodeRFView(page.Items[i].NodeID)
 			}
 			if rfView != nil {
@@ -473,6 +472,15 @@ func (h *MonitoringHandler) deleteGateway(ctx context.Context, gwID string) erro
 		return fmt.Errorf("failed to delete gateway_status: %w", err)
 	}
 
+	// 2a. Remove spatial placements child-first (node_spatial_placements -> gateway_spatial_placements)
+	// to satisfy fk_node_spatial_gateway_map ON DELETE RESTRICT before deleting gateways.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM node_spatial_placements WHERE gateway_id = $1`, gwID); err != nil {
+		return fmt.Errorf("failed to delete node_spatial_placements for gateway: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM gateway_spatial_placements WHERE gateway_id = $1`, gwID); err != nil {
+		return fmt.Errorf("failed to delete gateway_spatial_placements for gateway: %w", err)
+	}
+
 	// 3. Remove from gateways registry
 	if _, err := tx.ExecContext(ctx, `DELETE FROM gateways WHERE gateway_id = $1`, gwID); err != nil {
 		return fmt.Errorf("failed to delete gateways: %w", err)
@@ -605,7 +613,13 @@ func (h *MonitoringHandler) deleteNodeWithGateway(ctx context.Context, nodeID st
 		}
 	}
 	if h.rfTracker != nil && targetNodeID > 0 {
-		h.rfTracker.RemoveNode(targetNodeID)
+		if len(gwIDs) > 0 {
+			for _, gid := range gwIDs {
+				h.rfTracker.RemoveNodeForGateway(gid, targetNodeID)
+			}
+		} else {
+			h.rfTracker.RemoveNode(targetNodeID)
+		}
 	}
 
 	if h.revocationPublisher != nil && targetNodeID > 0 {

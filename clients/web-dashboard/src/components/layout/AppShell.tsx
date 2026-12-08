@@ -10,12 +10,14 @@ interface AppShellProps {
   children: React.ReactNode;
   activeRoute?: NavItemKey;
   onRouteChange?: (route: NavItemKey) => void;
+  fullWidth?: boolean;
 }
 
 export const AppShell: React.FC<AppShellProps> = ({
   children,
   activeRoute = "overview",
   onRouteChange,
+  fullWidth = false,
 }) => {
   const { darkMode, toggleDarkMode } = useTheme();
   const { isAuthenticated, isLoading } = useAuth();
@@ -47,8 +49,8 @@ export const AppShell: React.FC<AppShellProps> = ({
         />
 
         {/* Main Content Area: formula Usable = 1440 - 256 - 48 = 1136px (DESIGN.md §5) */}
-        <main className="flex-1 overflow-y-auto bg-canvas p-6">
-          <div className="max-w-[1136px] w-full mx-auto">
+        <main className="flex-1 min-w-0 overflow-y-auto bg-canvas p-6">
+          <div className={fullWidth ? "w-full max-w-none" : "max-w-[1136px] w-full mx-auto"}>
             {children}
           </div>
         </main>

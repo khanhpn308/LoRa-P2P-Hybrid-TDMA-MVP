@@ -2072,3 +2072,78 @@ func TestMonitoringHandler_DeleteNode_RBACWithPostgresStore(t *testing.T) {
 		})
 	}
 }
+
+func TestMonitoringHandler_MultiGatewayRFIsolation(t *testing.T) {
+	store := &mockMonitoringStorage{
+		nodes: []domain.NodeSummary{
+			{NodeID: 12, GatewayID: "GW-01", Status: "ONLINE"},
+			{NodeID: 12, GatewayID: "GW-02", Status: "ONLINE"},
+		},
+	}
+	rfTracker := presence.NewRFTracker()
+	// Only GW-02 has RF telemetry for node 12; GW-01 MUST NOT inherit GW-02's RSSI/SNR (GAP-INT-03).
+	rfTracker.UpdateNodeRF("GW-02", 12, -88, 6.5, nil, "UP_EVENT", "550e8400-e29b-41d4-a716-446655440002", "evt-gw2-12", 1, 1000, 1)
+
+	handler := api.NewMonitoringHandler(store, 5*time.Minute, nil)
+	handler.SetRFTracker(rfTracker)
+	mux := http.NewServeMux()
+	handler.RegisterRoutes(mux)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/nodes", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/nodes got %d, want 200", rec.Code)
+	}
+
+	var page domain.NodePage
+	if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+		t.Fatalf("unmarshal NodePage: %v", err)
+	}
+	if len(page.Items) != 2 {
+		t.Fatalf("expected 2 nodes, got %d", len(page.Items))
+	}
+	for _, item := range page.Items {
+		if item.GatewayID == "GW-01" && item.LastRssiDbm != nil {
+			t.Fatalf("RF cross-gateway bleed detected: GW-01 node 12 inherited RSSI %d from GW-02", *item.LastRssiDbm)
+		}
+		if item.GatewayID == "GW-02" && (item.LastRssiDbm == nil || *item.LastRssiDbm != -88) {
+			t.Fatalf("expected GW-02 node 12 RSSI -88, got %v", item.LastRssiDbm)
+		}
+	}
+}
+
+func TestMonitoringHandler_DeleteGateway_CleansSpatialPlacementsChildFirst(t *testing.T) {
+	staticAuth := api.NewStaticAuthenticator(map[string]api.Role{"token-admin": api.RoleAdmin})
+	scenario := &apiPurgeScenario{}
+	db := openAPIPurgeScenarioDB(t, scenario)
+
+	handler := api.NewMonitoringHandler(storage.NewPostgresStatusStorage(db), 5*time.Minute, nil, staticAuth)
+	mux := http.NewServeMux()
+	handler.RegisterRoutes(mux)
+
+	req := httptest.NewRequest(http.MethodDelete, "/api/v1/gateways/GW-01", nil)
+	req.Header.Set("Authorization", "Bearer token-admin")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("DELETE /api/v1/gateways/GW-01 got %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+
+	idxNodeSp, idxGWSp, idxGW := -1, -1, -1
+	for i, op := range scenario.execs {
+		lq := strings.ToLower(op.query)
+		if strings.Contains(lq, "delete from node_spatial_placements") {
+			idxNodeSp = i
+		}
+		if strings.Contains(lq, "delete from gateway_spatial_placements") {
+			idxGWSp = i
+		}
+		if strings.Contains(lq, "delete from gateways where gateway_id") {
+			idxGW = i
+		}
+	}
+	if !(idxNodeSp >= 0 && idxGWSp >= 0 && idxGW >= 0 && idxNodeSp < idxGWSp && idxGWSp < idxGW) {
+		t.Fatalf("expected child-first spatial delete order node_spatial(%d) < gw_spatial(%d) < gateways(%d)", idxNodeSp, idxGWSp, idxGW)
+	}
+}

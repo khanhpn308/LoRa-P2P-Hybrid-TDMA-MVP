@@ -68,3 +68,51 @@ body {
   color: var(--color-text-primary);
 }
 
+/* Canvas-only Layer 06 realtime signal animations (DESIGN.md §7, REQ-NFR-03) */
+@keyframes spatial-ripple-expand {
+  0% {
+    transform: scale(0.35);
+    opacity: 0.92;
+  }
+  70% {
+    transform: scale(2.1);
+    opacity: 0.35;
+  }
+  100% {
+    transform: scale(2.8);
+    opacity: 0;
+  }
+}
+
+@keyframes spatial-packet-pulse {
+  0% {
+    stroke-dashoffset: 48;
+    opacity: 0.95;
+  }
+  85% {
+    stroke-dashoffset: 0;
+    opacity: 0.8;
+  }
+  100% {
+    stroke-dashoffset: 0;
+    opacity: 0;
+  }
+}
+
+.spatial-canvas-ripple {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: spatial-ripple-expand 2.8s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.spatial-canvas-pulse {
+  animation: spatial-packet-pulse 1.8s linear forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spatial-canvas-ripple,
+  .spatial-canvas-pulse {
+    animation: none !important;
+    transition: none !important;
+  }
+}

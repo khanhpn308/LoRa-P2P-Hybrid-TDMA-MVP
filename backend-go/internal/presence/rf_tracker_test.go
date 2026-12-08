@@ -388,3 +388,22 @@ func TestRFTracker_ChannelRF_EpochTransitionAndRetiredRejection(t *testing.T) {
 		t.Fatalf("channel view corrupted by retired epoch: %+v", view)
 	}
 }
+
+func TestRFTracker_RemoveNodeForGateway_IsolatesGateways(t *testing.T) {
+	tracker := presence.NewRFTracker()
+	tracker.UpdateNodeRF("GW-01", 12, -80, 7.5, nil, "UP_EVENT", "550e8400-e29b-41d4-a716-446655440001", "evt-1", 1, 1000, 1)
+	tracker.UpdateNodeRF("GW-02", 12, -95, 2.0, nil, "UP_EVENT", "550e8400-e29b-41d4-a716-446655440002", "evt-2", 1, 1000, 1)
+	tracker.UpdateNodeRF("GW-01", 13, -72, 9.0, nil, "UP_EVENT", "550e8400-e29b-41d4-a716-446655440001", "evt-3", 2, 2000, 2)
+
+	tracker.RemoveNodeForGateway("GW-01", 12)
+
+	if v := tracker.GetNodeRFView("GW-01", 12); v != nil {
+		t.Fatalf("expected (GW-01, 12) removed, got %+v", v)
+	}
+	if v := tracker.GetNodeRFView("GW-02", 12); v == nil || v.RssiDbm != -95 {
+		t.Fatalf("expected (GW-02, 12) preserved, got %+v", v)
+	}
+	if v := tracker.GetNodeRFView("GW-01", 13); v == nil || v.RssiDbm != -72 {
+		t.Fatalf("expected (GW-01, 13) preserved, got %+v", v)
+	}
+}

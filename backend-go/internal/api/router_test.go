@@ -245,3 +245,47 @@ func TestBuildServeMuxWithTestMode_AuthMiddlewareAndRBAC(t *testing.T) {
 	mux.ServeHTTP(recAdminStopAgain, reqAdminStopAgain)
 	assertOpenAPIErrorResponse(t, recAdminStopAgain, http.StatusConflict, "NO_ACTIVE_SESSION", "req-router-stop-again")
 }
+
+func TestBuildServeMuxWithSpatial_MountsProtectedSpatialRoutes(t *testing.T) {
+	jwtSecret := "router-spatial-jwt-secret-minimum-32-bytes!"
+	jwtService, err := auth.NewJWTService([]byte(jwtSecret))
+	if err != nil {
+		t.Fatalf("create jwt service: %v", err)
+	}
+	jwtAuth := api.NewJWTAuthenticator(jwtService)
+	spatialHandler := api.NewSpatialHandler(&stubSpatialRepo{}, t.TempDir(), jwtAuth)
+
+	mux := api.BuildServeMuxWithSpatial(
+		nil, 5*time.Minute, nil, nil, nil, nil, nil, nil, nil, nil, nil, spatialHandler, jwtService, jwtAuth,
+	)
+
+	// Unauthenticated GET /api/v1/maps -> 401
+	reqUnauth := httptest.NewRequest(http.MethodGet, "/api/v1/maps", nil)
+	recUnauth := httptest.NewRecorder()
+	mux.ServeHTTP(recUnauth, reqUnauth)
+	if recUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated GET /api/v1/maps got %d, want 401", recUnauth.Code)
+	}
+
+	// Authenticated VIEWER GET /api/v1/maps -> 200
+	viewerTok, err := jwtService.GenerateToken(&auth.User{ID: "u-v", Username: "viewer01", Role: auth.RoleViewer}, time.Hour)
+	if err != nil {
+		t.Fatalf("generate viewer token: %v", err)
+	}
+	reqViewer := httptest.NewRequest(http.MethodGet, "/api/v1/maps", nil)
+	reqViewer.Header.Set("Authorization", "Bearer "+viewerTok)
+	recViewer := httptest.NewRecorder()
+	mux.ServeHTTP(recViewer, reqViewer)
+	if recViewer.Code != http.StatusOK {
+		t.Fatalf("VIEWER GET /api/v1/maps got %d (%s), want 200", recViewer.Code, recViewer.Body.String())
+	}
+
+	// Authenticated VIEWER DELETE /api/v1/maps/1 -> 403
+	reqDel := httptest.NewRequest(http.MethodDelete, "/api/v1/maps/1", nil)
+	reqDel.Header.Set("Authorization", "Bearer "+viewerTok)
+	recDel := httptest.NewRecorder()
+	mux.ServeHTTP(recDel, reqDel)
+	if recDel.Code != http.StatusForbidden {
+		t.Fatalf("VIEWER DELETE /api/v1/maps/1 got %d, want 403", recDel.Code)
+	}
+}

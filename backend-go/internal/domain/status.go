@@ -1,9 +1,11 @@
 package domain
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -14,6 +16,8 @@ var (
 	ChannelIDPattern = regexp.MustCompile(`^CH(0[0-9]|10)$`)
 	// UUIDPattern matches standard 36-character canonical UUID format.
 	UUIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	// DeviceMACPattern matches the canonical 12-character lowercase hexadecimal hardware MAC.
+	DeviceMACPattern = regexp.MustCompile(`^[0-9a-f]{12}$`)
 
 	ErrInvalidGatewayMode     = errors.New("mode must be one of BOOTSTRAP, ACTIVE, AUTONOMOUS, RECOVERY, FAULT, OFFLINE")
 	ErrInvalidRFDuty          = errors.New("rf_duty_permille must be between 0 and 1000")
@@ -21,6 +25,7 @@ var (
 	ErrInvalidLimit           = errors.New("limit must be between 1 and 100")
 	ErrInvalidCursor          = errors.New("cursor must be a valid non-negative integer")
 	ErrInvalidNodeHealthState = errors.New("status must be ONLINE, OFFLINE, UNSYNCED, UNKNOWN, WAITING, or HANDSHAKE_FAIL")
+	ErrInvalidDeviceMAC       = errors.New("device_mac must be 12 lowercase hexadecimal characters")
 )
 
 // GatewayMode represents the operating mode of a Gateway.
@@ -146,6 +151,7 @@ func (f *NodeFilter) Validate() error {
 type NodeSummary struct {
 	NodeID         int      `json:"node_id"`
 	GatewayID      string   `json:"gateway_id"`
+	DeviceMAC      *string  `json:"device_mac,omitempty"`
 	Name           *string  `json:"name,omitempty"`
 	AssignedSlotID *int     `json:"assigned_slot_id"`
 	LastSeenAt     *string  `json:"last_seen_at"`
@@ -158,6 +164,30 @@ type NodeSummary struct {
 	RfSource       *string  `json:"rf_source,omitempty"`
 	RfStale        *bool    `json:"rf_stale,omitempty"`
 	ChannelIdx     *int     `json:"channel_idx,omitempty"`
+}
+
+// NormalizeDeviceMACHex validates and normalizes a 12-character hexadecimal MAC string
+// to canonical lowercase hex and its 6-byte binary representation.
+func NormalizeDeviceMACHex(raw string) (string, [6]byte, error) {
+	var out [6]byte
+	normalized := strings.ToLower(strings.TrimSpace(raw))
+	if !DeviceMACPattern.MatchString(normalized) {
+		return "", out, fmt.Errorf("%w: %q", ErrInvalidDeviceMAC, raw)
+	}
+	decoded, err := hex.DecodeString(normalized)
+	if err != nil || len(decoded) != 6 {
+		return "", out, fmt.Errorf("%w: %q", ErrInvalidDeviceMAC, raw)
+	}
+	copy(out[:], decoded)
+	return normalized, out, nil
+}
+
+// FormatDeviceMACHex formats a 6-byte hardware MAC slice into canonical 12-char lowercase hex.
+func FormatDeviceMACHex(raw []byte) (string, error) {
+	if len(raw) != 6 {
+		return "", fmt.Errorf("%w: expected 6 bytes, got %d", ErrInvalidDeviceMAC, len(raw))
+	}
+	return hex.EncodeToString(raw), nil
 }
 
 // NodePage represents cursor-paginated nodes matching components.schemas.NodePage in openapi.yaml.

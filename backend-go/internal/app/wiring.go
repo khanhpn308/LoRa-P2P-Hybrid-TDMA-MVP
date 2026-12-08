@@ -63,9 +63,11 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 	var provisionRepo storage.ProvisionRepository
 	var eventStorage *storage.PostgresEventStorage
 	var joinReqStore storage.JoinRequestStorage
+	var spatialStorage *storage.PostgresSpatialStorage
 	var channelHandler *api.ChannelHandler
 	var alertHandler *api.AlertHandler
 	var nodeHandler *api.NodeHandler
+	var spatialHandler *api.SpatialHandler
 
 	if cfg.DatabaseURL != "" {
 		openedDB, err := sql.Open("postgres", cfg.DatabaseURL)
@@ -80,6 +82,7 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 		userRepo = auth.NewPostgresUserRepository(db)
 		eventStorage = storage.NewPostgresEventStorage(db)
 		joinReqStore = storage.NewPostgresJoinRequestStorage(db)
+		spatialStorage = storage.NewPostgresSpatialStorage(db)
 		nodeHandler = api.NewNodeHandler(eventStorage)
 		provisionRepo = storage.NewPostgresProvisionStorage(db)
 		log.Println("PostgreSQL persistent storage initialized.")
@@ -166,6 +169,16 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 		joinReqHandler = api.NewJoinRequestHandler(joinReqStore, statusSub, jwtAuth)
 		joinReqHandler.SetPresenceTracker(presenceTracker)
 		joinReqHandler.SetNodeStatusBroadcaster(hub)
+		if spatialStorage != nil {
+			joinReqHandler.SetSpatialAssigner(spatialStorage)
+		}
+	}
+	if spatialStorage != nil {
+		mapStorageDir := cfg.MapStorageDir
+		if mapStorageDir == "" {
+			mapStorageDir = config.DefaultMapStorageDir
+		}
+		spatialHandler = api.NewSpatialHandler(spatialStorage, mapStorageDir, jwtAuth)
 	}
 
 	var provisionHandler *api.ProvisionHandler
@@ -183,7 +196,7 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 		testModeHandler.SetNodeResolver(pgStatusStore)
 	}
 
-	mux := api.BuildServeMuxWithTestMode(
+	mux := api.BuildServeMuxWithSpatial(
 		statusStore,
 		cfg.OfflineThreshold,
 		wsHandler,
@@ -195,6 +208,7 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 		presenceTracker,
 		nodeHandler,
 		testModeHandler,
+		spatialHandler,
 		jwtService,
 		jwtAuth,
 	)

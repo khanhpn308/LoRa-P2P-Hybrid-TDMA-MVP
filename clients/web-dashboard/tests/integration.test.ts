@@ -1,7 +1,12 @@
 import { test, describe, beforeEach, mock } from "node:test";
 import assert from "node:assert/strict";
 import { login, getWsTicket } from "../src/lib/api/auth.ts";
-import { getNodes, getNode } from "../src/lib/api/nodes.ts";
+import {
+  getNodes,
+  getNode,
+  approveDeviceJoinRequest,
+  deleteNode,
+} from "../src/lib/api/nodes.ts";
 import {
   getAlerts,
   getAllAlerts,
@@ -848,4 +853,88 @@ describe("Web Integration Services & Realtime Contracts", () => {
     assert.strictEqual(fetched.username, "newoperator");
     assert.strictEqual(fetched.full_name, "Nguyen Van New");
   });
+
+  test("WU-06: approveDeviceJoinRequest sends optional map_id, preserves map_assignment_warning, and deleteNode scopes ?gateway_id=", async () => {
+    const captured: Array<{ url: string; method: string; body?: string }> = [];
+    globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method || "GET";
+      captured.push({ url, method, body: typeof init?.body === "string" ? init.body : undefined });
+
+      if (url.includes("/devices/requests/42/approve")) {
+        const parsed = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+        return new Response(
+          JSON.stringify({
+            id: 42,
+            device_mac: "e45f0134bc09",
+            gateway_id: "GW-01",
+            rssi: -78,
+            snr: 8.5,
+            status: "APPROVED",
+            assigned_node_id: 1,
+            map_id: parsed.map_id ?? null,
+            map_assignment_warning: parsed.map_id === "999" ? "MAP_NOT_FOUND: approved without spatial assignment" : null,
+            created_at: "2026-11-08T03:00:00Z",
+            updated_at: "2026-11-08T03:00:01Z",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (url.includes("/api/v1/nodes/1") && method === "DELETE") {
+        return new Response(JSON.stringify({ status: "DELETED", node_id: 1 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/api/v1/nodes")) {
+        const parsedUrl = new URL(url);
+        const gw = parsedUrl.searchParams.get("gateway_id");
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                node_id: 1,
+                gateway_id: gw || "GW-01",
+                name: `Node-${gw || "GW-01"}`,
+                last_seen_at: "2026-11-08T03:00:00Z",
+                last_rssi_dbm: -80,
+                last_snr_db: 7.5,
+                battery_mv: 3300,
+                status: "ONLINE",
+              },
+            ],
+            next_cursor: null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+    };
+
+    const withMap = await approveDeviceJoinRequest(42, { mapId: "1" });
+    assert.strictEqual(withMap.map_id, "1");
+    assert.strictEqual(withMap.map_assignment_warning, null);
+
+    const withWarning = await approveDeviceJoinRequest(42, { mapId: "999" });
+    assert.strictEqual(withWarning.status, "APPROVED");
+    assert.ok(withWarning.map_assignment_warning?.includes("MAP_NOT_FOUND"));
+
+    const withoutMap = await approveDeviceJoinRequest(42);
+    assert.strictEqual(withoutMap.map_id, null);
+
+    await deleteNode(1, "GW-02");
+    const deleteCall = captured.find((c) => c.method === "DELETE");
+    assert.ok(deleteCall);
+    assert.ok(deleteCall.url.includes("/api/v1/nodes/1?gateway_id=GW-02"));
+
+    const gw2Node = await getNode("N-001", { gatewayId: "GW-02" });
+    assert.ok(gw2Node);
+    assert.strictEqual(gw2Node.gateway_id, "GW-02");
+  });
 });
+
+// Register all 4 pure-TS Spatial unit suites inside integration.test.ts so check.py web-unit executes them automatically.
+import "./spatial_geometry.test.ts";
+import "./spatial_viewport_calibration.test.ts";
+import "./spatial_validation_realtime.test.ts";
+import "./spatial_rf_analytics.test.ts";

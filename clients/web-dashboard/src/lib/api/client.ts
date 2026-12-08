@@ -1,4 +1,5 @@
-import type { ApiError } from "@/types/api";
+import type { ApiError } from "../../types/api.ts";
+import type { AuthenticatedBlobResult } from "../../types/spatial.ts";
 
 export class ApiClientError extends Error {
   public status: number;
@@ -197,4 +198,142 @@ export async function apiFetch<T>(
       "Failed to parse server response as JSON"
     );
   }
+}
+
+export interface BlobRequestOptions extends RequestOptions {
+  allowedMimePrefixes?: readonly string[];
+}
+
+const DEFAULT_ALLOWED_IMAGE_MIMES: ReadonlySet<string> = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+]);
+
+/**
+ * Fetches an authenticated binary image asset via Authorization: Bearer <token>
+ * and returns a managed blob: objectURL with an idempotent revoke() handle.
+ * Never passes JWT tokens in URL query parameters (DEC-R0-10).
+ */
+export async function fetchAuthenticatedBlobUrl(
+  path: string,
+  options: BlobRequestOptions = {}
+): Promise<AuthenticatedBlobResult> {
+  const { skipAuth = false, params, allowedMimePrefixes, ...fetchOptions } = options;
+  const baseUrl = getApiBaseUrl();
+
+  let urlPath = path.startsWith("/") ? path : `/${path}`;
+  if (params) {
+    const searchParams = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== undefined && value !== null) {
+        searchParams.append(key, String(value));
+      }
+    }
+    const queryString = searchParams.toString();
+    if (queryString) {
+      urlPath += (urlPath.includes("?") ? "&" : "?") + queryString;
+    }
+  }
+
+  const fullUrl = `${baseUrl}${urlPath}`;
+  const headers = new Headers(fetchOptions.headers || {});
+  if (!headers.has("Accept")) {
+    headers.set("Accept", "image/png, image/jpeg, image/webp");
+  }
+
+  if (!skipAuth) {
+    const token = getStoredToken();
+    if (token && !headers.has("Authorization")) {
+      headers.set("Authorization", `Bearer ${token}`);
+    }
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(fullUrl, {
+      ...fetchOptions,
+      headers,
+    });
+  } catch (networkError) {
+    if (networkError instanceof Error && networkError.name === "AbortError") {
+      throw networkError;
+    }
+    throw new ApiClientError(
+      0,
+      "NETWORK_ERROR",
+      networkError instanceof Error ? networkError.message : "Failed to connect to backend server"
+    );
+  }
+
+  if (response.status === 401) {
+    clearAuthSession();
+    if (typeof window !== "undefined" && window.location.pathname !== "/login") {
+      window.location.href = "/login";
+    }
+    let errorData: ApiError | null = null;
+    try {
+      errorData = await response.json();
+    } catch {
+      // ignore JSON parse error
+    }
+    throw new ApiClientError(
+      401,
+      errorData?.code || "UNAUTHORIZED",
+      errorData?.message || "Phiên đăng nhập đã hết hạn hoặc không hợp lệ. Vui lòng đăng nhập lại."
+    );
+  }
+
+  if (!response.ok) {
+    let errorData: ApiError | null = null;
+    try {
+      errorData = await response.json();
+    } catch {
+      // ignore JSON parse error
+    }
+    throw new ApiClientError(
+      response.status,
+      errorData?.code || (response.status === 403 ? "FORBIDDEN" : "HTTP_ERROR"),
+      errorData?.message || `Failed to fetch binary asset (status ${response.status})`,
+      errorData?.details
+    );
+  }
+
+  const rawContentType = (response.headers.get("Content-Type") || "").split(";")[0].trim().toLowerCase();
+  if (rawContentType === "image/svg+xml") {
+    throw new ApiClientError(
+      415,
+      "SVG_FORBIDDEN",
+      "SVG images are forbidden for spatial map rendering."
+    );
+  }
+
+  const mimeAllowed = allowedMimePrefixes && allowedMimePrefixes.length > 0
+    ? allowedMimePrefixes.some((prefix) => rawContentType.startsWith(prefix.toLowerCase()))
+    : DEFAULT_ALLOWED_IMAGE_MIMES.has(rawContentType);
+
+  if (!mimeAllowed) {
+    throw new ApiClientError(
+      415,
+      "UNSUPPORTED_IMAGE_FORMAT",
+      `Unsupported image Content-Type: ${rawContentType || "unknown"}`
+    );
+  }
+
+  const blob = await response.blob();
+  const typedBlob = blob.type === rawContentType ? blob : new Blob([blob], { type: rawContentType });
+  const objectUrl = URL.createObjectURL(typedBlob);
+  let revoked = false;
+  const revoke = (): void => {
+    if (revoked) return;
+    revoked = true;
+    URL.revokeObjectURL(objectUrl);
+  };
+
+  return {
+    objectUrl,
+    mimeType: rawContentType,
+    etag: response.headers.get("ETag"),
+    revoke,
+  };
 }

@@ -7,7 +7,7 @@
 
 - **Generated from:** `backend-go/migrations/*.up.sql` + `backend-go/Dockerfile` (`/app/migrate.sh`)
 - **Provenance mode:** Content-addressed from migration SQL and runner sources (shallow-checkout-reproducible)
-- **Migrations tree SHA-256:** `c820fc5d9eab990c1366d102d18354efc79e7b3d40a2b8d51c643ac49f993364`
+- **Migrations tree SHA-256:** `3d3d0208bbc836f7e900413c1afa24b7de0867b5922044d13ac09ed56943460c`
 - **Generation command:** `python3 scripts/agent_harness/advanced_pack.py generate-db-schema --repo . --output docs/generated/db-schema.md`
 - **Freshness check command:** `python3 scripts/agent_harness/advanced_pack.py check-db-schema --repo . --schema docs/generated/db-schema.md`
 - **Verification status:** `SOURCE_DERIVED_ONLY` (`LIVE_DB_INTROSPECTION: NOT_RUN`, `MIGRATION_EXECUTION: NOT_VERIFIED`)
@@ -35,8 +35,9 @@
 | 10 | `000008_drop_last_seen_and_transient_status.up.sql` | `000008` | YES | `21cd6384c871...` | ALTER gateway_status, node_health |
 | 11 | `000009_drop_tdma_schedules.up.sql` | `000009` | YES | `e7385cd11975...` | DROP schedule_migration_transactions, active_gateway_schedules, schedule_slots, schedules |
 | 12 | `000010_add_node_handshake_statuses.up.sql` | `000010` | YES | `0d88c5248b46...` | ALTER node_health |
+| 13 | `000011_spatial_network_monitoring.up.sql` | `000011` | YES | `84075a3bf719...` | CREATE spatial_maps, spatial_zones, gateway_spatial_placements, node_spatial_placements; ALTER gateways, node_health |
 
-## Active Source-Derived Tables (13 application tables + 1 runner table)
+## Active Source-Derived Tables (17 application tables + 1 runner table)
 
 | Table | Source Migration | Source-Derived Columns |
 |---|---|---|
@@ -48,11 +49,15 @@
 | `event_quarantine` | `000003_event_storage_and_health.up.sql` | `id (BIGSERIAL)`, `gateway_id (VARCHAR(64))`, `event_id (VARCHAR(128))`, `conflict_reason (VARCHAR(64))`, `expected_sha256 (BYTEA)`, `conflicting_sha256 (BYTEA)`, `raw_payload (TEXT)`, `quarantined_at (TIMESTAMPTZ)` |
 | `events` | `000003_event_storage_and_health.up.sql` | `id (BIGSERIAL)`, `event_id (VARCHAR(128))`, `gateway_id (VARCHAR(64))`, `gateway_epoch (UUID)`, `event_seq (NUMERIC(20, 0))`, `node_id (INT)`, `superframe_seq (BIGINT)`, `seq_num (INT)`, `schedule_version (BIGINT)`, `severity (VARCHAR(32))`, `observed_at (TIMESTAMPTZ)`, `observed_time_source (VARCHAR(32))`, `radio_rx_monotonic_us (NUMERIC(20, 0))`, `buffered (BOOLEAN)`, `radio_ack_sent (BOOLEAN)`, `event_ref (BIGINT)`, `event_code (INT)`, `event_value (INT)`, `slot_id (INT)`, `sensor_status_mask (INT)`, `ch1_raw (INT)`, `ch2_raw (INT)`, `ch3_raw (INT)`, `battery_mv (INT)`, `node_duty_permille (INT)`, `trigger_channel (INT)`, `trigger_observed_raw (INT)`, `trigger_threshold_raw (INT)`, `raw_payload_sha256 (BYTEA)`, `ingested_at (TIMESTAMPTZ)`, `ack_status (VARCHAR(32))`, `acknowledged_at (TIMESTAMPTZ)`, `acknowledged_by (VARCHAR(64))` |
 | `gateway_channel_allocations` | `000001_rf_channels.up.sql` | `id (BIGSERIAL)`, `gateway_id (VARCHAR(64))`, `channel_id (VARCHAR(16))`, `status (VARCHAR(16))`, `request_id (VARCHAR(128))`, `allocation_generation (BIGINT)`, `granted_by (VARCHAR(64))`, `released_by (VARCHAR(64))`, `release_reason (TEXT)`, `created_at (TIMESTAMPTZ)`, `updated_at (TIMESTAMPTZ)`, `released_at (TIMESTAMPTZ)` |
+| `gateway_spatial_placements` | `000011_spatial_network_monitoring.up.sql` | `gateway_id (VARCHAR(64))`, `map_id (BIGINT)`, `x_norm (FLOAT8)`, `y_norm (FLOAT8)`, `revision (BIGINT)`, `created_at (TIMESTAMPTZ)`, `updated_at (TIMESTAMPTZ)` |
 | `gateway_status` | `000004_create_gateway_status.up.sql + 000008_drop_last_seen_and_transient_status.up.sql` | `gateway_id (VARCHAR(64))`, `gateway_epoch (UUID)`, `mode (VARCHAR(32))`, `active_schedule_version (BIGINT)`, `channel_id (VARCHAR(16))`, `rf_duty_permille (INT)`, `node_count (INT)`, `free_heap_bytes (BIGINT)`, `offline_queue_count (INT)`, `pending_event_count (INT)`, `dropped_event_count (NUMERIC(20, 0))`, `updated_at (TIMESTAMPTZ)` |
-| `gateways` | `000005_gateways_registry.up.sql` | `gateway_id (VARCHAR(64))`, `name (VARCHAR(128))`, `location (VARCHAR(128))`, `ip_address (VARCHAR(64))`, `created_at (TIMESTAMPTZ)`, `updated_at (TIMESTAMPTZ)` |
+| `gateways` | `000005_gateways_registry.up.sql + 000011_spatial_network_monitoring.up.sql` | `gateway_id (VARCHAR(64))`, `name (VARCHAR(128))`, `location (VARCHAR(128))`, `ip_address (VARCHAR(64))`, `created_at (TIMESTAMPTZ)`, `updated_at (TIMESTAMPTZ)`, `CONSTRAINT (chk_gateways_id_pattern)` |
 | `join_transactions` | `000002_device_join_registry.up.sql` | `id (BIGSERIAL)`, `network_id (BIGINT)`, `device_mac (BYTEA)`, `generation (INT)`, `target_gw_id (INT)`, `join_counter (BIGINT)`, `status (VARCHAR(48))`, `raw_hello_sha256 (BYTEA)`, `node_nonce (BYTEA)`, `node_x25519_pub (BYTEA)`, `created_at (TIMESTAMPTZ)` |
-| `node_health` | `000003_event_storage_and_health.up.sql + 000008_drop_last_seen_and_transient_status.up.sql, 000010_add_node_handshake_statuses.up.sql` | `gateway_id (VARCHAR(64))`, `node_id (INT)`, `session_sel (INT)`, `frame_counter (BIGINT)`, `maint_seq (BIGINT)`, `status_flags (INT)`, `pending_event_count (INT)`, `health_status (VARCHAR(16))`, `updated_at (TIMESTAMPTZ)`, `CONSTRAINT (chk_node_health_status)` |
+| `node_health` | `000003_event_storage_and_health.up.sql + 000008_drop_last_seen_and_transient_status.up.sql, 000010_add_node_handshake_statuses.up.sql, 000011_spatial_network_monitoring.up.sql` | `gateway_id (VARCHAR(64))`, `node_id (INT)`, `session_sel (INT)`, `frame_counter (BIGINT)`, `maint_seq (BIGINT)`, `status_flags (INT)`, `pending_event_count (INT)`, `health_status (VARCHAR(16))`, `updated_at (TIMESTAMPTZ)`, `CONSTRAINT (chk_node_health_status)` |
+| `node_spatial_placements` | `000011_spatial_network_monitoring.up.sql` | `gateway_id (VARCHAR(64))`, `node_id (INT)`, `network_id (BIGINT)`, `device_mac_bytes (BYTEA)`, `device_mac (CHAR(12))`, `map_id (BIGINT)`, `x_norm (FLOAT8)`, `y_norm (FLOAT8)`, `zone_id (BIGINT)`, `revision (BIGINT)`, `created_at (TIMESTAMPTZ)`, `updated_at (TIMESTAMPTZ)` |
 | `rf_channels` | `000001_rf_channels.up.sql` | `channel_id (VARCHAR(16))`, `channel_plan_version (VARCHAR(32))`, `center_frequency_hz (BIGINT)`, `bandwidth_hz (BIGINT)`, `is_enabled (BOOLEAN)`, `created_at (TIMESTAMPTZ)`, `updated_at (TIMESTAMPTZ)` |
+| `spatial_maps` | `000011_spatial_network_monitoring.up.sql` | `id (BIGSERIAL)`, `name (VARCHAR(128))`, `description (VARCHAR(512))`, `status (VARCHAR(16))`, `image_rel_path (VARCHAR(255))`, `image_mime_type (VARCHAR(32))`, `image_width_px (INT)`, `image_height_px (INT)`, `image_size_bytes (BIGINT)`, `image_sha256 (CHAR(64))`, `calibration_status (VARCHAR(16))`, `cal_point_a_x_norm (FLOAT8)`, `cal_point_a_y_norm (FLOAT8)`, `cal_point_b_x_norm (FLOAT8)`, `cal_point_b_y_norm (FLOAT8)`, `cal_real_distance_m (FLOAT8)`, `cal_scale_m_per_px (FLOAT8)`, `placement_review_required (BOOLEAN)`, `revision (BIGINT)`, `created_at (TIMESTAMPTZ)`, `updated_at (TIMESTAMPTZ)`, `archived_at (TIMESTAMPTZ)` |
+| `spatial_zones` | `000011_spatial_network_monitoring.up.sql` | `id (BIGSERIAL)`, `map_id (BIGINT)`, `name (VARCHAR(128))`, `description (VARCHAR(512))`, `kind (VARCHAR(16))`, `color (VARCHAR(16))`, `vertices_json (JSONB)`, `revision (BIGINT)`, `created_at (TIMESTAMPTZ)`, `updated_at (TIMESTAMPTZ)` |
 | `users` | `000004_create_users_table.up.sql + 000006_add_user_full_name_and_email.up.sql` | `id (UUID)`, `username (VARCHAR(64))`, `password_hash (VARCHAR(255))`, `role (VARCHAR(16))`, `is_active (BOOLEAN)`, `created_at (TIMESTAMPTZ)`, `updated_at (TIMESTAMPTZ)`, `full_name (VARCHAR(128))`, `email (VARCHAR(128))` |
 
 ## Dropped Historical Tables (Superseded TDMA Cleanup)
@@ -69,4 +74,4 @@
 - **Static source derivation only:** Derived offline from `backend-go/migrations/*.up.sql` and `backend-go/Dockerfile`; no live or production PostgreSQL database was accessed (`LIVE_DB_INTROSPECTION: NOT_RUN`).
 - **Does not prove migration runtime success:** Applying migrations against PostgreSQL 16 (including constraints, seeds, and rollback `.down.sql` parity) requires an authorized integration test run (`MIGRATION_EXECUTION: NOT_VERIFIED` by this generator).
 - **Column summary scope:** Parses top-level `CREATE TABLE` / `ALTER TABLE` / `DROP TABLE` DDL; constraints, triggers, and seed rows live in the authoritative `.up.sql` files.
-<!-- GENERATED_BODY_SHA256: 0320376d0404c6e77329f7dca83e2d04266803c643e7b4f1a2e4c9b04d67615b -->
+<!-- GENERATED_BODY_SHA256: f02b54bf6fbb8b9e34b217b352c22b38ff367ff4939aae36df029e9f109cd03c -->

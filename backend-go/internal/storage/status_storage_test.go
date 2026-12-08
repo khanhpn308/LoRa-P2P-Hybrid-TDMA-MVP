@@ -94,38 +94,38 @@ func (s *mockStatusStmt) Query(args []driver.Value) (driver.Rows, error) {
 	if strings.Contains(q, "from node_health nh") {
 		if s.state == "empty_nodes" {
 			return &mockStatusRows{
-				cols: []string{"node_id", "gateway_id", "health_status"},
+				cols: []string{"node_id", "gateway_id", "health_status", "device_mac"},
 				data: nil,
 			}, nil
 		}
 		if s.state == "paginated_page1" {
 			// Return 3 rows when limit=2 (+1 extra to trigger next_cursor)
 			return &mockStatusRows{
-				cols: []string{"node_id", "gateway_id", "health_status"},
+				cols: []string{"node_id", "gateway_id", "health_status", "device_mac"},
 				data: [][]driver.Value{
-					{1, "gw-01", "ONLINE"},
-					{2, "gw-01", "ONLINE"},
-					{3, "gw-01", "OFFLINE"},
+					{1, "gw-01", "ONLINE", "aabbccddeeff"},
+					{2, "gw-01", "ONLINE", nil},
+					{3, "gw-01", "OFFLINE", "001122334455"},
 				},
 			}, nil
 		}
 		if s.state == "last_page" {
 			// Return 2 rows when limit=2 (no extra row)
 			return &mockStatusRows{
-				cols: []string{"node_id", "gateway_id", "health_status"},
+				cols: []string{"node_id", "gateway_id", "health_status", "device_mac"},
 				data: [][]driver.Value{
-					{3, "gw-01", "OFFLINE"},
-					{4, "gw-01", "UNSYNCED"},
+					{3, "gw-01", "OFFLINE", "001122334455"},
+					{4, "gw-01", "UNSYNCED", nil},
 				},
 			}, nil
 		}
 
 		// Default nodes
 		return &mockStatusRows{
-			cols: []string{"node_id", "gateway_id", "health_status"},
+			cols: []string{"node_id", "gateway_id", "health_status", "device_mac"},
 			data: [][]driver.Value{
-				{1, "gw-01", "ONLINE"},
-				{2, "gw-01", "OFFLINE"},
+				{1, "gw-01", "ONLINE", "aabbccddeeff"},
+				{2, "gw-01", "OFFLINE", nil},
 			},
 		}, nil
 	}
@@ -292,6 +292,12 @@ func TestPostgresStatusStorage_ListNodes(t *testing.T) {
 		}
 		if len(page.Items) != 2 {
 			t.Fatalf("expected 2 items, got %d", len(page.Items))
+		}
+		if page.Items[0].DeviceMAC == nil || *page.Items[0].DeviceMAC != "aabbccddeeff" {
+			t.Fatalf("expected item[0].DeviceMAC='aabbccddeeff', got %v", page.Items[0].DeviceMAC)
+		}
+		if page.Items[1].DeviceMAC != nil {
+			t.Fatalf("expected item[1].DeviceMAC=nil, got %v", *page.Items[1].DeviceMAC)
 		}
 		if page.NextCursor == nil || *page.NextCursor != "2" {
 			t.Fatalf("expected next_cursor='2', got: %v", page.NextCursor)
@@ -608,17 +614,18 @@ func TestPostgresStatusStorage_PurgeNode_AllIDFormatsAndExactOrder(t *testing.T)
 
 			idxQuarantine := findExecIndex(tc.scenario.execs, "delete from event_quarantine")
 			idxEvents := findExecIndex(tc.scenario.execs, "delete from events")
+			idxSpatial := findExecIndex(tc.scenario.execs, "delete from node_spatial_placements")
 			idxHealth := findExecIndex(tc.scenario.execs, "delete from node_health")
 			idxJoinByNode := findExecIndex(tc.scenario.execs, "delete from device_join_requests where assigned_node_id")
 			idxJoinByMAC := findExecIndex(tc.scenario.execs, "delete from device_join_requests where lower(device_mac)")
 			idxDevices := findExecIndex(tc.scenario.execs, "delete from devices where device_mac")
 
-			if idxQuarantine < 0 || idxEvents < 0 || idxHealth < 0 || idxJoinByNode < 0 || idxJoinByMAC < 0 || idxDevices < 0 {
+			if idxQuarantine < 0 || idxEvents < 0 || idxSpatial < 0 || idxHealth < 0 || idxJoinByNode < 0 || idxJoinByMAC < 0 || idxDevices < 0 {
 				t.Fatalf("missing expected DELETE statement; execs=%+v", tc.scenario.execs)
 			}
-			if !(idxQuarantine < idxEvents && idxEvents < idxHealth && idxHealth < idxJoinByNode && idxJoinByNode < idxJoinByMAC && idxJoinByMAC < idxDevices) {
-				t.Fatalf("unexpected DELETE order: quarantine=%d events=%d health=%d joinByNode=%d joinByMAC=%d devices=%d",
-					idxQuarantine, idxEvents, idxHealth, idxJoinByNode, idxJoinByMAC, idxDevices)
+			if !(idxQuarantine < idxEvents && idxEvents < idxSpatial && idxSpatial < idxHealth && idxHealth < idxJoinByNode && idxJoinByNode < idxJoinByMAC && idxJoinByMAC < idxDevices) {
+				t.Fatalf("unexpected DELETE order: quarantine=%d events=%d spatial=%d health=%d joinByNode=%d joinByMAC=%d devices=%d",
+					idxQuarantine, idxEvents, idxSpatial, idxHealth, idxJoinByNode, idxJoinByMAC, idxDevices)
 			}
 
 			// Verify DELETE FROM devices passed 6-byte []byte MAC.
@@ -941,5 +948,29 @@ func TestPostgresStatusStorage_ResolveNodeGateways_QueryErrorPropagates(t *testi
 		{GatewayID: "gw-a", NodeID: 1},
 	}); err == nil {
 		t.Fatalf("expected DB query error to propagate")
+	}
+}
+
+func TestPostgresStatusStorage_UpsertGatewayStatus_EnsuresCanonicalGatewayCTE(t *testing.T) {
+	ctx := context.Background()
+	scenario := &purgeScenario{}
+	db := openPurgeScenarioDB(t, scenario)
+	store := storage.NewPostgresStatusStorage(db)
+
+	rec := &domain.GatewayStatusRecord{
+		GatewayID:    "gw-auto-01",
+		GatewayEpoch: "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+		Mode:         domain.GatewayModeActive,
+		LastSeenAt:   time.Now().UTC(),
+	}
+	if err := store.UpsertGatewayStatus(ctx, rec); err != nil {
+		t.Fatalf("UpsertGatewayStatus failed: %v", err)
+	}
+	if len(scenario.execs) != 1 {
+		t.Fatalf("expected 1 atomic exec, got %d", len(scenario.execs))
+	}
+	lq := strings.ToLower(scenario.execs[0].query)
+	if !strings.Contains(lq, "with ensure_gw as") || !strings.Contains(lq, "insert into gateways") || !strings.Contains(lq, "on conflict (gateway_id) do nothing") {
+		t.Fatalf("expected atomic ensure_gw CTE upserting gateways, got SQL: %s", scenario.execs[0].query)
 	}
 }
